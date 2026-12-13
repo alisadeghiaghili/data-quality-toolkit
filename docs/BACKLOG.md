@@ -524,6 +524,19 @@ deprecation policy, and until now no `CHANGELOG.md`. `CHANGELOG.md` is added
 alongside this fix; the other two are listed as hard gates for 1.0.0 in
 `docs/PROPOSAL-v1.0-roadmap.md` and need an owner decision.
 
+> **Updated 2026-12-13, at the 1.9.0 cut.** Two of the three gaps named above
+> closed de facto since this entry was written, and the 1.9.0 release follows
+> the resulting shape: the tagging convention exists — annotated `vX.Y.Z`
+> tags on the release-merge commit, `v0.5.0` … `v1.9.0` — and the deprecation
+> policy is written in `docs/API-STABILITY.md` §4 (deprecate with a
+> `DeprecationWarning`, wait at least one minor, remove in a major, with the
+> replacement existing and at-least-as-capable first), which the one live
+> deprecation (`apply_cleansing`) follows. What still lacks an owner decision
+> is the *written* release process — the PROPOSAL's hard-gate list. The
+> practical shape is now demonstrable from this cut: bump the pinned version
+> sites, finalise the CHANGELOG section, PR, merge, tag, publish the GitHub
+> Release.
+
 ### `NEW-N` · `revert()` overwrites post-apply edits without warning — **fixed**
 
 **Severity:** high — silent data loss on a write path · **Found:** 2026-12-13

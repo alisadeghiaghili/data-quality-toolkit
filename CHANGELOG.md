@@ -13,6 +13,8 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-13
+
 ### Added
 
 - **Cross-table reconciliation rules (`ROW_COUNT_MATCH`, `AGGREGATE_MATCH`).**
@@ -53,6 +55,21 @@ Dates are the merge dates on `main`.
   config-round-trip and public-surface tests.
 
 ### Fixed
+
+- **`revert()` no longer overwrites post-apply edits (`NEW-N`).**
+  `cleanse_apply` refuses a plan whose fingerprint drifted, but `revert`
+  replayed its log unconditionally: a DBA who applied a plan, hand-fixed
+  something, then reverted had the hand fix silently overwritten by the
+  plan's recorded before-values — destroying work that exists in no log,
+  while the revert itself reported success. Now every log entry is checked
+  against the live data before anything is written: a value change must
+  still hold the value the plan wrote (compared in SQL, so the column's own
+  affinity governs, and NULL-safe), and a deleted row must still be absent.
+  Any mismatch raises `CleansingError` naming up to five changed entries;
+  nothing is written. Owner decision 2026-12-13: hard refusal — not
+  warn-and-proceed, and no `force` escape hatch. The honesty-gate
+  transcript (red → fix → green) is in `docs/BACKLOG.md`; held by
+  `tests/unit/sql/test_revert_stale_check.py`.
 
 - **Profiling was broken on both production dialects (`NEW-AF`).** Seven
   confirmed defects, all reproduced live -- SQL Server ones on a real SQL
@@ -103,6 +120,21 @@ Dates are the merge dates on `main`.
   through `NUMERIC`, and SQL Server casts every mean-supporting type through
   `FLOAT` so an integer column neither truncates nor overflows.
 
+- **A stale document corrected, and two defects recorded rather than fixed.**
+  `docs/00-START-HERE.md` §3.1 claimed the six quality dimensions include
+  "accuracy"; the closed set (`common/models.py::DQDimension`, mirrored by
+  the storage `CHECK`) has always been completeness, validity, uniqueness,
+  consistency, referential_integrity, timeliness. The document was the stale
+  side — and a rule file written from it would run normally and then have
+  its findings **silently dropped at persistence** (`INSERT OR IGNORE` +
+  `CHECK` violation, the NEW-Y mechanism). The document is corrected in
+  this release. Two defects found along the way are recorded in
+  `docs/BACKLOG.md` and deliberately **not** fixed here (owner decisions):
+  NEW-P — table-level rules (`UNIQUE_TOGETHER`, `FOREIGN_KEY`) error on
+  empty tables instead of returning a verdict; NEW-Q — the silent drop
+  above, with two candidate fixes (a compile-time dimension guard vs.
+  storage honesty) whose blast radii differ.
+
 ### Changed
 
 - **A text column's distinct count is now byte-exact, regardless of the
@@ -120,6 +152,27 @@ Dates are the merge dates on `main`.
   This can change a previously-reported consistency score of `1.0` to a
   lower one on a case-insensitive column that actually holds spelling
   variants -- the score was wrong before, not the data.
+
+- **SQL Server `read_only=True` connections are probed, not warned about
+  blindly.** `get_connection` now asks the server (`fn_my_permissions` at
+  the database scope) what the login may actually write, and the finding
+  arbitrates the warning: a verified read-only login opens **silently**
+  (silence means the guarantee is real on that connection), a writable one
+  gets a `RuntimeWarning` **naming the permissions it holds**, and a probe
+  that cannot run falls back to the plain advisory warning — a probe must
+  never break opening a connection. The warning used to fire unconditionally,
+  even on protected connections: warning fatigue, and the day it matters it
+  gets missed. The "warn before the driver is even needed" contract is
+  retired — a probe needs a connection — and what replaces it is this: a
+  failed advisory connection always raises. `Dialect.probe_read_only` is a
+  new dialect capability; SQLite and PostgreSQL return `None`, driver-
+  enforced dialects having nothing to ask. Held by
+  `tests/unit/sql/dialects/test_readonly_probe.py` (8 tests) and
+  `tests/integration/test_mssql_readonly_login.py` (3 tests, live server,
+  both directions: a `db_datareader`+`VIEW DEFINITION` login is verified,
+  opens silently, and a write through it is refused at the server; the admin
+  login is warned at with its permissions named). The recipe ships as
+  `examples/mssql_read_only_login.sql`.
 
 ## [1.8.0] — 2026-09-07
 
