@@ -19,10 +19,12 @@ rather than a way of never finding out.
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -659,3 +661,146 @@ class TestProfilingAcrossSqlServerTypes:
         assert consistency.score == pytest.approx(0.5)
         assert consistency.metadata["distinct_count"] == 2
         assert consistency.metadata["normalized_distinct_count"] == 1
+
+
+class TestReconciliationAcrossSqlServer:
+    """Phase 1.2: cross-table reconciliation must hold on live SQL Server.
+
+    The mirror of ``TestReconciliationAcrossPostgresql`` in
+    ``test_postgresql.py``, proving the same three things on T-SQL: the
+    one-row derived-table CROSS JOIN shape is valid here, ``SUM`` over
+    ``NUMERIC`` returns ``Decimal`` and survives the evidence path, and
+    empty tables reconcile to a verdict rather than an error (NEW-P's trap,
+    avoided by the compiler's statement shape).
+    """
+
+    @pytest.fixture
+    def recon_tables(self) -> Iterator[tuple[str, str, str]]:
+        """Create a primary, a differing reference and an empty table.
+
+        Primary: (1, 10.55), (2, 20.45) — SUM 31.00, COUNT 2, hand-derived
+        from the INSERT below. Reference: those two rows plus (3, 5.00) —
+        SUM 36.00, COUNT 3. The gaps are 5.00 in sum and 1 in count.
+
+        Yields:
+            ``(primary, reference, empty)`` table names, dropped after.
+
+        Example:
+            def test_something(recon_tables):
+                primary, reference, empty = recon_tables
+        """
+        primary = f"dqt_recon_{uuid.uuid4().hex[:8]}"
+        reference = f"{primary}_ref"
+        empty = f"{primary}_empty"
+        writable = ConnectionConfig(id="mssql-setup", dsn=str(SQLSERVER_DSN), read_only=False)
+        connection = get_connection(writable)
+        try:
+            cursor = connection.cursor()
+            for name in (primary, reference, empty):
+                cursor.execute(
+                    f"CREATE TABLE {name} (id INTEGER PRIMARY KEY, amount NUMERIC(10,2))"
+                )
+            cursor.execute(f"INSERT INTO {primary} (id, amount) VALUES (1, 10.55), (2, 20.45)")
+            cursor.execute(
+                f"INSERT INTO {reference} (id, amount) VALUES (1, 10.55), (2, 20.45), (3, 5.00)"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        yield primary, reference, empty
+
+        connection = get_connection(writable)
+        try:
+            for name in (primary, reference, empty):
+                connection.cursor().execute(f"DROP TABLE IF EXISTS {name}")
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _run_rule(
+        self, expression: str, params: dict[str, object], table: str
+    ) -> tuple[list[DQIssue], list[Any]]:
+        """Evaluate one reconciliation rule against the live server.
+
+        Args:
+            expression: ROW_COUNT_MATCH or AGGREGATE_MATCH.
+            params: The rule's parameters.
+            table: The target table name.
+
+        Returns:
+            The issues and per-rule summaries.
+
+        Example:
+            issues, runs = self._run_rule("ROW_COUNT_MATCH", {...}, "t")
+        """
+        rule = RuleConfig(
+            name=f"recon_{expression.lower()}",
+            dimension="consistency",
+            severity="error",
+            scope=RuleScope(table_pattern=table),
+            expression=expression,
+            params=params,
+        )
+        config = ConnectionConfig(id="mssql", dsn=str(SQLSERVER_DSN))
+        return apply_rules("run-recon", config, [rule], discover_schema(config))
+
+    def test_a_count_mismatch_is_reported_with_json_safe_evidence(
+        self, recon_tables: tuple[str, str, str]
+    ) -> None:
+        primary, reference, _ = recon_tables
+        issues, runs = self._run_rule("ROW_COUNT_MATCH", {"reference_table": reference}, primary)
+        assert runs[0].targets_checked == 1
+        assert len(issues) == 1
+        evidence = issues[0].evidence
+        assert evidence["primary_value"] == 2
+        assert evidence["reference_value"] == 3
+        assert evidence["difference"] == 1
+        assert json.dumps(evidence)
+
+    def test_an_absolute_tolerance_covers_the_live_gap(
+        self, recon_tables: tuple[str, str, str]
+    ) -> None:
+        primary, reference, _ = recon_tables
+        issues, _ = self._run_rule(
+            "ROW_COUNT_MATCH", {"reference_table": reference, "tolerance": 1}, primary
+        )
+        assert issues == []
+
+    def test_a_decimal_sum_carries_its_exact_value(
+        self, recon_tables: tuple[str, str, str]
+    ) -> None:
+        """SUM over NUMERIC arrives as Decimal; the evidence coerces it to
+        the exact decimal string. "31.00", not 31.0: the trailing zeros are
+        the column's scale, and losing them would lose information."""
+        primary, reference, _ = recon_tables
+        issues, _ = self._run_rule(
+            "AGGREGATE_MATCH",
+            {"reference_table": reference, "column": "amount", "aggregate": "SUM"},
+            primary,
+        )
+        assert len(issues) == 1
+        evidence = issues[0].evidence
+        assert evidence["primary_value"] == "31.00"
+        assert evidence["reference_value"] == "36.00"
+        assert evidence["difference"] == "5.00"
+        assert json.dumps(evidence)
+
+    def test_identical_tables_agree_on_every_rung(self, recon_tables: tuple[str, str, str]) -> None:
+        primary, _, _ = recon_tables
+        issues, _ = self._run_rule("ROW_COUNT_MATCH", {"reference_table": primary}, primary)
+        assert issues == []
+        issues, _ = self._run_rule(
+            "AGGREGATE_MATCH",
+            {"reference_table": primary, "column": "amount", "aggregate": "SUM"},
+            primary,
+        )
+        assert issues == []
+
+    def test_empty_tables_reconcile_to_a_verdict(self, recon_tables: tuple[str, str, str]) -> None:
+        """NEW-P's trap, avoided: the derived-table shape answers even when
+        the table is empty — 0 == 0 is a finding, not a crash."""
+        _, _, empty = recon_tables
+        issues, runs = self._run_rule("ROW_COUNT_MATCH", {"reference_table": empty}, empty)
+        assert runs[0].targets_error == 0
+        assert issues == []

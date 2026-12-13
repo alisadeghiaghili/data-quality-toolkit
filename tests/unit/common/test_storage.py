@@ -177,6 +177,43 @@ class TestSaveRun:
         metrics = store.load_metrics("run-002")
         assert metrics[0]["metadata"] == {"min_value": "12.50", "max_value": "2024-01-02"}
 
+    def test_issue_evidence_holding_a_decimal_does_not_crash_the_save(
+        self, store: RunStore
+    ) -> None:
+        """The NEW-AF defence, extended to the issue path.
+
+        ``dqt.sql.rules`` coerces reconciliation evidence to JSON-safe
+        values at the source (a PostgreSQL ``SUM(numeric)`` arrives as
+        ``Decimal``), but ``_issue_row`` also serialises with ``default=str``
+        so a *future* producer that skips that step degrades to a readable
+        string instead of raising ``TypeError`` inside the one transaction
+        that persists a completed run. The evidence is built directly,
+        bypassing the rules engine, to prove the store's own defence.
+        """
+        issue = DQIssue(
+            issue_id="iss-003",
+            run_id="run-003",
+            dimension="consistency",
+            severity="error",
+            message="Reconciliation mismatch.",
+            evidence={"primary_value": Decimal("175.50"), "difference": Decimal("25.50")},
+            table_name="orders",
+            rule_name="orders_vs_snapshot",
+        )
+        result = PipelineResult(
+            run_id="run-003",
+            connection_id="pg-test",
+            started_at=datetime(2026, 7, 3, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 3, 10, 5, 0, tzinfo=UTC),
+            status="success",
+            issues=[issue],
+        )
+
+        store.save_run(result)
+
+        issues = store.load_issues("run-003")
+        assert issues[0]["evidence"] == {"primary_value": "175.50", "difference": "25.50"}
+
     def test_no_dsn_stored(self, store: RunStore, simple_result: PipelineResult) -> None:
         """Verify DSN is never written into the runs table."""
         store.save_run(simple_result)

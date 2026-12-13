@@ -29,6 +29,17 @@ Supported expressions
 |                  | all and says so rather than reporting a false result.      |
 +------------------+-----------------------------------------------------------+
 
+The closed set is ten expressions. The table above lists the column-level
+family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY`` and ``CONDITIONAL_NOT_NULL``
+are table-level (one target per table, compiled with ``column_name=None``),
+and ``ROW_COUNT_MATCH`` / ``AGGREGATE_MATCH`` reconcile a table against a
+reference table with an explicit tolerance: ``params.reference_table``
+(required) and ``reference_schema`` (optional) name the reference;
+``AGGREGATE_MATCH`` additionally requires ``column`` and ``aggregate`` from
+the closed set SUM/AVG/MIN/MAX/COUNT. Both accept ``tolerance`` (absolute)
+and ``tolerance_percent`` (of the reference value); absent, the comparison
+is exact.
+
 Engine architecture
 -------------------
 
@@ -63,9 +74,12 @@ Example::
 from __future__ import annotations
 
 import fnmatch
+import math
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
 
 from dqt.common.models import (
@@ -424,6 +438,119 @@ def _issue(
     )
 
 
+def _json_safe_evidence_value(value: Any) -> Any:
+    """Coerce a driver value into something ``json.dumps`` accepts.
+
+    A PostgreSQL ``SUM(numeric)`` arrives as ``Decimal``, a ``MIN`` over a
+    date column as a ``date``, a binary column as ``bytes`` — and
+    ``json.dumps`` refuses all three (``NEW-AF`` was exactly this crash on
+    the metric path, and issue evidence reaches the same serialiser). The
+    policy mirrors ``dqt.sql.profiling._json_safe_metadata_value``: values
+    json already owns pass through, ``Decimal`` becomes its exact decimal
+    string (not a lossy float), temporal values their ISO form, binary a
+    bounded hex preview, anything else ``str()``.
+
+    Args:
+        value: Whatever the driver returned inside an aggregate result.
+
+    Returns:
+        A value ``json.dumps`` serialises without needing ``default``.
+
+    Example:
+        assert _json_safe_evidence_value(Decimal("12.50")) == "12.50"
+    """
+    if value is None or isinstance(value, bool | str):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime | date):
+        return value.isoformat()
+    if isinstance(value, bytes | bytearray):
+        preview = bytes(value[:16])
+        return preview.hex() + ("..." if len(value) > 16 else "")
+    return str(value)
+
+
+def _within_tolerance(
+    difference: Any,
+    reference: Any,
+    tolerance: float | None,
+    tolerance_percent: float | None,
+) -> bool:
+    """Whether a reconciliation difference is inside the configured tolerance.
+
+    The semantics, fixed by tests and documented in GETTING-STARTED:
+
+    - a difference of zero passes under any configuration;
+    - an absolute ``tolerance`` passes when ``difference <= tolerance``;
+    - ``tolerance_percent`` is relative to the **reference** value:
+      ``difference <= percent / 100 * |reference|``. A zero reference gives
+      the percent rung nothing to be relative to, so only the absolute rung
+      (or exact equality) can pass it;
+    - with neither parameter the comparison is exact;
+    - with both, passing either is passing.
+
+    Args:
+        difference: ``abs(primary - reference)``, precomputed by the caller.
+        reference: The reference side's value (the percent is relative to it).
+        tolerance: The absolute tolerance, or ``None``.
+        tolerance_percent: The percent tolerance, or ``None``.
+
+    Returns:
+        Whether the pair is within tolerance.
+
+    Example:
+        assert _within_tolerance(5.0, 100.0, 5.0, None) is True
+    """
+    if difference == 0:
+        return True
+    if tolerance is not None and difference <= tolerance:
+        return True
+    return (
+        tolerance_percent is not None
+        and reference != 0
+        and difference <= (tolerance_percent / 100.0) * abs(reference)
+    )
+
+
+def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
+    """Read one tolerance parameter and refuse anything that is not ≥ 0.
+
+    Absent means "compare exactly"; present-but-wrong is a configuration
+    mistake reported before any query runs. ``bool`` is refused on purpose:
+    it is an ``int`` in Python, and ``tolerance: true`` is a YAML typo that
+    would otherwise mean "tolerance 1" and pass silently. An explicit
+    ``null`` is refused the same way — it is a half-written value, not a
+    deliberate absence.
+
+    Args:
+        rule: The rule being compiled.
+        key: ``"tolerance"`` or ``"tolerance_percent"``.
+
+    Returns:
+        The tolerance as a float, or ``None`` when the key is absent.
+
+    Raises:
+        RuleEvaluationError: If present and not a non-negative number.
+
+    Example:
+        tolerance = _reconciliation_tolerance(rule, "tolerance")
+    """
+    if key not in rule.params:
+        return None
+    value = rule.params[key]
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise RuleEvaluationError(
+            f"{rule.expression} params.{key} must be a number greater than or equal to 0 "
+            f"(or absent), got {value!r}."
+        )
+    return float(value)
+
+
 def _compile_table_check(
     run_id: str,
     rule: RuleConfig,
@@ -527,6 +654,9 @@ def _compile_table_check(
             rule_index, table, None, qualified_table, expressions, binds, decode_foreign_key
         )
 
+    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
+        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+
     when_column = _require_columns(rule, "when_column", table)
     then_column = _require_columns(rule, "then_column", table)
     if "when_equals" not in rule.params:
@@ -560,6 +690,173 @@ def _compile_table_check(
 
     return _CompiledCheck(
         rule_index, table, None, qualified_table, expressions, binds, decode_conditional
+    )
+
+
+#: The aggregate functions ``AGGREGATE_MATCH`` reconciles, a closed set for
+#: the same reason the expressions are one: a rule file is trusted input,
+#: and "trusted" still does not mean "arbitrary SQL".
+_RECONCILIATION_AGGREGATES = ("SUM", "AVG", "MIN", "MAX", "COUNT")
+
+
+def _compile_reconciliation(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    expression: str,
+) -> _CompiledCheck:
+    """Compile a cross-table reconciliation check.
+
+    The design is borrowed from dbt-expectations' cross-table tests and
+    Soda's reconciliation block: one aggregate of the target table against
+    the same aggregate of a reference table, with an explicit tolerance.
+
+    The statement's shape avoids a trap the existing scalar-subquery checks
+    fall into (recorded as NEW-P): a scalar subquery in the SELECT list of
+    ``SELECT ... FROM <table>`` returns **zero rows** when the table is
+    empty — and an empty staging table is precisely when a reconciliation
+    must speak. Each side here is therefore a one-row derived table (an
+    aggregate query always returns exactly one row), and the two are CROSS
+    JOINed, so the statement answers even when both tables are empty. The
+    check pays for its own statement — the REFERENCE rule's join set the
+    precedent — because sharing one would change which rows the other
+    aggregates see.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        expression: The already-normalised expression keyword.
+
+    Returns:
+        The compiled check. ``column_name`` is the reconciled column for
+        ``AGGREGATE_MATCH`` and ``None`` for ``ROW_COUNT_MATCH``.
+
+    Raises:
+        RuleEvaluationError: If the parameters do not describe a runnable
+            check: missing reference, unknown aggregate, a column the table
+            does not have, an aggregate the dialect cannot compute over the
+            column's type, or a tolerance that is not a number ≥ 0.
+
+    Example:
+        check = _compile_reconciliation(
+            "run-1", rule, 0, table, dialect, "ROW_COUNT_MATCH"
+        )
+    """
+    reference_name = rule.params.get("reference_table")
+    if not isinstance(reference_name, str) or not reference_name:
+        raise RuleEvaluationError(
+            f"{expression} requires params.reference_table: the table to reconcile against."
+        )
+    reference_table = dialect.qualified_identifier(
+        rule.params.get("reference_schema") or table.schema_name, reference_name
+    )
+    qualified_primary = dialect.qualified_identifier(table.schema_name, table.table_name)
+
+    column: str | None = None
+    aggregate = ""
+    if expression == "ROW_COUNT_MATCH":
+        measure = "COUNT(*)"
+        measure_label = "COUNT(*)"
+    else:
+        columns = _require_columns(rule, "column", table)
+        if len(columns) != 1:
+            raise RuleEvaluationError(
+                f"AGGREGATE_MATCH takes exactly one column in params.column, got {len(columns)}."
+            )
+        column = columns[0]
+        raw_aggregate = rule.params.get("aggregate")
+        aggregate = raw_aggregate.strip().upper() if isinstance(raw_aggregate, str) else ""
+        if aggregate not in _RECONCILIATION_AGGREGATES:
+            allowed = ", ".join(_RECONCILIATION_AGGREGATES)
+            raise RuleEvaluationError(
+                f"AGGREGATE_MATCH requires params.aggregate from the closed set ({allowed}), "
+                f"got {raw_aggregate!r}."
+            )
+        data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
+        if aggregate in ("SUM", "AVG") and not dialect.supports_mean(data_type):
+            raise RuleEvaluationError(
+                f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
+                "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
+                "this type supports."
+            )
+        if aggregate in ("MIN", "MAX") and not dialect.supports_min_max(data_type):
+            raise RuleEvaluationError(
+                f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
+                "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
+                "this type supports."
+            )
+        measure = f"{aggregate}({dialect.quote_identifier(column)})"
+        measure_label = f"{aggregate}({column})"
+
+    tolerance = _reconciliation_tolerance(rule, "tolerance")
+    tolerance_percent = _reconciliation_tolerance(rule, "tolerance_percent")
+
+    from_clause = (
+        f"(SELECT {measure} AS dqt_value FROM {qualified_primary}) AS dqt_primary "
+        f"CROSS JOIN (SELECT {measure} AS dqt_value FROM {reference_table}) AS dqt_reference"
+    )
+    expressions = ("dqt_primary.dqt_value", "dqt_reference.dqt_value")
+
+    def decode_reconciliation(values: Sequence[Any]) -> list[DQIssue]:
+        primary, reference = values[0], values[1]
+        evidence: dict[str, Any] = {
+            "primary_table": table.table_name,
+            "reference_table": reference_name,
+            "primary_value": _json_safe_evidence_value(primary),
+            "reference_value": _json_safe_evidence_value(reference),
+            "tolerance": tolerance,
+            "tolerance_percent": tolerance_percent,
+        }
+        if column is not None:
+            evidence["column"] = column
+            evidence["aggregate"] = aggregate
+        if primary is None and reference is None:
+            # Both sides agree there is no value: SUM over an all-NULL
+            # column on both tables. Agreeing on nothing is agreement.
+            return []
+        if primary is None or reference is None:
+            present = reference if primary is None else primary
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"{expression}: {measure_label} on '{table.table_name}' is NULL "
+                        f"but on reference '{reference_name}' it is {present} — one side "
+                        "has no value to compare."
+                    ),
+                    evidence=evidence | {"difference": None},
+                )
+            ]
+        difference = abs(primary - reference)
+        if _within_tolerance(difference, reference, tolerance, tolerance_percent):
+            return []
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"{expression}: {measure_label} on '{table.table_name}' is "
+                    f"{_json_safe_evidence_value(primary)} but "
+                    f"{_json_safe_evidence_value(reference)} on reference "
+                    f"'{reference_name}' (difference "
+                    f"{_json_safe_evidence_value(difference)})."
+                ),
+                evidence=evidence | {"difference": _json_safe_evidence_value(difference)},
+            )
+        ]
+
+    return _CompiledCheck(
+        rule_index, table, column, from_clause, expressions, (), decode_reconciliation
     )
 
 
@@ -603,9 +900,19 @@ def _evaluation_error_issue(
 
 #: Expressions evaluated once per table rather than once per column. A rule
 #: naming one of these is compiled with ``column_name=None``: the check is
-#: about a combination of columns, so compiling it per column would evaluate
-#: the same thing once for every column in the table.
-TABLE_LEVEL_EXPRESSIONS = frozenset({"UNIQUE_TOGETHER", "FOREIGN_KEY", "CONDITIONAL_NOT_NULL"})
+#: about a combination of columns (or about a second table), so compiling it
+#: per column would evaluate the same thing once for every column in the
+#: table. ``ROW_COUNT_MATCH``/``AGGREGATE_MATCH`` carry their column in the
+#: issue, not in the compile target.
+TABLE_LEVEL_EXPRESSIONS = frozenset(
+    {
+        "UNIQUE_TOGETHER",
+        "FOREIGN_KEY",
+        "CONDITIONAL_NOT_NULL",
+        "ROW_COUNT_MATCH",
+        "AGGREGATE_MATCH",
+    }
+)
 
 
 def _require_columns(rule: RuleConfig, key: str, table: DiscoveredTable) -> tuple[str, ...]:

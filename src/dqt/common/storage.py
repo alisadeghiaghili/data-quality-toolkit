@@ -1060,7 +1060,12 @@ class RunStore:
             issue.dimension,
             issue.severity,
             issue.message,
-            json.dumps(issue.evidence),
+            # default=str: the NEW-AF defence, extended to the issue path.
+            # The rules engine coerces reconciliation evidence at the source,
+            # but a future producer that forgets must degrade to a readable
+            # string, not raise inside the one transaction that persists a
+            # completed run.
+            json.dumps(issue.evidence, default=str),
             issue.rule_name,
         )
 

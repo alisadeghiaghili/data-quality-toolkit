@@ -15,6 +15,27 @@ Dates are the merge dates on `main`.
 
 ### Added
 
+- **Cross-table reconciliation rules (`ROW_COUNT_MATCH`, `AGGREGATE_MATCH`).**
+  Phase 1.2 of the competitive parity roadmap: a rule now compares one table
+  against a reference table -- row counts, or SUM/AVG/MIN/MAX/COUNT of one
+  column -- with an explicit `tolerance` (absolute) or `tolerance_percent`
+  (of the reference value); absent, the comparison is exact. The statement
+  shape -- one-row derived tables CROSS JOINed -- answers even when the
+  tables are empty, deliberately avoiding the zero-rows trap that makes the
+  existing scalar-subquery table checks error on empty tables (recorded as
+  NEW-P, not fixed here). Aggregate evidence is coerced to JSON-safe values
+  at the source -- a PostgreSQL `SUM(numeric)` arrives as `Decimal` and is
+  stored as its exact decimal string, the NEW-AF class -- and `RunStore`
+  now serialises issue evidence with `default=str` as defence in depth. The
+  closed set stays closed: unknown aggregates, unknown columns, and
+  non-numeric tolerances (including `true`, a YAML typo that would otherwise
+  mean tolerance 1) are error-severity issues before any query runs.
+  Held by `tests/unit/sql/test_reconciliation_rules.py` (tolerance
+  semantics unit-tested directly, the whole rule path end-to-end through
+  `dqt check` against a real SQLite file) and by
+  `TestReconciliationAcrossPostgresql` / `TestReconciliationAcrossSqlServer`
+  in the integration suites, which run in CI against live servers.
+
 - **Outbound alerts for completed runs (`dqt.alerts`, config key `actions`).**
   Each action is a named webhook with a trigger condition (`all`,
   `on_failure`, `on_critical_failure`, `warning`) evaluated against the run's
