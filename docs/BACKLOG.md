@@ -49,10 +49,17 @@ PostgreSQL side of the same enforcement (`SET SESSION CHARACTERISTICS AS
 TRANSACTION READ ONLY`): it is still untested, since there is no PostgreSQL
 driver or server available in CI.
 
-`DQT-04` (SQLite `REGEXP` registration) has since been implemented on branch
-`dqt-04` (see the table above) — a PR is open but not yet merged.
+`DQT-04` (SQLite `REGEXP` registration) was implemented on branch `dqt-04` and
+is merged: PR #7, merge commit `c80eb63`. See the update below.
 
-Remaining roadmap tasks, unstarted as far as this check could determine:
+> **Superseded.** The list that followed this paragraph named `DQT-01`,
+> `DQT-05`, `DQT-06`, `DQT-08`, `DQT-09`, `DOC-01`/`DOC-02` and `ARC-01` as
+> unstarted. Every one of them has since landed; the project is at 1.8.0 and
+> `CHANGELOG.md` records each. This paragraph is kept only so the roadmap's own
+> history stays readable — **do not act on it.** Check `CHANGELOG.md` and the
+> source tree for what is actually open.
+
+Remaining roadmap tasks as of that check, since superseded:
 `DQT-01` (README status block), `DQT-05` (persist cleansing log, implement
 `revert`), `DQT-06` (exit-code contract), `DQT-08`
 (two-PostgreSQL-driver split), `DQT-09` (exception hierarchy),
@@ -143,51 +150,80 @@ migrate, and document that older store files are unreadable.
 Interacts with `DQT-05`: the `cleansing_log` table lands in the same DDL, so
 doing these together avoids two schema breaks.
 
-### `NEW-B` · `run()` cannot report failure
+### `NEW-B` · `run()` cannot report failure — **fixed**
 
-**Severity:** high — silent failure that looks like health
+**Severity:** was high — silent failure that looks like health ·
+**Fixed:** landed before 1.8.0. `PipelineResult.stage_errors` exists and
+`run()` derives `status` from actual outcomes: `failed` when a chaining stage
+broke, `partial` when a facet did, `success` otherwise. Failed and partial runs
+are persisted, so `runs.status` can hold all three.
 
-`run()` hardcodes `result.status = "success"` and wraps no stage in
-`try/except`. A failing stage raises before anything is persisted, so
-`runs.status` can only ever hold `success`. Any alert built on "failed runs"
-reports zero forever.
+Held by `tests/unit/sql/test_pipeline.py::TestRunReportsFailure`, including
+`test_a_broken_facet_is_persisted_as_partial`, which asserts the degraded status
+reaches the store rather than only the returned object.
 
-Proposed fix: per-stage error capture into a `stage_errors` field on
-`PipelineResult`; persist partial results; derive status from actual outcomes;
-a test for each of the three statuses. Overlaps `DQT-06`'s exit-code contract —
-an exit code derived from a status that is always `success` is not a contract.
+The original finding, kept for the record:
 
-### `NEW-C` · Six modules have zero unit tests
+`run()` hardcoded `result.status = "success"` and wrapped no stage in
+`try/except`. A failing stage raised before anything was persisted, so
+`runs.status` could only ever hold `success`. Any alert built on "failed runs"
+reported zero forever.
 
-**Severity:** medium — the coverage gate does not see them
+A later gap in the same area, found by the 2026-12-13 audit and fixed with it:
+stages 1-3 were wrapped per-stage but stage 4 onward ran bare, so one facet
+raising escaped `run()` entirely and contradicted the CLI's documented
+"reports rather than raises" contract. `run()` now contains every facet stage
+and records the failure as a `StageError`, which is what makes `status` read
+`partial`. Held by `TestAFailingFacetDegradesTheRunRatherThanKillingIt`.
+
+### `NEW-C` · Six modules have zero unit tests — **fixed**
+
+**Severity:** was medium — the coverage gate did not see them ·
+**Fixed:** all six now have tests, each passing.
+
+| Module | Test file(s) |
+|---|---|
+| `profiling.py` | `test_profiling.py`, `test_profiling_cost.py` |
+| `diagnostics.py` | `test_diagnostics.py` |
+| `metrics.py` | `test_metric_rollups.py` |
+| `monitoring.py` | `test_drift_detection.py` |
+| `schema_discovery.py` | `test_schema_discovery.py` |
+| `reports.py` | `test_pdf_report.py`, `test_report_charts.py`, `test_report_contract.py` |
+
+The coverage floor is now **95**, not 80 (`pyproject.toml`), so the "gate
+passes on the strength of the modules that *are* tested" problem is closed from
+both ends.
+
+The original finding, kept for the record:
 
 `profiling.py`, `diagnostics.py`, `metrics.py`, `monitoring.py`,
-`schema_discovery.py`, `reports.py`. The 80% gate passes on the strength of the
-modules that *are* tested, which is how a coverage gate lies.
+`schema_discovery.py`, `reports.py` had no tests. The 80% gate passed on the
+strength of the modules that *were* tested, which is how a coverage gate lies.
 
-Order: `diagnostics.py` and `profiling.py` first — they produce the issues
-everything else consumes — then `metrics.py` (after `NEW-A` changes its shape),
-then the rest. Per the honesty gate, prefer property-based invariants and
-seeded-fixture expected values over tests that assert the code does what the
-code does.
+### `NEW-D` · `src/dqt/ui/` is untested and undocumented — **fixed**
 
-### `NEW-D` · `src/dqt/ui/` is untested and undocumented
+**Severity:** was medium · **Fixed:** `tests/unit/ui/` holds eight test files,
+all passing, and `src/dqt/ui/pages.py` renders six HTML screens over the six
+frozen JSON endpoints.
 
-**Severity:** medium
+The hard constraint below is held: no screen or endpoint exposes a cleansing
+apply action, and `tests/unit/ui/test_app_exposure.py` checks the exposed
+surface. The dashboard also refuses to bind a non-loopback address unless
+`--allow-unauthenticated-remote-access` is passed, because it has no login.
 
-`ui/api.py` is a working read-only data-access layer over `RunStore` returning
-plain dicts; `ui/app.py` is a FastAPI skeleton exposing `/runs`,
-`/runs/{run_id}`, `/runs/{run_id}/tables`, `/runs/{run_id}/metrics`,
-`/runs/{run_id}/issues`, `/health`. Behind the `ui` extra. No tests, no
-frontend, and no mention in any conventions doc until now.
+The original finding, kept for the record:
 
-The boundary design is sound — no domain models cross it — and should be
-preserved as the single data path for every consumer.
+`ui/api.py` was a working read-only data-access layer over `RunStore` returning
+plain dicts; `ui/app.py` a FastAPI skeleton. Behind the `ui` extra. No tests, no
+frontend, and no mention in any conventions doc.
 
-Hard constraint regardless of what `DQT-03`/`DQT-05` make technically possible:
-**the UI must not expose a cleansing apply action.** A destructive database
-operation should require a deliberate CLI invocation; the friction is the
-feature.
+The boundary design was sound — no domain models cross it — and is preserved as
+the single data path for every consumer.
+
+Hard constraint, still in force regardless of what `DQT-03`/`DQT-05` make
+technically possible: **the UI must not expose a cleansing apply action.** A
+destructive database operation should require a deliberate CLI invocation; the
+friction is the feature.
 
 ### `NEW-E` · `PipelineResult.external_analyses` is written and never read — **fixed**
 
@@ -212,13 +248,23 @@ No pruning code exists. A long-running monitoring deployment grows the store
 without bound. Decide a policy — keep N runs, or runs younger than D days, per
 connection — and delete through the foreign keys rather than around them.
 
-### `NEW-G` · `monitor()` is a stub
+### `NEW-G` · `monitor()` is a stub — **fixed**
 
-**Severity:** low — honestly declared, so not a lie, just absent
+**Severity:** was low — honestly declared, so not a lie, just absent ·
+**Fixed:** shipped in 1.6.0. `sql/monitoring.py` compares a run against the
+stored previous one and `drift_issues()` reports falls only, so a healthy table
+does not generate noise about improvement. A first run has nothing to compare
+against and reports no drift.
 
-Returns its input unchanged. The storage layer already keeps per-run metrics, so
-the data is there; what is missing is comparison across runs. Blocked on `NEW-A`
-— trending a field that means two things produces confident nonsense.
+Held by `tests/unit/sql/test_drift_detection.py`. It was unblocked by `NEW-A`,
+which is the order this entry originally proposed.
+
+The original finding, kept for the record:
+
+`monitor()` returned its input unchanged. The storage layer already kept
+per-run metrics, so the data was there; what was missing was comparison across
+runs. Blocked on `NEW-A` — trending a field that meant two things produces
+confident nonsense.
 
 ### `NEW-H` · CLI silently dropped `rule_files` from `--config` — **fixed, needs a roadmap ID**
 
@@ -398,28 +444,30 @@ added to all three dialects, `LEFT JOIN`ed so a keyless table is still
 discovered rather than vanishing. The `xfail(strict=True)` that tracked this
 is gone, as intended.
 
-### `NEW-K` · `expression` is documented as accepting SQL, but does not
+### `NEW-K` · `expression` is documented as accepting SQL, but does not — **fixed**
 
-**Severity:** medium — a false docstring on a public field · **Blocks:** nothing
+**Severity:** was medium — a false docstring on a public field ·
+**Fixed:** 2026-12-13. Both docstrings (`Rule.expression` and
+`RuleConfig.expression`) now describe the closed keyword set, say plainly that
+a SQL fragment is **not** executed, and state that an unknown value produces an
+error-severity issue rather than running.
 
-`common/models.py:395` documents `RuleConfig.expression` as "A DSL keyword or
-SQL fragment defining the check". There is no SQL-fragment path.
-`sql/rules.py:645` normalises the field with
-`expr = rule.expression.strip().upper()` and dispatches over a closed set —
-`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX` — emitting an error-severity `DQIssue`
-for anything else (`rules.py:752-764`). A SQL fragment placed in that field is
-not executed; it is reported as an unknown expression.
+The narrowing to a `Literal` proposed below is still open and still needs an
+owner decision: it moves enforcement from dispatch time to validation time,
+which changes what a caller observes.
 
-The docstring is therefore false, and it undersells the design: a closed
-keyword set has **no SQL injection surface at all**, which is a stronger
-safety property than the docstring implies. `DQT-02` parameterised the rule
+The original finding, kept for the record:
+
+`common/models.py` documented `RuleConfig.expression` as "A DSL keyword or SQL
+fragment defining the check". There was no SQL-fragment path. `sql/rules.py`
+normalised the field and dispatched over a closed set, emitting an
+error-severity `DQIssue` for anything else. A SQL fragment placed in that field
+was not executed; it was reported as an unknown expression.
+
+The docstring was therefore false, and it undersold the design: a closed
+keyword set has **no SQL injection surface at all**, which is a stronger safety
+property than the docstring implied. `DQT-02` parameterised the rule
 *parameters*; this field was never an injection vector in the first place.
-
-Proposed fix: correct the docstring on both `models.py:395` and `models.py:600`
-to describe the closed vocabulary, and say plainly that unknown values produce
-an error-severity issue rather than being executed. Consider narrowing the type
-to a `Literal` so the closed set is enforced at validation time instead of at
-dispatch time — that is a behaviour change and needs an owner decision.
 
 ### `NEW-L` · `doc_audit.py` baseline keys are not portable across platforms
 
@@ -448,24 +496,103 @@ baseline. The tool is vendored verbatim from the engineering standard and the
 roadmap says not to rewrite it, so this must be fixed upstream in the standard's
 copy and re-vendored — not patched here.
 
-### `NEW-M` · The declared version claimed a release that never happened
+### `NEW-M` · The declared version claimed a release that never happened — **fixed**
 
-**Severity:** low — a false claim, not a runtime fault · **Found:** 2026-09-04
+**Severity:** was low — a false claim, not a runtime fault · **Found:**
+2026-09-04 · **Fixed:** the project is at **1.8.0** with tagged releases
+(`v0.5.0` … `v1.8.0`); `CHANGELOG.md` records each. Re-checked 2026-12-13.
+
+The original finding, kept for the record:
 
 `pyproject.toml` and `src/dqt/__init__.py` both declared `0.1.0` from the
-beginning, while `git tag -l` is empty, no package has been published, and
-`docs/PLAN-TDD.md`'s own cut line defines v0.1 as its units 1-9 — of which
-three have landed. The number asserted a release that does not exist and a
+beginning, while `git tag -l` was empty, no package had been published, and
+`docs/PLAN-TDD.md`'s own cut line defined v0.1 as its units 1-9 — of which
+three had landed. The number asserted a release that did not exist and a
 maturity the project had not reached.
 
 A version string is a claim, and `docs/HONESTY-GATE.md` governs claims. Fixed
-by setting `0.1.0.dev0`, which states the intent without asserting the
-release. `0.1.0` becomes true when units 1-9 land and the tag is cut.
+by setting `0.1.0.dev0`, which stated the intent without asserting the release.
+`0.1.0` became true when units 1-9 landed and the tag was cut.
+
+Held by `tests/unit/test_version.py` and
+`tests/unit/test_docs_match_the_code.py`, which pin the version string across
+`_version.py`, `pyproject.toml`, `README.md` and `docs/00-START-HERE.md` so the
+four cannot drift apart again.
 
 Remaining gap: there is still no release process — no tagging convention, no
 deprecation policy, and until now no `CHANGELOG.md`. `CHANGELOG.md` is added
 alongside this fix; the other two are listed as hard gates for 1.0.0 in
 `docs/PROPOSAL-v1.0-roadmap.md` and need an owner decision.
+
+### `NEW-N` · `revert()` overwrites post-apply edits without warning — **fixed**
+
+**Severity:** high — silent data loss on a write path · **Found:** 2026-12-13
+audit · **Fixed:** 2026-12-13, on branch `audit-remediation-2026-12-13` (PR #85).
+
+`cleanse_apply` refuses a plan whose fingerprint no longer matches the data,
+but `revert` replayed its log unconditionally. A DBA who applied a plan, then
+fixed something by hand, then reverted had the hand fix silently overwritten
+by the plan's recorded before-values — destroying work that exists in no log,
+while the revert itself reported success. The deduplicate shape was worse in
+kind: a row reinserted by hand after the plan deleted it met a blind
+`INSERT`, which on a primary-keyed table crashes with a raw
+`sqlite3.IntegrityError` and on a `rowid`-addressed table duplicates the row.
+
+The gap was disclosed in `docs/GETTING-STARTED.md` ("Known gap, being fixed")
+and listed in `docs/00-START-HERE.md` §3.2 — which claimed it was "tracked in
+`docs/BACKLOG.md`" when no entry existed here. A document pointing at a
+record that does not exist is the same defect this section exists to prevent,
+in miniature; this entry is that record. Per §2 it carries a `NEW-x`
+placeholder until the roadmap owner assigns a real ID.
+
+> **Renumbered the day it landed, and the miss is worth recording.** This
+> entry was first numbered `NEW-Z`, which is already this repo's sampling ID
+> (`CHANGELOG.md` 1.1.0; the ID lives in `models.py`, `test_sampling.py` and
+> the CHANGELOG, not in this file). An enumeration of `BACKLOG.md` alone
+> missed it — the same enumerate-one-source failure this section's own
+> history is full of. The free letters at landing time were N, O, P, Q, R.
+
+**The fix** mirrors the apply-side guard. Before writing anything, `revert`
+checks every log entry against the live data (`cleansing.py`
+`_assert_untouched_since_apply`):
+
+- a value change must still hold the value the plan wrote. The comparison is
+  done in SQL, so the column's own affinity governs it — the same rules that
+  governed the write — and is NULL-safe, so a row edited to NULL is caught
+  rather than compared against nothing.
+- a deleted row must still be absent, because undoing a deletion is an
+  INSERT and a row that exists again would get a second copy.
+
+Any mismatch raises `CleansingError` naming up to five changed entries and
+counting the rest, and writes nothing. Cost: one indexed SELECT per log
+entry, addressed by the row identity (the primary key where the table has
+one) — the cost grows with the plan's change count, not with the table size.
+
+Owner decision, 2026-12-13: hard refusal (not warn-and-proceed, and not a
+`force` escape hatch). A caller who followed the documented guidance — do not
+revert a plan on a table changed since it was applied — never sees the new
+exception; one who ignored it was relying on silent destruction.
+
+Held by `tests/unit/sql/test_revert_stale_check.py`: five refusal tests (the
+red side of the honesty-gate transcript below) and two round-trip tests that
+guard against false positives — an untouched plan still reverts exactly, for
+both operations.
+
+Transcript (red → fix → green), against the tree at `df16968`:
+
+```
+$ python -m pytest tests/unit/sql/test_revert_stale_check.py -v     # pre-fix
+FAILED ...::test_a_value_edited_after_apply_is_not_overwritten   (DID NOT RAISE)
+FAILED ...::test_a_row_deleted_after_apply_is_reported            (DID NOT RAISE)
+FAILED ...::test_a_value_set_to_null_after_apply_is_caught        (DID NOT RAISE)
+FAILED ...::test_a_reinserted_deleted_row_is_not_duplicated       (sqlite3.IntegrityError: UNIQUE constraint failed: people.id)
+FAILED ...::test_the_refusal_names_what_changed                   (DID NOT RAISE)
+PASSED ...::TestRevertStillWorksWhenNothingChanged (2 tests)
+5 failed, 2 passed
+
+$ python -m pytest tests/unit/sql/test_revert_stale_check.py -v     # post-fix
+7 passed
+```
 
 ## 3. Open design questions — owner decisions, not agent decisions
 
@@ -474,9 +601,24 @@ the implemented code does not do. Per the roadmap's precedence rule, a conflict
 about *what the software should do* is escalated, not resolved unilaterally.
 They are recorded here so nobody implements one by assuming it was settled.
 
-**Q1. Should `cleanse` stay on the `run()` call path?**
-`run()` calls `self.cleanse(result)` unconditionally at stage 5; it reaches a
-pass-through today. `DQT-03` addressed the danger with read-only enforcement and
+> **Status re-checked 2026-12-13.** `Q1` and `Q2` were settled on 2026-08-26
+> and implemented by `DQT-05`; they are marked below so nobody re-opens them.
+> `Q3` and `Q4` are **still open** and still need an owner. The section header
+> used to imply all four were undecided, which was wrong in one direction and
+> right in the other.
+
+**Q1. Should `cleanse` stay on the `run()` call path? — DECIDED 2026-08-26,
+implemented by `DQT-05`.**
+The stronger philosophy won: separation of paths, not defence in depth.
+`run()` has no cleansing stage at all, and the separation is **structural**
+rather than a default — `tests/unit/test_architecture.py::TestProfilingCannotMutate`
+fails on any cleansing import in `pipeline.py` or on a `cleanse` attribute on
+`DQTPipeline`, and `tools/arch_audit.py` enforces the same rule in CI. Do not
+re-open this; it is held by a test, not by a convention.
+
+The original question, kept for the record:
+`run()` called `self.cleanse(result)` unconditionally at stage 5; it reached a
+pass-through. `DQT-03` addressed the danger with read-only enforcement and
 `dry_run=True` by default. `CONVENTIONS-DQT.md` §1 proposes something stronger —
 removing the call entirely in favour of separate `cleanse_plan()` /
 `cleanse_apply()` entry points — on the grounds that a profiling run should not
@@ -484,27 +626,40 @@ be *structurally capable* of mutating what it profiles. These are two different
 safety philosophies (defence in depth vs. separation of paths) and both are
 defensible. **Not decided.**
 
-**Q2. `plan`/`apply` with a `plan_id`, or `--dry-run`?**
+**Q2. `plan`/`apply` with a `plan_id`, or `--dry-run`? — DECIDED 2026-08-26,
+implemented by `DQT-05`.**
+The stricter form won, and both exist: `cleanse_plan()` computes and persists a
+plan against a `plan_id`, `cleanse_apply()` replays the reviewed plan rather
+than recomputing it, and `revert()` undoes it from the persisted log.
+`cleanse_apply` also refuses a plan whose fingerprint no longer matches the
+data, so a stale plan cannot record before-values that no longer describe
+what is there. `dry_run` survives on the deprecated `apply_cleansing`. Do not
+re-open this.
+
+The original question, kept for the record:
 `DQT-03` shipped `dry_run`. `CONVENTIONS-DQT.md` §1 (S2) specifies a stricter
 four-condition `apply` mode requiring a preceding plan run whose `plan_id` is
 passed in. The stricter form is a superset; whether the extra ceremony is worth
-it is an owner call. **Not decided.**
+it was an owner call.
 
-**Q3. Is `DELETE` permitted as a cleansing primitive?**
-Deduplication currently uses `DELETE` with a `not_null_guard` added during the
-Phase 0 remediation. `CONVENTIONS-DQT.md` §1 (S5) proposes banning it in v0.1 in
-favour of mark/quarantine. That would change existing, tested behaviour.
-**Not decided.**
+**Q3. Is `DELETE` permitted as a cleansing primitive? — STILL OPEN.**
+No decision has landed. `deduplicate` still issues `DELETE`, guarded by a
+`not_null_guard` so a NULL-keyed row is never treated as a duplicate of
+another, and the deletion is logged with the whole row so `revert()` can
+reinsert it. The mark/quarantine alternative in `CONVENTIONS-DQT.md` §1 (S5)
+was **not** adopted. This changes existing, tested behaviour, so it stays an
+owner call.
 
-**Q4. Separate read and write connections?**
-`CONVENTIONS-DQT.md` §1 (S1) proposes two separately credentialed connections so
-the read-only guarantee is auditable by a DBA who is not reading the source.
-`DQT-03` instead enforces read-only on the single connection (`mode=ro` on
-SQLite). The proposal is stronger but is a larger change and interacts with
-`DQT-08`'s driver decision. **Not decided.**
+**Q4. Separate read and write connections? — STILL OPEN.**
+No decision has landed. `sql/_connect.py` exposes a single `get_connection`;
+there is no separately credentialed write connection. `DQT-03` enforces
+read-only on that one connection instead (`mode=ro` on SQLite, a read-only
+session on PostgreSQL, advisory plus a `RuntimeWarning` on SQL Server). The
+two-connection proposal in `CONVENTIONS-DQT.md` §1 (S1) is stronger and is
+still a proposal — which is why that section is marked as such.
 
-Until each of these is decided, the corresponding text in `CONVENTIONS-DQT.md`
-§1 is marked as a proposal, not as a requirement.
+Until Q3 and Q4 are decided, the corresponding text in `CONVENTIONS-DQT.md`
+§1 stays marked as a proposal, not as a requirement.
 
 ---
 

@@ -12,7 +12,7 @@ ecosystem `ROADMAP.md` (`DQT-01` … `DQT-09`), not from this repository.
 
 DQT is a **SQL-first, DBA-oriented data-quality toolkit**. In scope: schema
 discovery, profiling, diagnostics, rules, cleansing, metrics, monitoring,
-reporting — all against live SQL databases (SQLite, Postgres).
+reporting — all against live SQL databases (SQLite, PostgreSQL, SQL Server).
 
 Non-goals — do not add code for these, even incidentally:
 - Service/performance monitoring (latency, CPU, wait stats, uptime).
@@ -51,24 +51,39 @@ Do not repeat this:
 
   ```bash
   ruff check src/ tests/ && ruff format --check src/ tests/ && \
-  mypy src/dqt/ --strict && pytest --cov=src/dqt --cov-fail-under=80
+  mypy src/dqt/ --strict && pytest --cov=src/dqt
   ```
+
+  No `--cov-fail-under` on the command line. The floor lives in
+  `pyproject.toml` and a flag would silently override it — which is exactly the
+  two-number failure `tests/unit/test_coverage_gate.py` exists to prevent. The
+  floor is **95**, not 80; a command that says 80 passes locally and fails CI.
 
 ## SQL safety rules
 
 DQT executes SQL built from user-supplied config (rule files, connection
 strings) against production databases. Two rules, no exceptions:
 
-- **All identifiers (table/column/schema names) go through a single quoting
-  path.** Never string-interpolate a raw identifier into SQL.
+- **All identifiers (table/column/schema names) go through the dialect you are
+  holding.** Never string-interpolate a raw identifier into SQL. Ask
+  `dialect.quote_identifier(...)` / `dialect.qualified_identifier(...)`, not
+  `dqt.sql._identifiers`: that module resolves a dialect *by name* and defaults
+  the name to SQLite, which is wrong on the other two engines. SQL Server needs
+  brackets, and PostgreSQL must not have a real `main` schema qualifier dropped
+  — dropping it silently retargets a write at whatever `search_path` resolves.
+  `tests/unit/test_architecture.py::TestQuotingComesFromTheLiveDialect` fails on
+  the fallback import.
 - **All literal values are bound parameters, never interpolated.** If you
   find yourself writing `f"... = {value}"` inside a SQL string, stop — use
   `?`/`%s` placeholders and pass `value` as a parameter instead.
 
-(Note: `sql/rules.py` still interpolates rule parameter values and does not
-fully quote table identifiers on this branch — a known, tracked gap, not a
-pattern to copy. `DQT-critical-review.md` §1.3 reproduced a working exploit
-through it. `DQT-02` fixes it.)
+(`DQT-02` landed both of these. An earlier note here described the rules
+engine as an open injection vector; that was stale when it was written down
+and is wrong now. Every rule literal is bound and every identifier is quoted.
+The exploit reproduction and the regression tests are in
+`tests/unit/sql/test_sql_injection.py`. A stale status claim is a defect under
+this repo's own honesty gate — in either direction, and understating a closed
+security property counts.)
 
 ## Architecture rules
 
@@ -136,8 +151,11 @@ Run, in order, and don't report success unless every one passes:
 ruff check src/ tests/
 ruff format --check src/ tests/
 mypy src/dqt/ --strict
-pytest --cov=src/dqt --cov-fail-under=80
+pytest --cov=src/dqt
 ```
+
+The coverage floor is set in `pyproject.toml` (`fail_under = 95`) and is not
+passed on the command line — see the note above for why.
 
 If you changed the CLI or pipeline behavior, also run it against a real
 SQLite file and confirm the exit code and output, not just the test suite —

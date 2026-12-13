@@ -8,12 +8,18 @@
 #   typecheck     mypy --strict on src/
 #   docs          tools/doc_audit.py and tools/arch_audit.py, zero tolerated
 #                 violations in either (DOC-01, DOC-02, ARC-01)
-#   test-unit     pytest tests/unit/ with coverage (threshold 80 %)
+#   test-unit     pytest tests/unit/ with coverage (floor 95, set in
+#                 pyproject.toml — deliberately not passed as a flag here)
 #   test-integration  pytest tests/integration/ (SQLite; no coverage gate)
+#   test-postgres     pytest tests/integration/ against a live PostgreSQL 16
+#   test-sqlserver     pytest tests/integration/ against a live SQL Server 2022
 #
-# All jobs run on both Python 3.11 and 3.12, except `docs`: the gate's result
+# Both server jobs fail if their suite skips: a skipped suite reports green and
+# proves nothing, and these two exist to produce evidence.
+#
+# All jobs run on Python 3.11, 3.12 and 3.14, except `docs`: the gate's result
 # depends only on docstring text via `ast.parse`, not on interpreter version,
-# so running it twice would burn CI minutes without adding coverage.
+# so running it three times would burn CI minutes without adding coverage.
 
 name: CI
 

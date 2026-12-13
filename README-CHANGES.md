@@ -1,5 +1,18 @@
 # DQT Document Review — Deliverables Index
 
+> **Historical record. Not current state.** Produced 15 August 2026, against
+> DQT 0.1.0. Nothing below describes the project as it is now — read
+> `docs/00-START-HERE.md` §3 for the re-verified state, and `CHANGELOG.md` for
+> what has shipped since. `docs/00-START-HERE.md` §1 ranks dated reviews as
+> "historical record only"; this file is one. It is kept because it records
+> *why* several conventions read as they do, and deleting the reasoning would
+> lose more than keeping a stale index costs.
+>
+> Two entries below are known-stale even as history: the `SKILL-dqt-*.md` rows
+> name files that have since been removed (their replacements are
+> `docs/guides/GUIDE-dqt-*.md`), and the second action item was fixed by
+> `DQT-02`.
+
 Produced 15 August 2026. Persian critical review + corrected English documents.
 
 | File | Replaces | Nature of change |
@@ -18,8 +31,14 @@ Produced 15 August 2026. Persian critical review + corrected English documents.
 
 ## The two things to act on first
 
+*Both are closed. Kept as the record of what was wrong at the time.*
+
 1. **§S1–S5 of `CONVENTIONS-DQT.md`** — the cleansing safety model. The previously
    recorded task "wire `cleanse` into `run()`" would make the default profiling
-   run mutate production. It is formally withdrawn.
-2. **§S6a** — `range` bounds from rule YAML are interpolated into SQL as literals.
-   Bind them.
+   run mutate production. It is formally withdrawn, and `run()` still cannot
+   reach a cleansing call: `tests/unit/test_architecture.py::TestProfilingCannotMutate`
+   and `tools/arch_audit.py` both enforce that structurally.
+2. **§S6a** — `range` bounds from rule YAML were interpolated into SQL as
+   literals. Fixed by `DQT-02` (merged via PR #3, `e72d93d`): every literal is
+   now a DBAPI bind parameter. The exploit reproduction and the regression tests
+   are in `tests/unit/sql/test_sql_injection.py`.

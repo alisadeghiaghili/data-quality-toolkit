@@ -289,6 +289,102 @@ def load_rules_from_files(paths: list[str | Path]) -> list[RuleConfig]:
     return list(merged.values())
 
 
+def load_connection_and_pipeline(
+    path: str | Path,
+) -> tuple[ConnectionConfig, DQPipelineConfig]:
+    """Read one file into both a connection config and a pipeline config.
+
+    A single file cannot be handed to :func:`load_connection` *and*
+    :func:`load_pipeline` whole. Both models declare ``extra="forbid"``, and
+    each requires a key the other refuses: :class:`ConnectionConfig` needs
+    ``id`` and forbids ``connection_id``, while :class:`DQPipelineConfig`
+    needs ``connection_id`` and forbids ``id``. No dict satisfies both, so
+    every combined file was rejected -- which is why
+    :func:`dqt.from_yaml_config` could never once succeed.
+
+    So the file is read once and split: each model receives only the keys it
+    declares. A key that *neither* model declares is still refused, because
+    ``extra="forbid"`` exists so a misspelled key is an error rather than a
+    silently ignored instruction, and splitting per model would otherwise
+    swallow exactly the typo it was meant to catch.
+
+    Not in :data:`__all__`: this is internal machinery for
+    :func:`dqt.from_yaml_config`, not a second way for the world to read a
+    config file.
+
+    Args:
+        path: Path to a YAML or JSON file holding both sets of keys.
+
+    Returns:
+        The connection config and the pipeline config, in that order.
+
+    Raises:
+        FileNotFoundError: If the file does not exist.
+        ImportError: If the file is YAML and PyYAML is not installed.
+        ValueError: If parsing fails, the top level is not a mapping, a key
+            belongs to neither model, or either model rejects its subset.
+
+    Example::
+
+        connection, pipeline = load_connection_and_pipeline("dqt.yaml")
+        assert pipeline.connection_id == connection.id
+    """
+    source = Path(path)
+    data = _expand_env(_read_file(source))
+
+    unclaimed = _unclaimed_keys(data, (ConnectionConfig, DQPipelineConfig))
+    if unclaimed:
+        raise ValueError(
+            f"Config file {source} contains key(s) no DQT config model declares: "
+            f"{sorted(unclaimed)}. Check for a misspelling -- DQT refuses unknown "
+            "keys rather than ignoring them, so a typo would otherwise be read as "
+            "an instruction to do nothing."
+        )
+
+    return (
+        _validate(ConnectionConfig, _select(ConnectionConfig, data, source), source),
+        _validate(DQPipelineConfig, _select(DQPipelineConfig, data, source), source),
+    )
+
+
+def _select(model: type[T], data: dict[str, Any], source: Path) -> dict[str, Any]:
+    """Keep only the keys *model* declares, for a dict shared by several.
+
+    Args:
+        model: The model whose fields define the accepted keys.
+        data: The raw combined mapping.
+        source: Path, unused beyond keeping the signature uniform with
+            :func:`_validate`.
+
+    Returns:
+        A dict containing *data*'s keys that *model* declares.
+
+    Example::
+
+        subset = _select(ConnectionConfig, {"id": "x", "dsn": "d"}, Path("c.yaml"))
+        assert subset == {"id": "x", "dsn": "d"}
+    """
+    declared = set(model.model_fields)
+    return {key: value for key, value in data.items() if key in declared}
+
+
+def _unclaimed_keys(data: dict[str, Any], models: tuple[type[Any], ...]) -> set[str]:
+    """Return the keys of *data* that none of *models* declares.
+
+    Args:
+        data: The raw combined mapping.
+        models: Every model the mapping is being split between.
+
+    Returns:
+        Key names belonging to no model, or an empty set.
+
+    Example:
+        assert _unclaimed_keys({"id": "x"}, (ConnectionConfig,)) == set()
+    """
+    known = set().union(*(set(model.model_fields) for model in models))
+    return set(data) - known
+
+
 __all__ = [
     "load_connection",
     "load_pipeline",

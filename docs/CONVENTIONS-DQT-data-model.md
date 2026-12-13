@@ -4,7 +4,7 @@
 > Ranked below `docs/CONVENTIONS-DQT.md` — see `00-START-HERE.md` §1. Where this
 > document and the code disagree, the code wins and this document is the bug.
 
-**Verified against source:** 2026-08-17 at commit `4629925`.
+**Verified against source:** 2026-12-13 at commit `c08feb4`.
 
 ---
 
@@ -16,16 +16,21 @@ file.
 
 | Family | Mechanism | Classes | Validation |
 |---|---|---|---|
-| **Result models** | plain `@dataclass` | `DQMetric`, `DQIssue`, `ColumnResult`, `TableResult`, `SchemaResult`, `RuleResult`, `RuleRunResult`, `PipelineResult`, `Rule` | **None at runtime.** Type hints only. |
-| **Config models** | Pydantic v2 `BaseModel` | `SamplingConfig`, `RuleScope`, `ConnectionConfig`, `DQPipelineConfig`, `RuleConfig` | Full Pydantic validation, plus `field_validator` / `model_validator`. |
+| **Result models** | plain `@dataclass` | `StageError`, `DQMetric`, `DQIssue`, `ColumnResult`, `TableResult`, `SchemaResult`, `RuleResult`, `RuleRunResult`, `PipelineResult`, `Rule`, `CleansingConfig`, `CleansingLog`, `CleansingResult`, `CleansingPlan` | Type hints only — except `DQMetric`, whose `__post_init__` enforces the `dimension`/`metric_name` split and the closed `DQDimension` set. |
+| **Config models** | Pydantic v2 `BaseModel` | `SamplingConfig`, `ClassificationConfig`, `TimelinessConfig`, `MissingnessConfig`, `MonitoringConfig`, `ProfilingConfig`, `RuleScope`, `ConnectionConfig`, `DQPipelineConfig`, `RuleConfig` | Full Pydantic validation, plus `field_validator` / `model_validator`. Every one sets `extra="forbid"`. |
 
 Consequences you must design around:
 
-- **Result models accept anything the type checker lets through.** Constructing a
-  `DQMetric` with `score=17.4` or `dimension="banana"` succeeds at runtime. Only
-  `mypy --strict` catches shape errors, and it cannot catch value errors. Where a
-  result value must be constrained, the constraint belongs either in the emitting
-  code or in a storage `CHECK` — not in a docstring.
+- **Result models accept anything the type checker lets through — with one
+  exception.** `DQMetric.__post_init__` raises `ValueError` when both or neither
+  of `dimension` / `metric_name` is set, or when `dimension` is outside the
+  closed six-value set. Everywhere else runtime validation is absent: a
+  `DQIssue` with `dimension="banana"`, or a `DQMetric` with `score=17.4`,
+  constructs cleanly. Only `mypy --strict` catches shape errors, and it cannot
+  catch value errors. Where a result value must be constrained, the constraint
+  belongs either in the emitting code or in a storage `CHECK` — not in a
+  docstring. (`DQIssue.dimension` is still free-form `str`; only `DQMetric`'s
+  is closed.)
 - **Config models validate at load.** Anything read from YAML/JSON goes through
   Pydantic and fails loudly on bad input. This is the correct boundary and should
   stay.
@@ -40,9 +45,16 @@ Type aliases (`Literal`, exported):
 RunStatus     = Literal["success", "failed", "partial"]
 IssueSeverity = Literal["info", "warning", "error", "critical"]
 RuleStatus    = Literal["pass", "fail", "error"]
+DQDimension   = Literal["completeness", "validity", "uniqueness",
+                        "consistency", "referential_integrity", "timeliness"]
 ```
 
-There is no `DQDimension` alias yet. Adding one is `BACKLOG.md` `NEW-A`.
+`DQDimension` exists and is the closed six-value set from
+`CONVENTIONS-DQT.md` §0.1; it is exported from the `dqt` package root and
+enforced at runtime by `DQMetric.__post_init__` and in the storage DDL by
+`CHECK`s (§4.2–§4.3). `BACKLOG.md` `NEW-A` is fixed. Adding a seventh value
+means editing `CONVENTIONS-DQT.md` §0.1 first — the alias is downstream of the
+document, not the other way round.
 
 ---
 
@@ -84,24 +96,34 @@ tables: dict[str, TableResult]           = {}   # keyed "schema.table"
 metrics: list[DQMetric]                  = []   # canonical
 issues: list[DQIssue]                    = []   # canonical
 rules_run: list[RuleRunResult]           = []
+dqt_version: str                         = ""
 external_analyses: dict[str, dict[str, Any]] = {}
+stage_errors: list[StageError]           = []
 ```
 
 Two notes:
 
-- `status` can only ever hold `"success"` today — `run()` hardcodes it and no
-  stage is wrapped in error handling. See `BACKLOG.md` `NEW-B`. There is no
-  `stage_errors` field yet; `NEW-B` adds one.
-- `external_analyses` exists and **nothing reads it.** `reports.py` renders no
-  panel from it. Either render the panel or delete the field (`NEW-E`). A field
-  nothing reads is a promise nothing keeps.
+- `status` is derived from what actually happened, not hardcoded: a failure in
+  the discover → profile → diagnose chain makes the run `"failed"`; any other
+  stage failure — or a rule file that could not be loaded — makes it
+  `"partial"`; otherwise `"success"` (`sql/pipeline.py::run`). `stage_errors`
+  records each stage that did not complete as a `StageError` (`stage`,
+  `message`, `exception_type`), which is what makes a non-`"success"` status
+  explainable rather than merely reported. Failed and partial runs are
+  persisted like any other. Tests:
+  `tests/unit/sql/test_pipeline.py::TestRunReportsFailure` (`NEW-B`, landed).
+- `external_analyses` is written only by bridge modules (`bridges/`) and **is
+  read:** `reports.py::_external_section` renders a panel from it, omitted
+  entirely when no bridge ran rather than rendered empty (`NEW-E`, fixed).
+  Tests: `tests/unit/bridges/test_report_panel.py`.
 
 ### 2.2 `DQMetric`
 
 ```python
 run_id: str
-dimension: str
 score: float
+dimension: DQDimension | None = None
+metric_name: str | None       = None
 schema_name: str | None  = None
 table_name: str | None   = None
 column_name: str | None  = None
@@ -112,19 +134,24 @@ metadata: dict[str, Any] = {}
 Scope is implied by which of the three name fields are set: all `None` = global,
 `schema_name` only = schema level, and so on.
 
-> **⚠ `dimension` is overloaded.** It is typed `str`, and emitters disagree about
-> what it means:
->
-> | Emitter | Values written to `dimension` |
-> |---|---|
-> | `diagnostics.py` | `completeness` — a real dimension |
-> | `rules.py` | whatever the rule declares — a real dimension |
-> | `metrics.py` | `table_count`, `column_count`, `average_completeness` — **metric names** |
-> | `profiling.py` | `row_count` (metric name), `completeness` (dimension) |
->
-> Any `GROUP BY dimension`, per-dimension score, or dimension filter is wrong
-> until `NEW-A` adds a separate `metric_name` field and a closed `DQDimension`
-> type. Do not build dashboards, trends, or scorecards on this field first.
+`dimension` and `metric_name` are mutually exclusive and exactly one must be
+set: `__post_init__` raises `ValueError` if both or neither are given, or if
+`dimension` is outside the closed six-value set. A quality judgement carries
+`dimension`; a raw measurement carries `metric_name` (`row_count`,
+`table_count`, `column_count`, `average_completeness`, `max_age_days`, …). The
+emitters agree now — `sql/metrics.py` and `sql/profiling.py` write
+measurements to `metric_name` and judgements to `dimension`. This is the
+`NEW-A` fix, and the same rules are enforced in the DDL (§4.2), so direct SQL
+cannot store a row the model would refuse. Tests:
+`tests/unit/common/test_models.py` (`test_dq_dimension_is_a_closed_literal`,
+`test_an_unknown_dimension_is_rejected`,
+`test_a_quality_score_carries_a_dimension_and_no_metric_name`,
+`test_a_raw_measurement_carries_a_metric_name_and_no_dimension`),
+`tests/unit/common/test_storage_constraints.py`.
+
+`GROUP BY dimension` is sound again — but a dimension filter matches only
+judgement rows; measurement rows have `dimension IS NULL`, and filtering them
+out silently is the mistake to avoid when building scorecards.
 
 ### 2.3 `DQIssue`
 
@@ -155,11 +182,20 @@ Navigational views (see §1), each carrying its own `metrics` and `issues` lists
 - `SchemaResult`: `schema_name`, `tables: list[str]`, `metrics`, `issues`.
 - `TableResult`: `schema_name`, `table_name`, `columns: list[ColumnResult]`,
   `metrics`, `issues`.
-- `ColumnResult`: `schema_name`, `table_name`, `column_name`, `type` (raw DB
-  type), `semantic_type: str | None`, `metrics`, `issues`.
+- `ColumnResult`: `schema_name`, `table_name`, `column_name`, `db_type` (raw DB
+  type), `semantic_type: str | None`, `metrics`, `issues`. The design document
+  names the field `type`; it is stored as `db_type` to avoid shadowing the
+  Python built-in, and serialization layers map it back to `"type"` in external
+  representations.
 
-`semantic_type` is populated by the classification module, which does not exist.
-It is `None` in every run today.
+`semantic_type` is populated by the classification module
+(`dqt/classification.py`, driven by `sql/semantic_typing.py`) when
+`ClassificationConfig.enabled` is set — which it is not by default, because
+classification is the only stage that reads real values rather than aggregates.
+So it is `None` unless classification was asked for; when enabled, a column
+that was examined and matched nothing is `"unknown"`, and one never examined is
+absent. Tests: `tests/unit/sql/test_classification_runs.py`
+(`TestItIsOffUnlessAskedFor`, `TestWhenEnabledItClassifies`).
 
 ### 2.5 `Rule` / `RuleResult` / `RuleRunResult`
 
@@ -172,12 +208,19 @@ It is `None` in every run today.
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly four values — `not_null`, `unique`,
-`range`, `regex`. Unknown expressions are rejected with an `error` issue rather
-than executed. **Preserve this.** It is the single design decision keeping rule
-files from being arbitrary code execution, and it should not be relaxed into a
-raw-SQL escape hatch without the allowlist and privilege model described in
-`CONVENTIONS-DQT.md` §1 (S6).
+The `expression` field accepts exactly eight values, normalised to upper case
+and dispatched in `sql/rules.py`: five column-level — `NOT NULL`, `UNIQUE`,
+`RANGE`, `REGEX`, `REFERENCE` — and three table-level (`TABLE_LEVEL_EXPRESSIONS`)
+— `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`. The same eight are
+documented for users in `docs/GETTING-STARTED.md`. Unknown expressions are
+rejected with an `error` issue rather than executed. **Preserve this.** It is
+the single design decision keeping rule files from being arbitrary code
+execution, and it should not be relaxed into a raw-SQL escape hatch without the
+allowlist and privilege model described in `CONVENTIONS-DQT.md` §1 (S6). Tests:
+`tests/unit/sql/test_rules.py` (including
+`test_unknown_expression_produces_error_issue`),
+`tests/unit/sql/test_table_rules.py` (the three table-level expressions),
+`tests/unit/sql/test_rules_grouped.py` (`REFERENCE`).
 
 ---
 
@@ -185,9 +228,22 @@ raw-SQL escape hatch without the allowlist and privilege model described in
 
 ### 3.1 `SamplingConfig`
 
-`strategy`, `limit`, `seed`. Drives the sampled-profiling path described in
-`BACKLOG.md` `NEW-F`/sampling (no ID yet) — which is not built yet, so this model is currently
-accepted and ignored.
+```python
+strategy: Literal["random", "first_n"] = "random"
+limit: int = 10_000        # must be > 0; above the table's size reads everything
+seed: int | None = None
+```
+
+Honoured by profiling: the pipeline passes `sampling` through to `SqlProfiler`,
+which reads a bounded sample instead of every row and records that the profile
+was sampled, so a reader never has to guess which kind of number they are
+looking at. **Rules never sample** — deliberately: a profile is a description,
+a rule is a verdict. A `seed` with `strategy="random"` is refused rather than
+ignored (no dialect can seed one inside a single scalar subquery); with
+`first_n` it is accepted and harmless. Tests:
+`tests/unit/sql/test_sampling.py` (`TestProfilingHonoursTheSetting`,
+`TestThePipelinePassesTheConfigThrough`,
+`TestASampledNumberSaysSo`).
 
 ### 3.2 `RuleScope`
 
@@ -200,31 +256,88 @@ must cover (`DQT-02`).
 
 ### 3.3 `ConnectionConfig`
 
-`id`, `dsn`, `read_only`, `ssl`.
+`id`, `dsn`, `read_only: bool = True`, `ssl`. A blank or whitespace-only `dsn`
+is rejected by a field validator.
 
-> `read_only` is currently **advisory metadata** — it records intent, it does not
-> enforce anything. The enforcement mechanism is the two-connection split in
-> `CONVENTIONS-DQT.md` §1 (S1), which is `DQT-03`/`DQT-05`. Do not read a `read_only: true` in a
-> config and conclude the run cannot write.
+> `read_only` defaults to `True` and is **enforced at the connection layer**
+> (`sql/_connect.py::get_connection`, the single place a user-database
+> connection is opened): SQLite opens `file:<path>?mode=ro`, so a write raises
+> `sqlite3.OperationalError`; PostgreSQL sets psycopg v3's `read_only`
+> property on the connection before any transaction begins, which makes every
+> subsequent transaction read-only at the server — and CI runs the four-hash
+> proof against a live PostgreSQL 16 to show the guard and the server agree.
+> SQL Server is the one dialect whose enforcement is **advisory**: a
+> `read_only=True` connection
+> there emits a `RuntimeWarning` — DQT still refuses to build mutating SQL, but
+> the database will not stop a write that reaches it.
+> `apply_cleansing` additionally refuses mutating operations on a read-only
+> connection (`ReadOnlyViolationError`) before any statement is built, and
+> `dry_run=True` is its default. Tests:
+> `tests/unit/sql/test_read_only.py` (four-hash checksum proof,
+> `TestFourHashChecksumProof`), `tests/unit/sql/test_connect.py`
+> (`TestReadOnlyIsEnforcedOnEveryPath`, `TestAdvisoryReadOnlyIsAnnounced`),
+> `tests/integration/test_read_only_proof.py`
+> (`TestTheFourHashProofHoldsOnEveryServer` — live PostgreSQL and SQL Server;
+> the SQLite proof is the unit-level one above).
+> The two-connection split in `CONVENTIONS-DQT.md` §1 (S1) remains an open
+> proposal, not a shipped mechanism.
 
 ### 3.4 `DQPipelineConfig`
 
 `connection_id`, `include_schemas`, `exclude_schemas`, `include_tables`,
-`exclude_tables`, `sampling`, `metric_thresholds`, `rule_files`.
+`exclude_tables`, `sampling`, `profiling`, `classification`, `timeliness`,
+`monitoring`, `missingness`, `metric_thresholds`, `rule_files`. The five stage
+configs (§3.6) are all optional; omitting one is meaningful, not a missing
+default. A model validator refuses a config that both includes and excludes the
+same schema or table name, and a field validator refuses `metric_thresholds`
+outside `[0.0, 1.0]`.
 
 `rule_files` is the executable-input surface. See `CONVENTIONS-DQT.md` §1 (S6).
 
 ### 3.5 `RuleConfig`
 
 `name`, `dimension`, `severity`, `scope`, `expression`, `params`. The serialized
-form of `Rule`; this is what a YAML rule file deserializes into.
+form of `Rule`; this is what a YAML rule file deserializes into. A name
+containing a space is refused, and non-numeric `params.min`/`params.max` are
+refused before the query builder ever sees them.
+
+### 3.6 Stage configs
+
+The optional per-stage configs on `DQPipelineConfig`. Every one sets
+`extra="forbid"`, and every key and default below is frozen by
+`tests/unit/test_config_schema_frozen.py` — a default is what a config that
+omits a key means, so changing one is a decision, not a refactor.
+
+- `ProfilingConfig`: `distinct_counts: bool = True`,
+  `approximate_distinct: bool = False`. Only SQL Server offers an estimating
+  distinct count; asking elsewhere is harmless and yields the exact count.
+- `ClassificationConfig`: `enabled: bool = False`, `sample_size: int = 1000`,
+  `minimum_match_ratio: float = 0.8`, `persian_normalization: bool = False`.
+  Off by default: it is the only stage that reads real values rather than
+  aggregates, and the validators exist to recognise national IDs, IBANs and
+  phone numbers.
+- `TimelinessConfig`: `max_age_days: int` (required, `> 0`). Without it the
+  age of the newest row is measured but never judged stale — there is no
+  defensible default.
+- `MonitoringConfig`: `max_score_drop: float` (required, in `(0.0, 1.0]`).
+  Without it drift is recorded but not judged. Only drops are reported; a
+  tolerance on the absolute change would alert whenever the data got cleaner.
+- `MissingnessConfig`: `enabled: bool = False`, `top_patterns: int = 5`. Off by
+  default: it costs a second scan of every table on top of profiling's.
 
 ---
 
 ## 4. Storage schema
 
 SQLite via `common/storage.py` (`RunStore`). The DDL below is what the code
-actually creates.
+actually creates, at `SCHEMA_VERSION = 3`, stamped into `PRAGMA user_version`
+after every statement has run. A store file written by a different DQT version
+is refused on open in both directions rather than migrated — the store is a
+local artifact meant to be recreated. Tests:
+`tests/unit/common/test_store_rule_results.py::TestTheSchemaVersionIsAnInteger`.
+
+Six tables: `runs`, `run_metrics`, `run_issues`, `run_rule_results`,
+`cleansing_plans`, `cleansing_log`.
 
 ### 4.1 `runs`
 
@@ -235,37 +348,64 @@ CREATE TABLE IF NOT EXISTS runs (
     started_at    TEXT NOT NULL,
     ended_at      TEXT NOT NULL,
     status        TEXT NOT NULL
+                  CHECK (status IN ('success', 'failed', 'partial')),
+    dqt_version   TEXT NOT NULL DEFAULT ''
 );
 ```
 
-Missing: `CHECK (status IN ('success','failed','partial'))`. Add in `NEW-A`.
+`dqt_version` records which DQT produced the run; empty means the result did
+not state one, and it is never guessed from what happens to be installed.
+Tests: `tests/unit/common/test_store_rule_results.py::TestRunsRecordWhichDqtProducedThem`,
+`tests/unit/common/test_storage_constraints.py::test_runs_rejects_an_unknown_status`.
 
-Note `ended_at NOT NULL` — a run cannot be persisted mid-flight. When `NEW-B` adds
-partial-result persistence, this constraint has to be revisited alongside it.
+Note `ended_at NOT NULL` — a run cannot be persisted mid-flight. That is
+survivable now that `run()` stamps `ended_at` before persisting whatever
+status it derived (`failed` runs are persisted too), but a future
+partial-result-persistence feature still has to respect it.
 
 ### 4.2 `run_metrics`
 
 ```sql
 CREATE TABLE IF NOT EXISTS run_metrics (
-    ...
-    run_id      TEXT NOT NULL REFERENCES runs(run_id),
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      TEXT    NOT NULL REFERENCES runs(run_id),
     schema_name TEXT,
     table_name  TEXT,
     column_name TEXT,
-    dimension   TEXT NOT NULL,
-    score       REAL NOT NULL,
-    ...
+    -- Nullable: a raw measurement such as row_count is not a quality
+    -- dimension. The CHECK keeps the closed set true in the database,
+    -- not only in Python.
+    dimension   TEXT
+                CHECK (dimension IS NULL OR dimension IN (
+                    'completeness', 'validity', 'uniqueness',
+                    'consistency', 'referential_integrity', 'timeliness'
+                )),
+    metric_name TEXT,
+    score       REAL    NOT NULL,
+    value       REAL,
+    metadata    TEXT    DEFAULT '{}',
+    -- Exactly one of the two, mirroring DQMetric.__post_init__ so direct
+    -- SQL cannot store a row the model would refuse to construct.
+    CHECK ((dimension IS NULL) <> (metric_name IS NULL))
 );
 CREATE INDEX        IF NOT EXISTS idx_run_metrics_run_id       ON run_metrics(run_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_run_metrics_natural_key  ON run_metrics(...);
+CREATE INDEX        IF NOT EXISTS idx_run_metrics_identity     ON run_metrics(COALESCE(schema_name, ''), ...);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_metrics_natural_key  ON run_metrics(run_id, COALESCE(schema_name, ''), ...);
 ```
 
 `idx_run_metrics_natural_key` is `COALESCE`-based, which is the right call: the
 scope columns are nullable, and a plain unique index over nullable columns would
-not deduplicate in SQLite. This is what makes `save_run` idempotent — re-saving
-the same run does not double the metrics. Do not "simplify" it away.
-
-Missing: `CHECK` on `dimension` (blocked on `NEW-A` fixing what `dimension` means).
+not deduplicate in SQLite. It now coalesces `dimension` and `metric_name`
+together, closing the duplicate-row hole that making `dimension` nullable would
+otherwise open. This is what makes `save_run` idempotent — re-saving the same
+run does not double the metrics. Do not "simplify" it away. `idx_run_metrics_identity`
+is the non-unique sibling over the same columns without `run_id`, so following
+one metric across runs can use it. Tests:
+`tests/unit/common/test_storage_constraints.py`
+(`test_run_metrics_rejects_a_dimension_outside_the_closed_set`,
+`test_run_metrics_accepts_a_null_dimension_with_a_metric_name`,
+`test_run_metrics_rejects_a_row_that_is_neither`,
+`test_the_natural_key_still_prevents_duplicate_metrics`).
 
 ### 4.3 `run_issues`
 
@@ -276,45 +416,69 @@ CREATE TABLE IF NOT EXISTS run_issues (
     schema_name TEXT,
     table_name  TEXT,
     column_name TEXT,
-    dimension   TEXT NOT NULL,
-    severity    TEXT NOT NULL,
+    -- An issue is always a judgement, so unlike a metric this stays
+    -- NOT NULL: there is no measurement case here.
+    dimension   TEXT NOT NULL
+                CHECK (dimension IN (
+                    'completeness', 'validity', 'uniqueness',
+                    'consistency', 'referential_integrity', 'timeliness'
+                )),
+    severity    TEXT NOT NULL
+                CHECK (severity IN ('info', 'warning', 'error', 'critical')),
     message     TEXT NOT NULL,
-    ...
+    evidence    TEXT DEFAULT '{}',
+    rule_name   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_run_issues_run_id ON run_issues(run_id);
 ```
 
-Missing, all in `NEW-A`:
+The `CHECK`s on `dimension` and `severity` landed with `NEW-A`. Tests:
+`tests/unit/common/test_storage_constraints.py`
+(`test_run_issues_rejects_an_unknown_dimension`,
+`test_run_issues_rejects_an_unknown_severity`).
 
-- `CHECK (severity IN ('info','warning','error','critical'))`,
-- `CHECK` on `dimension`,
-- an index on `(run_id, severity, dimension)` — the UI's issue list filters on
-  exactly this and currently falls back to the `run_id` index plus a scan.
+Still missing: an index on `(run_id, severity, dimension)` — the UI's issue
+list filters on exactly this (`ui/api.py::get_run_issues` →
+`RunStore.load_issues`) and currently falls back to the `run_id` index plus a
+scan.
 
-### 4.4 Tables the model implies but storage does not have
+### 4.4 Rule results and cleansing persistence
 
-Two classes are exported and documented, and neither has anywhere to persist:
+Both of these used to be missing and now exist — the cleansing tables landed
+with `DQT-05`:
 
-- **`run_rule_results`** — `RuleResult` and `RuleRunResult` are produced every run
-  and then dropped on the floor. Rule outcomes are not queryable across runs, so
-  "which rule started failing last Tuesday" is currently unanswerable.
-- **`cleansing_log`** — `CleansingLog` exists as a class with no table. Per
-  `CONVENTIONS-DQT.md` §1 (S4), reversibility *is* this table: the undo statement must
-  be persisted before the forward statement runs. Without it, `apply` mode cannot
-  be made safe, which is why `DQT-03`/`DQT-05` includes creating it.
-
-Design note for `cleansing_log.run_id`: make it nullable with
-`ON DELETE SET NULL`, not `NOT NULL`. A cleansing action may be applied outside a
-pipeline run, and an audit record must outlive the retention window of the run
-that triggered it. The audit trail is the last thing that should cascade away.
+- **`run_rule_results`** — one row per `(run_id, rule_name)` with
+  `targets_checked` / `targets_failed` / `targets_error`, each `CHECK (>= 0)`;
+  zero is the value the table exists for, because a rule whose scope matches
+  nothing reads exactly like a rule that passes. `save_run` writes
+  `PipelineResult.rules_run` into it, and `load_rule_results` /
+  `load_rule_history` read it back, so "which rule started failing last
+  Tuesday" is answerable. Note it stores the per-rule *summary*; individual
+  `RuleResult` rows are still not persisted. Tests:
+  `tests/unit/common/test_store_rule_results.py::TestRuleResultsAreKept`,
+  `TestRuleHistoryAcrossRuns`.
+- **`cleansing_plans` + `cleansing_log`** — per
+  `CONVENTIONS-DQT.md` §1 (S4), reversibility *is* the persisted log: the
+  before-values must be stored before the forward statement runs. A plan is
+  the addressable unit a reviewer approves (`plan_id`), with `configs`,
+  `changes` and a `fingerprint` used to refuse a stale plan; `cleansing_log`
+  rows key off `plan_id` and store `row_key`, `before_value` and `after_value`
+  as JSON (raw writes could not store deduplicate's whole-row dict at all),
+  which is what `revert` replays. The design note for the run reference —
+  nullable with `ON DELETE SET NULL`, not `NOT NULL`, because an audit record
+  must outlive the retention window of the run that triggered it — is
+  implemented exactly as specified, on `cleansing_plans.run_id`. Tests:
+  `tests/unit/sql/test_deduplicate_plan_apply.py`,
+  `tests/integration/test_cleansing_roundtrip.py` (apply/undo checksum),
+  `tests/integration/test_cleansing_revert.py`.
 
 ### 4.5 Retention
 
-There is no retention policy and no pruning code. A long-running monitoring
-deployment grows the store without bound. Decide a policy before shipping
-monitoring (`NEW-G`): keep N runs, or keep runs younger than D days, with
-per-connection granularity, and delete through the foreign keys rather than
-around them.
+There is no retention policy and no pruning code — `storage.py` contains no
+`DELETE` at all. A long-running monitoring deployment grows the store without
+bound. Decide a policy before shipping monitoring (`NEW-F`): keep N runs, or
+keep runs younger than D days, with per-connection granularity, and delete
+through the foreign keys rather than around them.
 
 ---
 

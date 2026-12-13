@@ -308,3 +308,119 @@ class TestTheMaturityClaimMatchesTheVersion:
         assert not any(
             phase in status[0] for phase in ("Pre-Alpha", "Alpha", "Beta", "Planning")
         ), f"Version {dqt.__version__} is classified {status[0]!r}."
+
+
+class TestAgentsMdTeachesTheGateThatActuallyRuns:
+    """`AGENTS.md` is the document an agent is told to obey, so its commands run.
+
+    Every other gate in this file holds a *claim*. This one holds an
+    *instruction*, which is worse to get wrong: a reader following it changes
+    their own behaviour. `AGENTS.md` told contributors to run
+    ``pytest --cov=src/dqt --cov-fail-under=80`` while ``pyproject.toml``
+    enforced 95 -- and a command-line flag beats a config file silently, so an
+    agent that obeyed the document lowered the gate, passed locally, and failed
+    CI. That is precisely the two-number failure
+    ``tests/unit/test_coverage_gate.py`` was written to prevent, except that
+    test only inspects ``ci.yaml`` and could not see the document.
+
+    The same file also carried a note asserting a live SQL-injection vector in
+    ``sql/rules.py`` that had been fixed and merged months earlier. A stale
+    status claim is a defect under this repo's own honesty gate in *either*
+    direction; this one understated a closed security property and told every
+    future agent to treat a fixed hole as an open one.
+    """
+
+    @staticmethod
+    def _shell_commands(document: str) -> list[str]:
+        """Return the command lines inside the document's fenced code blocks.
+
+        Args:
+            document: Markdown text.
+
+        Returns:
+            Non-comment lines from ``` fences, with the fence markers removed.
+
+        Example:
+            assert _shell_commands("```bash\\ntrue\\n```") == ["true"]
+        """
+        commands: list[str] = []
+        inside = False
+        for line in document.splitlines():
+            if line.strip().startswith("```"):
+                inside = not inside
+                continue
+            if inside and line.strip() and not line.strip().startswith("#"):
+                commands.append(line)
+        return commands
+
+    def test_it_does_not_teach_a_command_that_overrides_the_coverage_floor(
+        self,
+    ) -> None:
+        """The flag is the defect, not the number beside it.
+
+        Passing ``--cov-fail-under`` at all is what breaks: whichever number it
+        carries, it beats ``pyproject.toml`` without telling anyone, which is
+        how the last one went unnoticed for a release.
+
+        Only fenced commands are inspected. Prose that *explains* why the flag
+        is absent has to be able to name it, and a test that could not tell an
+        instruction from a warning about it would forbid the explanation along
+        with the thing it explains.
+        """
+        agents = (_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        offending = [line for line in self._shell_commands(agents) if "--cov-fail-under" in line]
+
+        assert not offending, (
+            "AGENTS.md tells the reader to run a command passing "
+            "--cov-fail-under, which overrides pyproject.toml silently. Set "
+            f"the floor in pyproject.toml alone. Found: {offending}"
+        )
+
+    def test_the_coverage_number_it_does_quote_matches_the_floor(self) -> None:
+        """Where the document names the floor in prose, the prose must agree.
+
+        Stripped of the flag, "the floor is 95" is still a claim a reader
+        repeats, and repeating a wrong one is how a number survives a fix.
+        """
+        agents = (_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        floor = _pyproject()["tool"]["coverage"]["report"]["fail_under"]  # type: ignore[index]
+
+        quoted = {int(match) for match in re.findall(r"floor is \*\*(\d+)\*\*", agents)}
+        assert quoted, "AGENTS.md no longer states the floor; update or drop this test."
+
+        assert quoted == {int(floor)}, (
+            f"AGENTS.md states a coverage floor of {sorted(quoted)}; "
+            f"pyproject.toml enforces {floor}."
+        )
+
+    def test_it_does_not_claim_an_open_sql_injection_vector_that_is_closed(
+        self,
+    ) -> None:
+        """Pinned by phrasing, because the phrasing is what misleads.
+
+        "still interpolates" and "known, tracked gap" are the words that made
+        readers believe a fixed hole was open. Asserting on the absence of the
+        claim rather than the presence of a correction means the note cannot
+        come back in different wording.
+        """
+        agents = (_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+
+        for phrase in ("still interpolates rule parameter values", "known, tracked gap"):
+            assert phrase not in agents, (
+                f"AGENTS.md still tells the reader that sql/rules.py has an "
+                f"open injection vector ({phrase!r}). DQT-02 fixed and merged "
+                "it; tests/unit/sql/test_sql_injection.py holds the reproduction."
+            )
+
+    def test_it_names_every_dialect_the_code_supports(self) -> None:
+        """Its scope line is what an agent believes DQT is for.
+
+        It listed SQLite and Postgres while the tree carries a full SQL Server
+        dialect and CI runs one against a live container.
+        """
+        agents = (_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+
+        assert "SQL Server" in agents, (
+            "AGENTS.md's scope line does not mention SQL Server, which the "
+            "tree supports and .github/workflows/ci.yaml exercises."
+        )

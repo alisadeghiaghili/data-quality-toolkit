@@ -107,7 +107,6 @@ from dqt.common.models import (
 )
 from dqt.exceptions import CleansingError, ReadOnlyViolationError
 from dqt.sql._connect import get_connection, get_dialect_for
-from dqt.sql._identifiers import qualified_identifier, quote_identifier
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.row_identity import RowIdentity, resolve_row_identity
 from dqt.sql.schema_discovery import discover_schema
@@ -362,8 +361,12 @@ def _standardize(
     trim = params.get("trim", True)
     normalize_spaces = params.get("normalize_spaces", False)
     case = params.get("case")  # "upper" | "lower" | "title" | None
-    tbl = qualified_identifier(schema_name, table_name)
-    col = quote_identifier(column_name)
+    # Quoting comes from the *live* dialect, never from a name-only fallback:
+    # a fallback defaults to SQLite, and on another engine that silently
+    # changes what the statement means (brackets vs. double quotes, and a
+    # schema qualifier that must not be dropped).
+    tbl = dialect.qualified_identifier(schema_name, table_name)
+    col = dialect.quote_identifier(column_name)
     placeholder = dialect.parameter_placeholder
 
     logs: list[CleansingLog] = []
@@ -464,9 +467,9 @@ def _deduplicate(
     if not key_columns:
         raise ValueError("deduplicate operation requires params.key_columns (non-empty list).")
     keep: str = params.get("keep", "first")
-    tbl = qualified_identifier(schema_name, table_name)
+    tbl = dialect.qualified_identifier(schema_name, table_name)
 
-    quoted_keys = [quote_identifier(c) for c in key_columns]
+    quoted_keys = [dialect.quote_identifier(c) for c in key_columns]
     key_expr = ", ".join(quoted_keys)
     # A NULL-valued key column is not equal to another NULL for duplicate purposes —
     # GROUP BY would otherwise collapse all NULL-keyed rows into one "duplicate" group
@@ -488,7 +491,14 @@ def _deduplicate(
     #
     # The identity is projected separately only where it is not already among
     # the columns: a primary key is, a physical locator is not.
-    ranked_projection = f"{tbl}.*"
+    #
+    # A bare `*`, not `{tbl}.*`: the FROM clause holds exactly one table, so
+    # the star is already unambiguous, and a schema-qualified prefix would be
+    # a three-part column reference (`"public"."orders".*`) which PostgreSQL
+    # rejects. SQLite happened to hide this by suppressing its own `main`
+    # schema, which is exactly the kind of coverage hole a fallback quoting
+    # path creates.
+    ranked_projection = "*"
     if identity.locator is not None:
         ranked_projection = f"{_identity_projection(identity, dialect)}, {ranked_projection}"
     dup_sql = f"""
@@ -593,12 +603,12 @@ def _lookup_correct(
     to_col: str = params.get("to_column", "to_value")
     lookup_schema: str | None = params.get("lookup_schema", schema_name)
 
-    tbl = qualified_identifier(schema_name, table_name)
-    lookup_tbl = qualified_identifier(lookup_schema, lookup_table)
-    col = quote_identifier(column_name)
+    tbl = dialect.qualified_identifier(schema_name, table_name)
+    lookup_tbl = dialect.qualified_identifier(lookup_schema, lookup_table)
+    col = dialect.quote_identifier(column_name)
     placeholder = dialect.parameter_placeholder
-    from_col_q = quote_identifier(from_col)
-    to_col_q = quote_identifier(to_col)
+    from_col_q = dialect.quote_identifier(from_col)
+    to_col_q = dialect.quote_identifier(to_col)
 
     # The mapping is read whole and deliberately: it is a dictionary the
     # operation looks every row up in, so paging it would only move the
@@ -678,8 +688,10 @@ def apply_cleansing(
        ``True`` (the default), this function computes and logs exactly the
        same :class:`CleansingLog` entries it would produce for a real run,
        but never executes an ``UPDATE``/``DELETE`` statement and never
-       commits. Pass ``dry_run=False`` — the equivalent of a CLI caller
-       passing ``--commit`` — to actually apply the changes.
+       commits. Pass ``dry_run=False`` to actually apply the changes. There is no
+       CLI flag for this: ``dqt profile`` never reaches cleansing, so opting
+       in is a programming decision made by a caller of this function, not a
+       command-line switch.
 
     Both defaults are safe: calling this function with only *run_id*,
     *connection_config*, and *configs* neither raises nor writes; it returns
@@ -846,6 +858,13 @@ def _resolve_identities(
     Discovery runs once per plan rather than once per operation, so several
     configs against one table cost one introspection between them.
 
+    A config that names a schema is matched on schema *and* table. Matching on
+    table name alone let a same-named table in a different schema supply the
+    row identity -- and therefore the WHERE clause -- of the wrong table, so
+    the mutation would land somewhere the config never named. A config that
+    names no schema still matches any discovered table of that name, which is
+    what an unqualified reference means.
+
     Args:
         connection_config: Connection to introspect.
         configs: Cleansing operations about to run.
@@ -861,20 +880,35 @@ def _resolve_identities(
     Example:
         identities = _resolve_identities(config, configs, dialect)
     """
-    wanted = {cfg.table_name for cfg in configs if cfg.enabled}
-    discovered = {
-        table.table_name: table
-        for table in discover_schema(connection_config)
-        if table.table_name in wanted
-    }
-    missing = wanted - set(discovered)
+    enabled = [cfg for cfg in configs if cfg.enabled]
+    wanted = {cfg.table_name for cfg in enabled}
+    discovered = [
+        table for table in discover_schema(connection_config) if table.table_name in wanted
+    ]
+    found_names = {table.table_name for table in discovered}
+    missing = wanted - found_names
     if missing:
         raise ValueError(
             f"Cleansing was asked to change {sorted(missing)}, which discovery "
             "did not find. Check the table name and the schema the connection "
             "points at."
         )
-    return {name: resolve_row_identity(table, dialect) for name, table in discovered.items()}
+
+    identities: dict[str, RowIdentity] = {}
+    for cfg in enabled:
+        candidates = [t for t in discovered if t.table_name == cfg.table_name]
+        if cfg.schema_name is not None:
+            scoped = [t for t in candidates if t.schema_name == cfg.schema_name]
+            if not scoped:
+                raise ValueError(
+                    f"Cleansing was asked to change {cfg.schema_name!r}.{cfg.table_name!r}, "
+                    f"but discovery found that table name only in "
+                    f"{sorted({t.schema_name for t in candidates}) or 'no schema'}. "
+                    "Refusing to guess which table a mutation should land on."
+                )
+            candidates = scoped
+        identities[cfg.table_name] = resolve_row_identity(candidates[0], dialect)
+    return identities
 
 
 def _compute_changes(
@@ -1092,7 +1126,7 @@ def cleanse_apply(
         # Replay the reviewed plan rather than recomputing: what was approved
         # is what executes.
         for change in plan.changes:
-            table = qualified_identifier(change.schema_name, change.table_name)
+            table = dialect.qualified_identifier(change.schema_name, change.table_name)
             identity = _identity_from_row_key(change.row_key, dialect)
             binds = identity.bind_values(change.row_key)
             where = identity.where_clause(dialect)
@@ -1105,7 +1139,7 @@ def cleanse_apply(
                 cursor.execute(f"DELETE FROM {table} WHERE {where}", binds)
                 continue
 
-            column = quote_identifier(str(change.column_name))
+            column = dialect.quote_identifier(str(change.column_name))
             cursor.execute(
                 f"UPDATE {table} SET {column} = {dialect.parameter_placeholder} WHERE {where}",
                 (change.after_value, *binds),
@@ -1171,11 +1205,112 @@ def _reinsert_deleted_row(
     excluded = set(identity.key_names()) if identity.locator is not None else set()
     columns = [name for name in row if name not in excluded]
     placeholders = ", ".join([dialect.parameter_placeholder] * len(columns))
-    quoted = ", ".join(quote_identifier(name) for name in columns)
+    quoted = ", ".join(dialect.quote_identifier(name) for name in columns)
     cursor.execute(
         f"INSERT INTO {qualified_table} ({quoted}) VALUES ({placeholders})",
         tuple(row[name] for name in columns),
     )
+
+
+def _assert_untouched_since_apply(
+    cursor: Any,
+    dialect: Dialect,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Refuse a revert whose log no longer describes the live data.
+
+    ``cleanse_apply`` refuses a plan whose fingerprint has drifted from the
+    data since it was computed. ``revert`` has the same exposure in reverse:
+    between apply and revert someone can edit the rows the plan wrote, and
+    replaying the log would overwrite those edits with the recorded
+    before-values -- destroying work that exists in no log, while reporting
+    success. This check is NEW-N (``docs/BACKLOG.md``).
+
+    It runs before anything is written and costs one SELECT per log entry,
+    addressed through the row identity (the primary key where the table has
+    one), so the cost grows with the plan's change count, not with the table
+    size.
+
+    Two shapes of staleness are caught:
+
+    - a value change whose column no longer holds the value the plan wrote.
+      The comparison happens in SQL, so the column's own affinity governs it
+      -- the same rules that governed the write. A planned NULL is matched
+      with a column-side ``IS NULL`` and no bound parameter; a non-NULL
+      planned value is matched with a single ``=`` bind, whose type
+      PostgreSQL infers from the column. A row edited to NULL is caught
+      either way: ``NULL = ?`` is never true.
+    - a deleted row that exists again. Undoing a deletion is an INSERT; if
+      the row is back, reinserting would create a second copy of it.
+
+    Args:
+        cursor: Open DBAPI cursor, before any write has been issued.
+        dialect: Dialect supplying quoting and the bind placeholder.
+        entries: The plan's log entries, oldest first.
+
+    Raises:
+        CleansingError: If any entry no longer matches the data, naming up to
+            five of the changed entries and counting the rest.
+
+    Example:
+        _assert_untouched_since_apply(cursor, dialect, entries)
+    """
+    problems: list[str] = []
+    for entry in entries:
+        table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
+        identity = _identity_from_row_key(entry["row_key"], dialect)
+        where = identity.where_clause(dialect)
+        binds = identity.bind_values(entry["row_key"])
+
+        if entry["operation"] == "deduplicate":
+            cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
+            if cursor.fetchone() is not None:
+                problems.append(
+                    f"{entry['table_name']} row {entry['row_key']!r}: the plan "
+                    "deleted this row and it exists again; reverting would "
+                    "insert a second copy"
+                )
+            continue
+
+        column = dialect.quote_identifier(str(entry["column_name"]))
+        # One comparison, at most one bind, and the bind always sits next to
+        # the column so its type is inferable. The first version of this
+        # check bound the value twice — once for `= ?`, once for `? IS NULL`
+        # — and PostgreSQL refused the second position outright: the live
+        # CI failed the cleansing round trip with IndeterminateDatatype on
+        # $3, where SQLite and SQL Server do not care. A NULL planned value
+        # needs no parameter at all; the column-side IS NULL says it.
+        if entry["after_value"] is None:
+            cursor.execute(
+                f"SELECT 1 FROM {table} WHERE {where} AND {column} IS NULL",
+                binds,
+            )
+        else:
+            cursor.execute(
+                f"SELECT 1 FROM {table} WHERE {where} "
+                f"AND {column} = {dialect.parameter_placeholder}",
+                (*binds, entry["after_value"]),
+            )
+        if cursor.fetchone() is None:
+            problems.append(
+                f"{entry['table_name']}.{entry['column_name']} row "
+                f"{entry['row_key']!r}: the value is no longer what the plan "
+                "wrote (it was edited, or the row is gone)"
+            )
+
+    if problems:
+        shown = "; ".join(problems[:5])
+        remainder = len(problems) - 5
+        more = f" (and {remainder} more)" if remainder > 0 else ""
+        raise CleansingError(
+            "The data changed after this plan was applied, so reverting it "
+            "would overwrite those later edits with the plan's before-values "
+            "-- work that exists in no log. Refusing; nothing was written. "
+            f"Changes found: {shown}{more}. "
+            "A revert restores exactly what the plan wrote and nothing else; "
+            "to keep the later edits, do not revert. If the plan itself must "
+            "be undone, reconcile the two by hand first."
+        )
 
 
 def revert(
@@ -1186,6 +1321,12 @@ def revert(
 ) -> CleansingResult:
     """Replay a plan's log backwards, restoring the prior values.
 
+    Refuses, before writing anything, if the data changed after the plan was
+    applied: reverting a plan whose rows were edited since would overwrite
+    those edits with the recorded before-values. The check is the revert-side
+    mirror of ``cleanse_apply``'s fingerprint guard, and is held by
+    ``tests/unit/sql/test_revert_stale_check.py`` (NEW-N).
+
     Args:
         plan_id: Plan to undo.
         connection_config: Connection to write through.
@@ -1195,7 +1336,9 @@ def revert(
         A :class:`CleansingResult` describing what was restored.
 
     Raises:
-        ValueError: If the plan is unknown or was never applied.
+        CleansingError: If the plan is unknown, was never applied, or the
+            data changed after it was applied. (A subclass of ``ValueError``,
+            which is what these conditions raised before `DQT-09`.)
         ReadOnlyViolationError: If the connection is read-only.
 
     Example:
@@ -1217,17 +1360,20 @@ def revert(
     result = CleansingResult(run_id=plan.run_id or "", dry_run=False)
     try:
         cursor = connection.cursor()
+        # NEW-N: the check runs before the first write, so a refusal leaves
+        # the database exactly as the post-apply state found it.
+        _assert_untouched_since_apply(cursor, dialect, entries)
         # Backwards: the last change made is the first undone, so overlapping
         # edits to one row unwind in the order they were applied.
         for entry in reversed(entries):
-            table = qualified_identifier(entry["schema_name"], entry["table_name"])
+            table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
             identity = _identity_from_row_key(entry["row_key"], dialect)
 
             if entry["operation"] == "deduplicate":
                 _reinsert_deleted_row(cursor, dialect, table, identity, entry)
                 continue
 
-            column = quote_identifier(str(entry["column_name"]))
+            column = dialect.quote_identifier(str(entry["column_name"]))
             cursor.execute(
                 f"UPDATE {table} SET {column} = {dialect.parameter_placeholder} "
                 f"WHERE {identity.where_clause(dialect)}",

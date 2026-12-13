@@ -69,9 +69,22 @@ Nothing here is scope creep: every floor item maps to a declared DQT facet.
 The question is not *whether* these belong to DQT, it is *whether DQT is what
 should be worked on*.
 
-### 0.2 One authoritative DQT task is genuinely still open
+### 0.2 ~~One authoritative DQT task is genuinely still open~~ — **none is; re-checked 2026-12-13**
 
-Verified today, not remembered:
+> **This section is stale and says the opposite of the truth now.** It claimed
+> `DQT-09` was incomplete and that its acceptance criterion was unmet. Verified
+> against the tree on 2026-12-13: `src/dqt/exceptions.py` has a root `DQTError`
+> deriving from `Exception`, and every package-specific error derives from it —
+> `ReadOnlyViolationError`, `CleansingError`, `RuleEvaluationError`,
+> `ConfigurationError`, and `ConnectionConfigError` (itself under
+> `ConfigurationError`). All six are exported from `dqt`.
+> `tests/unit/test_exception_hierarchy.py` passes and holds the criterion
+> *"`except DQTError` catches every package-specific failure."* `DQT-09` is
+> merged; `CHANGELOG.md` records it.
+>
+> The paragraph below is kept because the mistake is the lesson: it opened with
+> "Verified today, not remembered", and by the time anyone read it the
+> verification was four months old. A date beside a claim is not a re-check.
 
 **`DQT-09` — the exception hierarchy — is incomplete.** `src/dqt/exceptions.py`
 exists and `ReadOnlyViolationError` was moved into it, but the hierarchy itself
@@ -86,7 +99,8 @@ from "Python failed" cannot react correctly to either.
 
 The other five defects `ROADMAP.md` §1.5 lists as open are all closed —
 parameterized range bounds, unified quoting, `read_only` with real consumers,
-`revert`, and a registered SQLite `REGEXP`.
+`revert`, and a registered SQLite `REGEXP`. That last sentence was, and remains,
+correct.
 
 ---
 

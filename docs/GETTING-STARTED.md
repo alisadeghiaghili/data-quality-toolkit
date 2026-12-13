@@ -553,10 +553,13 @@ refuses to run if:
   record before-values that no longer describe what is there, so the undo built
   on it would corrupt rather than restore.
 
-**Known gap, being fixed:** `revert()` does *not* currently make that
-last check. If someone edits a row after `cleanse_apply` and before `revert`,
-the revert overwrites their edit without warning. Until that lands, do not
-revert a plan on a table that has been changed since it was applied.
+`revert()` makes the symmetric check on the other side of the cycle. Before
+writing anything it verifies that every row the plan touched still holds the
+value the plan wrote — and that a row the plan deleted is still absent. If
+someone edited the data after `cleanse_apply`, the revert refuses with a
+`CleansingError` naming the changed rows, instead of overwriting those later
+edits with the plan's before-values. Held by
+`tests/unit/sql/test_revert_stale_check.py` (NEW-N).
 
 The older `apply_cleansing()` is deprecated. It returns its audit log instead
 of persisting it, so dropping the return value loses the before-values

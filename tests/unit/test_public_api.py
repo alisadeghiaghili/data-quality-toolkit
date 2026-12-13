@@ -95,3 +95,136 @@ def test_all_list_is_complete() -> None:
     module = importlib.import_module("dqt")
     for name in dqt.__all__:
         assert hasattr(module, name), f"'{name}' is in __all__ but not importable from dqt"
+
+
+class TestFromYamlConfig:
+    """The one public constructor that was never called by a test.
+
+    ``from_yaml_config`` was imported at the top of this file and asserted
+    non-None, which proves the name resolves and nothing else. Its body --
+    reading a file, validating two models out of it, building a pipeline --
+    had no coverage at all, so a regression in any of those three steps would
+    have passed the suite. Asserting it is not None is not a test of it.
+    """
+
+    @staticmethod
+    def _write(tmp_path, body: str, name: str = "cfg.yaml"):  # type: ignore[no-untyped-def]
+        """Write a config file and return its path.
+
+        Args:
+            tmp_path: pytest's per-test directory.
+            body: File contents.
+            name: Filename, which also selects the parser (YAML vs JSON).
+
+        Returns:
+            The written path.
+
+        Example:
+            path = _write(tmp_path, "id: x\\ndsn: sqlite:///a.db\\n")
+        """
+        path = tmp_path / name
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_it_builds_a_pipeline_from_one_file(
+        self,
+        tmp_path: object,  # type: ignore[no-untyped-def]
+    ) -> None:
+        """One file supplies both the connection and the pipeline config."""
+        from pathlib import Path
+
+        path = self._write(
+            Path(tmp_path),  # type: ignore[arg-type]
+            "id: prod\ndsn: sqlite:///warehouse.db\nconnection_id: prod\n",
+        )
+        pipeline = from_yaml_config(path)
+
+        assert isinstance(pipeline, DQTPipeline)
+
+    def test_it_reads_the_connection_settings_from_the_file(
+        self,
+        tmp_path: object,  # type: ignore[no-untyped-def]
+    ) -> None:
+        """The values reach the pipeline, not just the type."""
+        from pathlib import Path
+
+        path = self._write(
+            Path(tmp_path),  # type: ignore[arg-type]
+            "id: prod\ndsn: sqlite:///warehouse.db\nconnection_id: prod\nread_only: false\n",
+        )
+        pipeline = from_yaml_config(path)
+
+        assert pipeline._connection_config.dsn == "sqlite:///warehouse.db"  # type: ignore[attr-defined]
+        assert pipeline._connection_config.read_only is False  # type: ignore[attr-defined]
+
+    def test_it_accepts_a_json_file_too(
+        self,
+        tmp_path: object,  # type: ignore[no-untyped-def]
+    ) -> None:
+        """The loader promises YAML *or* JSON; the suffix selects the parser."""
+        from pathlib import Path
+
+        path = self._write(
+            Path(tmp_path),  # type: ignore[arg-type]
+            '{"id": "prod", "dsn": "sqlite:///w.db", "connection_id": "prod"}',
+            name="cfg.json",
+        )
+        assert isinstance(from_yaml_config(path), DQTPipeline)
+
+    def test_a_missing_file_raises_rather_than_returning_an_empty_pipeline(
+        self,
+        tmp_path: object,  # type: ignore[no-untyped-def]
+    ) -> None:
+        """A typo'd path must not quietly profile nothing.
+
+        An empty pipeline would report zero tables and exit clean, which is
+        the false clean bill of health this package exists to prevent.
+        """
+        from pathlib import Path
+
+        import pytest
+
+        with pytest.raises(FileNotFoundError):
+            from_yaml_config(Path(tmp_path) / "not-there.yaml")  # type: ignore[arg-type]
+
+    def test_an_invalid_config_raises_with_the_file_in_the_message(
+        self,
+        tmp_path: object,  # type: ignore[no-untyped-def]
+    ) -> None:
+        """A config missing a required key must name the file it came from."""
+        from pathlib import Path
+
+        import pytest
+
+        path = self._write(
+            Path(tmp_path),  # type: ignore[arg-type]
+            "dsn: sqlite:///w.db\n",
+        )  # no `id`, no `connection_id`
+
+        with pytest.raises(ValueError, match="cfg.yaml"):
+            from_yaml_config(path)
+
+    def test_a_misspelled_key_is_refused_rather_than_ignored(
+        self,
+        tmp_path: object,  # type: ignore[no-untyped-def]
+    ) -> None:
+        """Splitting one file between two models must not swallow typos.
+
+        ``API-STABILITY.md`` §6 freezes "unknown keys are refused" as part of
+        the config-file promise, because pydantic ignores extras by default
+        and ``exclude_tabels`` used to parse cleanly while DQT profiled every
+        table the author meant to skip. Splitting the file per model would
+        have quietly restored that behaviour for this one entry point, so the
+        key that belongs to neither model is rejected by name.
+        """
+        from pathlib import Path
+
+        import pytest
+
+        path = self._write(
+            Path(tmp_path),  # type: ignore[arg-type]
+            "id: prod\ndsn: sqlite:///w.db\nconnection_id: prod\nexclude_tabels: [orders]\n",
+        )
+
+        with pytest.raises(ValueError, match="exclude_tabels"):
+            from_yaml_config(path)

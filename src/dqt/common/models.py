@@ -471,8 +471,14 @@ class Rule:
             One of ``"info"``, ``"warning"``, ``"error"``, ``"critical"``.
         scope: A :class:`RuleScope` defining which tables/columns the rule
             applies to.
-        expression: A DSL keyword or SQL fragment defining the check, e.g.
-            ``"NOT NULL"`` or ``"value ~ '^[^@]+@[^@]+$'"``.
+        expression: A DSL keyword from the closed set defining the check —
+            ``NOT NULL``, ``UNIQUE``, ``RANGE``, ``REGEX``, ``REFERENCE``,
+            ``UNIQUE_TOGETHER``, ``FOREIGN_KEY`` or ``CONDITIONAL_NOT_NULL``.
+            **Not a SQL fragment.** A fragment placed here is not executed; it
+            produces an error-severity issue naming it as unknown. The closed
+            set is what removes the SQL-injection surface from this field
+            entirely, which is a stronger property than accepting free SQL
+            would have been.
         params: Arbitrary additional parameters passed to the rule evaluator,
             e.g. ``{"pattern": "^[^@]+@[^@]+$", "min": 0}``.
 
@@ -973,7 +979,9 @@ class RuleConfig(BaseModel):
         dimension: Data-quality dimension this rule tests.
         severity: Default issue severity when this rule fails.
         scope: :class:`RuleScope` specifying target schemas/tables/columns.
-        expression: DSL keyword or SQL fragment for the check logic.
+        expression: A DSL keyword from the closed set the rules engine
+            dispatches over. Not a SQL fragment: an unknown value produces an
+            error-severity issue rather than being executed.
         params: Additional parameters forwarded to the rule evaluator.
 
     Example::
@@ -1076,9 +1084,11 @@ __all__ = [
     "RunStatus",
     "IssueSeverity",
     "RuleStatus",
+    "DQDimension",
     # Domain objects
     "DQMetric",
     "DQIssue",
+    "StageError",
     "ClassificationConfig",
     "ColumnResult",
     "TableResult",
@@ -1091,6 +1101,10 @@ __all__ = [
     "MonitoringConfig",
     "PipelineResult",
     "ProfilingConfig",
+    "CleansingConfig",
+    "CleansingPlan",
+    "CleansingLog",
+    "CleansingResult",
     # Config models
     "SamplingConfig",
     "RuleScope",

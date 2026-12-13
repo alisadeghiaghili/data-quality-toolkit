@@ -12,7 +12,7 @@ together all DQT stages into a single ``run()`` call:
 3. **run_diagnostics** — derive :class:`~dqt.common.models.DQIssue` objects from profiles.
 4. **apply_rules** — evaluate declarative YAML/JSON rules via SQL and collect additional issues.
 5. **compute_metrics** — aggregate run-level :class:`~dqt.common.models.DQMetric` objects.
-6. **monitor** — pass metrics through the monitoring stage (stub; drift detection in future).
+6. **monitor** — roll metrics up against the stored previous run and report drift.
 
 There is deliberately no cleansing stage. Q1, settled 2026-08-26, requires a
 profiling run to be structurally incapable of mutating what it profiles, so
@@ -31,8 +31,10 @@ in isolation for testing, scripting, or incremental pipelines.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 from uuid import uuid4
 
 from dqt._version import __version__
@@ -62,6 +64,8 @@ from dqt.sql.reports import generate_html_report
 from dqt.sql.rules import apply_rules as _apply_rules_engine
 from dqt.sql.schema_discovery import DiscoveredTable, discover_schema
 from dqt.sql.semantic_typing import classify_table
+
+_T = TypeVar("_T")
 
 
 def _as_datetime(value: object) -> datetime | None:
@@ -116,9 +120,9 @@ class DQTPipeline:
     """SQL-first DQT pipeline orchestrator.
 
     Orchestrates all data-quality stages — schema discovery, profiling,
-    diagnostics, declarative rule evaluation, cleansing (stub), metric
-    aggregation, monitoring, persistence, and HTML report generation ---
-    in a single :meth:`run` call.
+    diagnostics, declarative rule evaluation, metric aggregation, monitoring
+    and drift, persistence, and HTML report generation — in a single
+    :meth:`run` call.
 
     Each stage is also callable independently via its public method, which
     is useful for incremental pipelines, scripting, and unit testing.
@@ -193,7 +197,7 @@ class DQTPipeline:
            :attr:`~dqt.common.models.DQPipelineConfig.rule_files` and runs SQL
            evaluation; issues are merged into the global issue list.
         5. :meth:`compute_metrics`
-        6. :meth:`monitor` (stub)
+        6. :meth:`monitor` — roll up against the stored previous run, report drift.
         7. Persist to :class:`~dqt.common.storage.RunStore`.
         8. Write HTML report.
 
@@ -228,6 +232,28 @@ class DQTPipeline:
                 StageError(stage=stage, message=str(exc), exception_type=type(exc).__name__)
             )
 
+        def _settle(stage: str, compute: Callable[[], _T], fallback: _T) -> _T:
+            """Run one facet stage, recording a failure instead of raising it.
+
+            Stages 1-3 are a chain: profiling nothing is not a smaller answer,
+            it is a different and misleading one, so a break there ends the
+            run. Stage 4 onward is the opposite -- every facet answers a
+            question the others do not, and one facet failing says nothing
+            about the rest. Letting it propagate would turn a run that
+            discovered, profiled and diagnosed correctly into no run at all,
+            and would contradict the CLI's contract that ``run()`` reports
+            rather than raises.
+
+            The failure is recorded, which is what makes ``status`` read
+            ``partial`` rather than ``success``: a facet that did not run is
+            a degraded answer, and saying so is the point of ``stage_errors``.
+            """
+            try:
+                return compute()
+            except Exception as exc:  # noqa: BLE001 - the failure is the report
+                _record(stage, exc)
+                return fallback
+
         try:
             discovered_tables = self.discover_schema()
         except Exception as exc:  # noqa: BLE001 - the failure is the report
@@ -249,27 +275,58 @@ class DQTPipeline:
                 fatal = True
 
         # Stage 4: rule evaluation
-        rule_issues, rule_runs = self.apply_rules(
-            run_id=run_id,
-            discovered_tables=discovered_tables,
+        #
+        # The fallbacks are empty and deliberately shared between calls:
+        # nothing downstream mutates them, they are only concatenated into
+        # the issue and metric lists. They are named and typed so that a
+        # facet which raised contributes "nothing found" rather than a
+        # type mypy has to infer as Never.
+        no_issues: list[DQIssue] = []
+        no_metrics: list[DQMetric] = []
+        no_rule_runs: list[RuleRunResult] = []
+        no_semantic_types: dict[tuple[str, str, str], ClassificationResult] = {}
+
+        rule_issues, rule_runs = _settle(
+            "apply_rules",
+            lambda: self.apply_rules(
+                run_id=run_id,
+                discovered_tables=discovered_tables,
+            ),
+            (no_issues, no_rule_runs),
         )
 
         # Stage 4b: referential integrity
-        referential_issues, referential_metrics = self.check_referential_integrity(
-            discovered_tables, run_id=run_id
+        referential_issues, referential_metrics = _settle(
+            "check_referential_integrity",
+            lambda: self.check_referential_integrity(discovered_tables, run_id=run_id),
+            (no_issues, no_metrics),
         )
 
         # Stage 4b-ii: which columns go missing together, when asked.
-        missingness_issues = self.check_missingness_patterns(discovered_tables, run_id=run_id)
+        missingness_issues = _settle(
+            "check_missingness_patterns",
+            lambda: self.check_missingness_patterns(discovered_tables, run_id=run_id),
+            no_issues,
+        )
 
         # Stage 4c: the two dimensions that need an expectation supplied.
         # Classification runs once here and feeds both the validity check and
         # the semantic types on the result; running it twice would double the
         # only stage that reads real values.
-        semantic_types = self.classify_columns(profiled_tables)
-        validity_issues, validity_metrics = self.check_validity(semantic_types, run_id=run_id)
-        timeliness_issues, timeliness_metrics = self.check_timeliness(
-            profiled_tables, run_id=run_id
+        semantic_types = _settle(
+            "classify_columns",
+            lambda: self.classify_columns(profiled_tables),
+            no_semantic_types,
+        )
+        validity_issues, validity_metrics = _settle(
+            "check_validity",
+            lambda: self.check_validity(semantic_types, run_id=run_id),
+            (no_issues, no_metrics),
+        )
+        timeliness_issues, timeliness_metrics = _settle(
+            "check_timeliness",
+            lambda: self.check_timeliness(profiled_tables, run_id=run_id),
+            (no_issues, no_metrics),
         )
 
         # Merge all issues
@@ -292,7 +349,9 @@ class DQTPipeline:
             semantic_types=semantic_types,
         )
 
-        # Stage 5: cleansing (stub)
+        # Stage 5: deliberately absent. Q1 requires run() to be structurally
+        # incapable of writing, so cleansing is not a stage here at all.
+        # tests/unit/test_architecture.py::TestProfilingCannotMutate holds it.
 
         # Stage 6: compute run-level metrics
         run_metrics = self.compute_metrics(profiled_tables, run_id=run_id)
@@ -496,16 +555,19 @@ class DQTPipeline:
         return compute_run_metrics(profiles, run_id)
 
     def monitor(self, metrics: list[DQMetric]) -> list[DQMetric]:
-        """Pass metrics through the monitoring stage (stub).
+        """Roll metrics up against the stored history, without a store.
 
-        The monitoring stage currently returns metrics unchanged.  Drift
-        detection and threshold alerting will be added in a future milestone.
+        A pass-through when no store is supplied, because drift is a
+        comparison against the *previous* run and there is nothing to compare
+        against here. :meth:`run` calls the same function with the run's
+        ``RunStore`` attached, which is where drift detection actually happens
+        (:func:`dqt.sql.monitoring.drift_issues` reports the falls).
 
         Args:
             metrics: Combined column-level and run-level metrics.
 
         Returns:
-            Same metrics list (pass-through).
+            The metrics, rolled up where a store is available.
 
         Example::
 
