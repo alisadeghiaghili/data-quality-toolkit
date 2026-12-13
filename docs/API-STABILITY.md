@@ -36,6 +36,7 @@ to make and expensive to undo.
 | `dqt.common.storage` | `RunStore` is for tools built on DQT, not for a first run. |
 | `dqt.exceptions`, `dqt.exit_codes` | Re-exported at the top level; the modules are the canonical home. |
 | `dqt.alerts` | Outbound notifications. Like cleansing, reaching it is a deliberate act: `dispatch(result, actions)` is called by the CLI after a run or explicitly by a caller, and the config key that feeds it (`actions`) is frozen with the rest of the config surface. |
+| `dqt.suggest` | Candidate rule generation from a profile (added 2026-12-13, parity Phase 1.4). Not at the top level because its output is a proposal for human review, never a verdict: `suggest_rules(config, tables)` returns rule dicts at `severity: warning` that the CLI writes as a file. Nothing in it is applied. |
 
 ## 2. What is not public
 

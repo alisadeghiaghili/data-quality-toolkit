@@ -168,9 +168,13 @@ without one.
 - **i18n** — English and Persian, with RTL. Held by `test_i18n.py`.
 - **Bridges** — `missingly` behind `bridges/`, optional; DQT is fully usable
   without it. Held by `tests/unit/bridges/`.
-- **CLI** — `dqt profile`, `dqt check` and `dqt serve`, each executed
-  end-to-end against a real SQLite file with its exit code checked, not only
-  through the test suite.
+- **CLI** — `dqt profile`, `dqt check`, `dqt serve` and `dqt suggest-rules`,
+  each executed end-to-end against a real SQLite file with its exit code
+  checked, not only through the test suite. `suggest-rules` (added
+  2026-12-13, parity Phase 1.4) derives candidate rules from a profile —
+  NOT NULL for complete columns, UNIQUE for keys, REFERENCE for string
+  enums, RANGE for numeric bounds — and writes a file for review; nothing
+  is applied. Held by `tests/unit/test_suggest_rules.py`.
 - **Outbound alerts** — webhook actions with a trigger ladder (`all` /
   `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,
   and URL masking so a webhook token never reaches a log. Stdlib-only. Held

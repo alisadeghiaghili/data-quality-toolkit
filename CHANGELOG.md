@@ -15,6 +15,29 @@ Dates are the merge dates on `main`.
 
 ### Added
 
+- **`dqt suggest-rules` — candidate rule generation from a profile.**
+  Phase 1.4 of the competitive parity roadmap: the engine behind the new
+  CLI subcommand reads what the single-pass profiler already measured and
+  proposes the rules that would keep it measured — `NOT NULL` for a column
+  with no NULLs today, `UNIQUE` for a column whose values are all
+  distinct, `REFERENCE` (inline values) for a string enum of at most 20
+  distinct values, `RANGE` with the observed bounds for a numeric column.
+  The design is borrowed from Deequ's constraint suggestions and dqx's
+  semantic-aware profiling (design study only — its license forbids code
+  reuse), including the conflict rule: a unique column is never also
+  proposed as an enum. The output is **a file for a human to review** —
+  every suggestion carries `severity: warning`, nothing is applied, and
+  the file round-trips through `load_rules`. v1 boundaries, documented in
+  the module: string enums only (a stringified reference list is compared
+  against numeric columns by engine-dependent coercion — verified on
+  SQLite via affinity, unverified elsewhere, so numeric enums are skipped
+  rather than guessed); no FRESHNESS suggestions (no defensible default
+  threshold); no type rules (the closed set has no type expression). Held
+  by `tests/unit/test_suggest_rules.py` (25 tests: pure derivation
+  branches, enum fetch boundaries with real values, the load round-trip,
+  and the CLI in both output modes) plus real CLI runs with exit codes
+  checked.
+
 - **Volume, freshness and schema verdicts (`FRESHNESS`, `ROW_COUNT`,
   `SCHEMA_MATCH`).** Phase 1.3a of the competitive parity roadmap: three
   more table-level expressions, closing the set at thirteen. `FRESHNESS`

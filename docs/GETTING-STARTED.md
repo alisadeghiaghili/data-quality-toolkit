@@ -429,6 +429,35 @@ different column.
 absent: it needs dialect-level date functions and settled gap semantics
 before it is worth writing — recorded as parity 1.3b, not as an oversight.
 
+### Let DQT draft the first pass
+
+Writing rules for a schema you have never seen is the slowest part of
+adopting any of this. `dqt suggest-rules` reads what a profile measured
+and proposes the rules that would keep it measured:
+
+```bash
+dqt suggest-rules --dsn "sqlite:///warehouse.db" --output suggested-rules.json
+```
+
+The suggestions, per column:
+
+| The profile shows | DQT suggests |
+|---|---|
+| No NULLs today | `NOT NULL` — retain it |
+| Every value distinct | `UNIQUE` — it is a key |
+| A handful of distinct strings (≤ 20) | `REFERENCE` with those values inline |
+| Numeric, with observed bounds | `RANGE` with the bounds the data itself supplies |
+
+Two things to know before you trust the file. **It is a proposal, not a
+verdict**: every suggestion carries `severity: warning`, nothing is
+applied, and the file is only useful once you have read it — escalate what
+you accept, delete what you do not. And **the enum suggestions are string
+enums only**: a numeric column's "enum" would be compared through a
+coercion that works on SQLite (verified) but is unverified on PostgreSQL
+and SQL Server, so those columns are skipped rather than guessed at. The
+output loads through the same `load_rules` path as any rule file, so what
+you review is exactly what would run.
+
 ---
 
 ## 5b. Naming what a column holds (optional)

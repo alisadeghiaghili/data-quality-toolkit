@@ -69,6 +69,7 @@ from dqt.sql.pipeline import DQTPipeline
 from dqt.sql.reports import generate_pdf_report
 from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import discover_schema
+from dqt.suggest import suggest_rules
 
 _err = Console(stderr=True)
 _out = Console()
@@ -227,6 +228,25 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=list(FAIL_ON_CHOICES),
         default="error",
         help=_FAIL_ON_HELP,
+    )
+
+    # -- suggest-rules subcommand
+    suggest = sub.add_parser(
+        "suggest-rules",
+        help="Propose candidate rules from a profile — a file for review, never applied.",
+    )
+    suggest.add_argument("--dsn", required=True, help="SQLAlchemy-style DSN.")
+    suggest.add_argument(
+        "--schema",
+        default=None,
+        metavar="SCHEMA",
+        help="Restrict suggestions to this schema (optional).",
+    )
+    suggest.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the suggested rule file here (JSON). Default: print to stdout.",
     )
 
     return parser
@@ -782,6 +802,40 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return int(decide_exit_code(result, fail_on=args.fail_on))
 
 
+def _cmd_suggest_rules(args: argparse.Namespace) -> int:
+    """Derive candidate rules from a live profile and write them for review.
+
+    The suggestions are proposals, not verdicts: they carry ``severity:
+    warning`` and the file is only useful once a DBA has read it. Nothing
+    here is applied to the database or to a pipeline.
+
+    Args:
+        args: Parsed CLI arguments (dsn, schema, output).
+
+    Returns:
+        Exit code 0 on success. Configuration errors exit 3 via main().
+
+    Example:
+        code = _cmd_suggest_rules(
+            argparse.Namespace(dsn="sqlite:///d.db", schema=None, output=None)
+        )
+    """
+    connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
+    tables = discover_schema(connection_config)
+    if args.schema:
+        tables = [table for table in tables if table.schema_name == args.schema]
+
+    suggestions = suggest_rules(connection_config, tables)
+    payload = json.dumps({"rules": suggestions}, indent=2) + "\n"
+
+    if args.output:
+        Path(args.output).write_text(payload, encoding="utf-8")
+        _err.print(f"[bold]Suggested {len(suggestions)} rules[/bold] -> {args.output}")
+    else:
+        print(payload, end="")
+    return int(ExitCode.SUCCESS)
+
+
 def main() -> None:
     """CLI entry point — parse args and dispatch to the appropriate command.
 
@@ -798,6 +852,7 @@ def main() -> None:
         "profile": _cmd_profile,
         "serve": _cmd_serve,
         "check": _cmd_check,
+        "suggest-rules": _cmd_suggest_rules,
     }
     handler = handlers.get(args.command)
     if handler is None:
