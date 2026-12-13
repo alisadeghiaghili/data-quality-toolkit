@@ -1224,7 +1224,7 @@ def _assert_untouched_since_apply(
     between apply and revert someone can edit the rows the plan wrote, and
     replaying the log would overwrite those edits with the recorded
     before-values -- destroying work that exists in no log, while reporting
-    success. This check is NEW-Z (``docs/BACKLOG.md``).
+    success. This check is NEW-N (``docs/BACKLOG.md``).
 
     It runs before anything is written and costs one SELECT per log entry,
     addressed through the row identity (the primary key where the table has
@@ -1314,7 +1314,7 @@ def revert(
     applied: reverting a plan whose rows were edited since would overwrite
     those edits with the recorded before-values. The check is the revert-side
     mirror of ``cleanse_apply``'s fingerprint guard, and is held by
-    ``tests/unit/sql/test_revert_stale_check.py`` (NEW-Z).
+    ``tests/unit/sql/test_revert_stale_check.py`` (NEW-N).
 
     Args:
         plan_id: Plan to undo.
@@ -1349,7 +1349,7 @@ def revert(
     result = CleansingResult(run_id=plan.run_id or "", dry_run=False)
     try:
         cursor = connection.cursor()
-        # NEW-Z: the check runs before the first write, so a refusal leaves
+        # NEW-N: the check runs before the first write, so a refusal leaves
         # the database exactly as the post-apply state found it.
         _assert_untouched_since_apply(cursor, dialect, entries)
         # Backwards: the last change made is the first undone, so overlapping

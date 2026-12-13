@@ -1,6 +1,6 @@
 """`revert` refuses to overwrite edits made after the plan was applied.
 
-The disclosed gap (docs/GETTING-STARTED.md "Known gap", tracked as NEW-Z in
+The disclosed gap (docs/GETTING-STARTED.md "Known gap", tracked as NEW-N in
 docs/BACKLOG.md): `cleanse_apply` refuses a plan whose fingerprint no longer
 matches the data, but `revert` replayed its log unconditionally. A DBA who
 applied a plan, then fixed something by hand, then reverted — would have the

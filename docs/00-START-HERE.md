@@ -124,7 +124,7 @@ without one.
 - **Cleansing** (DQT-05) — the `cleanse_plan` / `cleanse_apply` / `revert`
   triple, with a persisted log, an apply-time fingerprint check, and a
   revert-time staleness check that refuses to overwrite post-apply edits
-  (NEW-Z). The legacy `apply_cleansing` is deprecated and warns. Held by
+  (NEW-N). The legacy `apply_cleansing` is deprecated and warns. Held by
   `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
   `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`.
 - **Read-only enforcement** (DQT-03) — SQLite opens `mode=ro`; PostgreSQL sets

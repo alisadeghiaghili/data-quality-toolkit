@@ -524,7 +524,7 @@ deprecation policy, and until now no `CHANGELOG.md`. `CHANGELOG.md` is added
 alongside this fix; the other two are listed as hard gates for 1.0.0 in
 `docs/PROPOSAL-v1.0-roadmap.md` and need an owner decision.
 
-### `NEW-Z` · `revert()` overwrites post-apply edits without warning — **fixed**
+### `NEW-N` · `revert()` overwrites post-apply edits without warning — **fixed**
 
 **Severity:** high — silent data loss on a write path · **Found:** 2026-12-13
 audit · **Fixed:** 2026-12-13, on branch `audit-remediation-2026-12-13` (PR #85).
@@ -544,6 +544,13 @@ and listed in `docs/00-START-HERE.md` §3.2 — which claimed it was "tracked in
 record that does not exist is the same defect this section exists to prevent,
 in miniature; this entry is that record. Per §2 it carries a `NEW-x`
 placeholder until the roadmap owner assigns a real ID.
+
+> **Renumbered the day it landed, and the miss is worth recording.** This
+> entry was first numbered `NEW-Z`, which is already this repo's sampling ID
+> (`CHANGELOG.md` 1.1.0; the ID lives in `models.py`, `test_sampling.py` and
+> the CHANGELOG, not in this file). An enumeration of `BACKLOG.md` alone
+> missed it — the same enumerate-one-source failure this section's own
+> history is full of. The free letters at landing time were N, O, P, Q, R.
 
 **The fix** mirrors the apply-side guard. Before writing anything, `revert`
 checks every log entry against the live data (`cleansing.py`

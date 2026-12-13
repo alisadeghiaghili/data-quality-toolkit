@@ -143,7 +143,7 @@ another — the log would otherwise record before-values that no longer describe
 what was there. Applying twice is refused for the same reason, and so is
 reverting a plan whose rows were edited after it was applied: `revert` checks
 every logged change against the live data before writing anything, because
-otherwise the undo would destroy later edits while reporting success (NEW-Z,
+otherwise the undo would destroy later edits while reporting success (NEW-N,
 held by `tests/unit/sql/test_revert_stale_check.py`).
 
 Of the four conditions above, 1 and 4 are enforced: an `apply` needs a

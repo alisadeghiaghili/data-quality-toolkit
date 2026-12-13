@@ -559,7 +559,7 @@ value the plan wrote — and that a row the plan deleted is still absent. If
 someone edited the data after `cleanse_apply`, the revert refuses with a
 `CleansingError` naming the changed rows, instead of overwriting those later
 edits with the plan's before-values. Held by
-`tests/unit/sql/test_revert_stale_check.py` (NEW-Z).
+`tests/unit/sql/test_revert_stale_check.py` (NEW-N).
 
 The older `apply_cleansing()` is deprecated. It returns its audit log instead
 of persisting it, so dropping the return value loses the before-values
