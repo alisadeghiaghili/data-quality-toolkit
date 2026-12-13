@@ -475,7 +475,8 @@ class Rule:
         expression: A DSL keyword from the closed set defining the check —
             ``NOT NULL``, ``UNIQUE``, ``RANGE``, ``REGEX``, ``REFERENCE``,
             ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``, ``CONDITIONAL_NOT_NULL``,
-            ``ROW_COUNT_MATCH`` or ``AGGREGATE_MATCH``.
+            ``ROW_COUNT_MATCH``, ``AGGREGATE_MATCH``, ``FRESHNESS``,
+            ``ROW_COUNT`` or ``SCHEMA_MATCH``.
             **Not a SQL fragment.** A fragment placed here is not executed; it
             produces an error-severity issue naming it as unknown. The closed
             set is what removes the SQL-injection surface from this field

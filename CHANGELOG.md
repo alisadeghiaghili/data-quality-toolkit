@@ -13,6 +13,27 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **Volume, freshness and schema verdicts (`FRESHNESS`, `ROW_COUNT`,
+  `SCHEMA_MATCH`).** Phase 1.3a of the competitive parity roadmap: three
+  more table-level expressions, closing the set at thirteen. `FRESHNESS`
+  compares the newest value of a timestamp column against `max_age` +
+  `unit` (minute/hour/day); naive timestamps are read as UTC (DQT's
+  reference frame), SQLite dates are ISO-8601 text, an empty table is a
+  finding ("data is not arriving") rather than a crash, and a type the
+  dialect refuses MAX over is an error issue. `ROW_COUNT` is an absolute
+  `min`/`max` range — with neither bound the rule is refused, because a
+  range that checks nothing is a false clean bill. `SCHEMA_MATCH` compares
+  the two tables' discovered column metadata with **no query at all**:
+  columns missing from the target, extra columns in the target, and type
+  mismatches (leading type token — `VARCHAR(50)` matches `VARCHAR(100)`).
+  `DATE_GAP` is deliberately absent: it needs dialect-level date functions
+  and settled weekend/holiday gap semantics, and is recorded as parity
+  1.3b rather than shipped half-right. Held by
+  `tests/unit/sql/test_volume_freshness_schema_rules.py` (28 tests,
+  including the CLI end-to-end through `dqt check`).
+
 ## [1.9.0] — 2026-12-13
 
 ### Added

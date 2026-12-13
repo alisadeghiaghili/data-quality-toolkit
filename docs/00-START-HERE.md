@@ -109,14 +109,20 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — ten expressions over a closed set; an unknown one is
-  rejected rather than executed (`sql/rules.py`). Column-level: `NOT NULL`,
-  `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`. Table-level: `UNIQUE_TOGETHER`,
-  `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`. Cross-table reconciliation:
+- **Rules engine** — thirteen expressions over a closed set; an unknown one
+  is rejected rather than executed (`sql/rules.py`). Column-level:
+  `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`. Table-level:
+  `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `FRESHNESS`
+  (newest timestamp vs `max_age` + `unit`; an empty table is a finding, not
+  a crash), `ROW_COUNT` (absolute `min`/`max` range; neither bound is
+  refused), `SCHEMA_MATCH` (compares the two tables' discovered column
+  metadata — no query runs). Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
-  reference table, with `tolerance` / `tolerance_percent`; held by
-  `test_reconciliation_rules.py`). The rest: `test_rules.py`,
-  `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`.
+  reference table, with `tolerance` / `tolerance_percent`). `DATE_GAP` is
+  deliberately absent pending dialect-level date functions (parity 1.3b).
+  Held by `test_rules.py`, `test_table_rules.py`, `test_knowledge.py`,
+  `test_sql_injection.py`, `test_reconciliation_rules.py`,
+  `test_volume_freshness_schema_rules.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.
