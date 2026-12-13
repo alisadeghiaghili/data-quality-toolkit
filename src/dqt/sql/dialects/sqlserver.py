@@ -52,6 +52,7 @@ from dqt.sql.dialects.base import (
     ColumnMetadata,
     ForeignKeyMetadata,
     ReadOnlyEnforcement,
+    ReadOnlyProbeResult,
     _group_foreign_key_rows,
     ansi_select_aggregates_sql,
     normalized_type_name,
@@ -302,10 +303,15 @@ class SqlServerDialect:
             access-mode attribute is a hint the driver may ignore, and
             ``ApplicationIntent=ReadOnly`` only routes to an availability
             group's readable secondary rather than forbidding writes. On this
-            dialect, ``read_only=True`` therefore rests on DQT's own refusal
-            to build mutating SQL plus the privileges of the login the
-            operator supplies. Grant that login ``db_datareader`` and nothing
-            more.
+        dialect, ``read_only=True`` therefore rests on DQT's own refusal
+        to build mutating SQL plus the privileges of the login the
+        operator supplies. Grant that login ``db_datareader`` and nothing
+        more. Because the guarantee rests on the login, :meth:`probe_read_only`
+        asks the server what the login can actually write, and
+        :func:`dqt.sql._connect.get_connection` reports the finding with its
+        warning — or stays silent when the probe verifies the login truly
+        cannot write. ``examples/mssql_read_only_login.sql`` sets up such a
+        login.
 
     Example:
         dialect = SqlServerDialect()
@@ -360,6 +366,66 @@ class SqlServerDialect:
             connection_string,
             autocommit=False,
             attrs_before=read_only_connect_attributes(connection_config.read_only),
+        )
+
+    def probe_read_only(self, connection: Any) -> ReadOnlyProbeResult | None:
+        """Ask the server what the current login may actually write.
+
+        SQL Server has no driver-level read-only mode, so on this ``ADVISORY``
+        dialect the guarantee rests on the login's privileges. The probe turns
+        that blanket statement into a per-connection finding: one metadata
+        query against ``fn_my_permissions`` at the database scope reports the
+        login's *effective* write permissions. No table is touched and no
+        write is attempted.
+
+        The scope is stated, not assumed: the probe audits database-level
+        effective permissions. Object-level grants (``GRANT INSERT ON
+        some_table``) outside that scope are not covered, and the finding
+        text says so.
+
+        Args:
+            connection: An open DBAPI connection.
+
+        Returns:
+            A :class:`~dqt.sql.dialects.base.ReadOnlyProbeResult`. Never
+            ``None``: an ADVISORY dialect always has something to ask.
+
+        Raises:
+            Exception: Whatever the driver raises for a failed metadata
+                query. ``dqt.sql._connect.get_connection`` catches it and
+                falls back to the plain advisory warning; a probe must never
+                break opening a connection.
+
+        Example:
+            result = SQLSERVER.probe_read_only(connection)  # doctest: +SKIP
+            assert result is not None
+        """
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT permission_name FROM fn_my_permissions(NULL, 'DATABASE') "
+            "WHERE permission_name IN ('INSERT', 'UPDATE', 'DELETE', 'REFERENCES', "
+            "'ALTER', 'CONTROL', 'CREATE TABLE', 'CREATE VIEW', 'CREATE SCHEMA', "
+            "'ALTER ANY DATABASE')"
+        )
+        held = sorted(str(row[0]) for row in cursor.fetchall())
+        if held:
+            return ReadOnlyProbeResult(
+                server_side_enforced=False,
+                details=(
+                    f"the login holds database-level write permission(s): "
+                    f"{', '.join(held)}. For server-side enforcement, connect with "
+                    "a login that holds no write permissions -- see "
+                    "examples/mssql_read_only_login.sql."
+                ),
+            )
+        return ReadOnlyProbeResult(
+            server_side_enforced=True,
+            details=(
+                "the login holds no database-level write permission in the audited "
+                "set; writes through it fail at the server. The probe audits "
+                "database-level effective permissions only; object-level grants "
+                "outside that scope are not covered."
+            ),
         )
 
     def quote_identifier(self, name: str) -> str:
@@ -597,8 +663,28 @@ class SqlServerDialect:
         engine, and mapping a regex onto it would silently change what a
         ``regex`` rule means — a data-quality tool reporting a
         different-but-plausible answer is worse than one reporting none.
-        SQL Server 2025 adds ``REGEXP_LIKE``; when DQT gains a way to know a
-        server's version, this method is where that support belongs.
+        The translation was analysed and rejected; ``docs/BACKLOG.md``
+        (NEW-O) records the full analysis. Three concrete reasons:
+
+        - **Collation-dependent case.** ``LIKE`` is case-sensitive only when
+          the database collation is; default collations are
+          case-insensitive, while DQT's regex semantics on SQLite and
+          PostgreSQL are case-sensitive. A translation would change the
+          rule's meaning per server, silently.
+        - **No character classes.** ``[^@]+@[^@]+`` — the bread and butter of
+          email and phone patterns — has no ``LIKE`` equivalent, so the
+          translatable subset covers none of the common cases.
+        - **The binary-comparison workaround breaks Unicode.** Forcing a
+          binary collation restores case sensitivity, but makes ``_`` match
+          bytes instead of characters — corrupting multi-byte text, which in
+          this ecosystem includes Persian.
+
+        What would make full support real: a server-side native operator.
+        Reports — *unverified against a live server from DQT's development
+        environment* — that SQL Server 2025 adds ``REGEXP_LIKE``. When that
+        can be verified, native support belongs in this method behind a
+        connection-level capability probe, the pattern ``probe_read_only``
+        established. Until then the refusal stands.
 
         Because :func:`dqt.sql.rules._evaluate_rule` converts an evaluation
         exception into an ``error``-severity ``DQIssue``, the visible effect
@@ -627,10 +713,15 @@ class SqlServerDialect:
         """
         raise RuleEvaluationError(
             "SQL Server has no regular-expression operator, so DQT cannot evaluate a "
-            "'regex' rule against it. T-SQL's LIKE is a wildcard matcher, not a regular "
-            "expression, and mapping one onto the other would answer a different "
-            "question while looking like it answered this one. Use a 'range', "
-            "'NOT NULL' or 'UNIQUE' rule here instead."
+            "'regex' rule against it. T-SQL's LIKE is a wildcard matcher, not a "
+            "regular-expression engine, and translating one into the other would "
+            "answer a different question while looking like it answered this one: "
+            "LIKE's case behaviour follows the database collation (defaults are "
+            "case-insensitive, where DQT's regex semantics are case-sensitive), "
+            "character classes such as [^@] have no LIKE equivalent, and forcing "
+            "binary comparison to restore case breaks the '_' wildcard for "
+            "multi-byte text. Use a 'range', 'NOT NULL' or 'UNIQUE' rule here "
+            "instead, or evaluate regex rules against a PostgreSQL target."
         )
 
     def supports_min_max(self, data_type: str) -> bool:

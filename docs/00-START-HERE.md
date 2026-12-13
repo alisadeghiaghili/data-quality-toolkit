@@ -128,9 +128,12 @@ without one.
   `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
   `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`.
 - **Read-only enforcement** (DQT-03) — SQLite opens `mode=ro`; PostgreSQL sets
-  a read-only transaction; SQL Server is advisory and says so. Proven by a
-  four-hash checksum in `tests/unit/sql/test_read_only.py` and by live-server
-  jobs in CI.
+  a read-only transaction; SQL Server is advisory and *probes the login's real
+  write permissions* — a verified read-only login opens silently, a writable
+  one is warned at with the permissions named. Proven by a four-hash checksum
+  in `tests/unit/sql/test_read_only.py` and by live-server jobs in CI,
+  including `tests/integration/test_mssql_readonly_login.py` for both
+  directions of the probe.
 - **Run status is derived, not constant** (NEW-B) — `failed` when a chaining
   stage broke, `partial` when a facet did, `success` otherwise, with
   `stage_errors` naming what broke. Held by `test_pipeline.py`.

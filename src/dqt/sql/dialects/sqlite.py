@@ -31,6 +31,7 @@ from dqt.sql.dialects.base import (
     ColumnMetadata,
     ForeignKeyMetadata,
     ReadOnlyEnforcement,
+    ReadOnlyProbeResult,
     ansi_select_aggregates_sql,
     normalized_type_name,
     quote_with_doubled_delimiter,
@@ -570,6 +571,25 @@ class SqliteDialect:
             f"{quoted_column} IS NOT NULL AND {quoted_column} NOT REGEXP "
             f"{self.parameter_placeholder}"
         )
+
+    def probe_read_only(self, connection: Any) -> ReadOnlyProbeResult | None:
+        """Nothing to ask: SQLite enforces read-only at the driver.
+
+        ``file:...?mode=ro`` makes every write fail inside the SQLite library
+        itself, so there is no privilege state for a probe to discover and no
+        advisory warning to enrich. Returns ``None``; the probe protocol
+        exists for the ``ADVISORY`` dialects.
+
+        Args:
+            connection: An open DBAPI connection (unused).
+
+        Returns:
+            Always ``None``.
+
+        Example:
+            assert SqliteDialect().probe_read_only(connection) is None
+        """
+        return None
 
     def supports_min_max(self, data_type: str) -> bool:
         """Whether ``MIN``/``MAX`` are meaningful over this type.

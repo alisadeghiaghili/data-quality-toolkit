@@ -24,6 +24,7 @@ Public surface::
     from dqt.sql.dialects import get_dialect, get_dialect_by_name
     from dqt.sql.dialects import SQLITE, POSTGRESQL, SQLSERVER
     from dqt.sql.dialects import ColumnMetadata, Dialect, ReadOnlyEnforcement
+    from dqt.sql.dialects import ReadOnlyProbeResult
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from dqt.sql.dialects.base import (
     Dialect,
     ForeignKeyMetadata,
     ReadOnlyEnforcement,
+    ReadOnlyProbeResult,
 )
 from dqt.sql.dialects.postgresql import POSTGRESQL
 from dqt.sql.dialects.sqlite import SQLITE
@@ -131,6 +133,7 @@ __all__ = [
     "ForeignKeyMetadata",
     "Dialect",
     "ReadOnlyEnforcement",
+    "ReadOnlyProbeResult",
     "get_dialect",
     "get_dialect_by_name",
 ]

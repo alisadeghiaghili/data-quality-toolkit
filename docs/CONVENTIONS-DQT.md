@@ -113,8 +113,13 @@ guarantee auditable by a DBA who is not reading DQT's source.
 that is merged (`1b3f917`, PR #4). Enforcement now lives in the dialect layer
 (`sql/dialects/base.py::ReadOnlyEnforcement`): SQLite opens `mode=ro`
 (`DRIVER_ENFORCED`), PostgreSQL opens a read-only session (`DRIVER_ENFORCED`),
-SQL Server sets an ODBC access-mode *hint* (`ADVISORY` — advisory only, so
-DQT emits a `RuntimeWarning` saying so). `ReadOnlyViolationError` is raised
+SQL Server sets an ODBC access-mode *hint* (`ADVISORY`); on that dialect DQT
+additionally *probes* the open connection (`Dialect.probe_read_only`,
+`fn_my_permissions` at the database scope) and reports the finding with the
+`RuntimeWarning` — or stays silent when the probe verifies the login holds no
+write permission. `examples/mssql_read_only_login.sql` sets such a login up;
+`tests/integration/test_mssql_readonly_login.py` proves both directions
+against a live server. `ReadOnlyViolationError` is raised
 independently in `sql/cleansing.py` before any statement is built. Test-backed
 by `tests/unit/sql/test_read_only.py` and by the four-hash live-server proof
 in `tests/integration/test_read_only_proof.py`, which CI runs against
@@ -334,7 +339,7 @@ table says so — see `BACKLOG.md` §1.
 | Rules engine — `regex` | Was dead on SQLite (emitted `NOT REGEXP ?` with no `create_function` registered anywhere, so every regex rule yielded a permanent false `error`). Fixed and merged (`DQT-04`): `dqt.sql.dialects.sqlite` registers the callback and owns the compiled-pattern cache. Remains a per-row callback, so it does not scale — prefer PostgreSQL's native `~` at size | `DQT-04` |
 | Rules engine, table scope | Works — `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL` ride in the same aggregate statement as column-level rules; unit-tested (`test_table_rules.py`) | — |
 | Rule-file SQL safety | **Fixed and merged** (PR #3, `e72d93d`): rule literals bound, identifiers quoted through the live dialect. Exploit reproduction and regression tests in `tests/unit/sql/test_sql_injection.py` | `DQT-02` |
-| `read_only` enforcement | **Enforced per dialect** (`sql/dialects/base.py::ReadOnlyEnforcement`): SQLite `mode=ro`, PostgreSQL read-only session, SQL Server advisory ODBC hint with a `RuntimeWarning`; `ReadOnlyViolationError` raised before any mutating statement. Unit- and live-server-tested (`test_read_only.py`, `test_read_only_proof.py`) | `DQT-03` |
+| `read_only` enforcement | **Enforced per dialect** (`sql/dialects/base.py::ReadOnlyEnforcement`): SQLite `mode=ro`, PostgreSQL read-only session, SQL Server advisory ODBC hint plus a login-permission probe (`RuntimeWarning` only when the login can write, silent when verified); `ReadOnlyViolationError` raised before any mutating statement. Unit- and live-server-tested (`test_read_only.py`, `test_read_only_proof.py`, `test_mssql_readonly_login.py`) | `DQT-03` |
 | Cleansing persistence and `revert` | **Implemented** (`DQT-05`): `cleanse_plan`/`cleanse_apply`/`revert`; `cleansing_plans` and `cleansing_log` tables in `RunStore`; stale plans and double-apply refused. Unit- and integration-tested (`test_deduplicate_plan_apply.py`, `test_cleansing_revert.py`, `test_cleansing_roundtrip.py`) | `DQT-05` |
 | Pipeline orchestration | Works. Q1 settled 2026-08-26: no cleansing stage in `run()`, enforced structurally by `test_architecture.py::TestProfilingCannotMutate` | — |
 | Pipeline error handling | **Fixed** (`NEW-B`): per-stage error capture into `stage_errors`; status derived as `failed`/`partial`/`success`; tested in `test_pipeline.py` | `NEW-B` |

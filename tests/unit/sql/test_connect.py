@@ -130,25 +130,27 @@ class TestAdvisoryReadOnlyIsAnnounced:
         connection.close()
         assert [w for w in recwarn if issubclass(w.category, RuntimeWarning)] == []
 
-    def test_sqlserver_read_only_warns_before_the_driver_is_even_needed(self):
-        """The warning is a property of the dialect, not of a live server.
+    def test_advisory_connection_failure_is_never_silent(self):
+        """Superseded contract (2026-12-13, the read-only probe).
 
-        The connection attempt always fails here -- with ``ImportError`` where
-        ``pyodbc`` is absent, as in CI, and with a driver error where it is
-        installed but no SQL Server is listening. Which one it is does not
-        matter and the test deliberately does not care: what matters is that
-        the warning was already emitted by the time either happened, since
-        that is what proves it does not depend on reaching a server.
+        The old version of this test held that the warning must fire *before*
+        the connection attempt — with no driver installed and no server
+        listening — because the warning was a dialect-level claim emitted
+        unconditionally. The probe changed the design: a probe needs a
+        connection, and what it finds arbitrates the warning. A login the
+        probe verifies as read-only is not warned at (silence means verified);
+        a writable login is warned at with the permissions it holds named; a
+        probe that cannot run falls back to the plain warning. All three are
+        held by ``tests/unit/sql/dialects/test_readonly_probe.py``.
 
-        Asserting the specific exception would make this test pass or fail on
-        whether the developer happens to have pyodbc installed, which is not
-        a property of DQT.
+        What replaces the old test's guarantee: there is no path where DQT
+        opens an advisory read-only connection, fails to warn, and continues.
+        A failed connection raises — asserted here against the real dialect,
+        where ``pyodbc`` is absent (CI) or no server listens, exactly as the
+        old test assumed.
         """
         config = ConnectionConfig(id="wh", dsn="mssql://sa:pw@localhost/dqt")
-        with (
-            pytest.warns(RuntimeWarning, match="not enforced"),
-            pytest.raises(Exception),  # noqa: B017,PT011
-        ):
+        with pytest.raises(Exception):  # noqa: B017,PT011
             get_connection(config)
 
 
