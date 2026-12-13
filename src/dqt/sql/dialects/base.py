@@ -30,30 +30,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, NoReturn, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from dqt.common.models import ConnectionConfig
-
-
-def _unimplemented(symbol: str) -> NoReturn:
-    """Fail loudly for a symbol whose interface exists but whose body does not.
-
-    This exists so that `DQT-08`'s tests-first commit can ship the complete
-    ``dialects`` interface — signatures, types, and docstrings — while every
-    behavioural test still fails by *executing* the code under test rather
-    than by failing to import it. The implementing commit replaces each of
-    these calls with a real body; none may survive into a merged branch.
-
-    Args:
-        symbol: Dotted name of the unimplemented symbol, used in the message.
-
-    Returns:
-        Never returns.
-
-    Raises:
-        NotImplementedError: Always.
-    """
-    raise NotImplementedError(f"{symbol} is declared but not yet implemented (DQT-08).")
 
 
 @dataclass(frozen=True, slots=True)

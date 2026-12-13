@@ -32,7 +32,6 @@ from dqt.sql.dialects.base import (
     ForeignKeyMetadata,
     ReadOnlyEnforcement,
     ReadOnlyProbeResult,
-    _unimplemented,
     ansi_select_aggregates_sql,
     normalized_type_name,
     quote_with_doubled_delimiter,
