@@ -22,8 +22,11 @@ distinct values.
 
 The other three are diagnosed elsewhere, because they need something this
 module deliberately cannot do: ``referential_integrity`` needs a join across
-two tables (:mod:`dqt.sql.referential`), and ``validity`` and ``timeliness``
-are not yet produced.
+two tables (:mod:`dqt.sql.referential`), while ``validity`` and ``timeliness``
+are produced by the pipeline's own stages
+(:meth:`dqt.sql.pipeline.DQTPipeline.check_validity` and
+:meth:`~dqt.sql.pipeline.DQTPipeline.check_timeliness`), which read real values
+and supplied expectations rather than deriving them from a profile.
 """
 
 from __future__ import annotations

@@ -30,6 +30,7 @@ from dqt.classification import (
 )
 from dqt.common.config_loader import (
     load_connection,
+    load_connection_and_pipeline,
     load_pipeline,
     load_rules,
     load_rules_from_files,
@@ -98,14 +99,28 @@ def from_dsn(
 
 
 def from_yaml_config(path: str | Path) -> DQTPipeline:
-    """Create a :class:`DQTPipeline` from a YAML or JSON config file.
+    """Create a :class:`DQTPipeline` from one YAML or JSON config file.
 
-    Loads both the connection config and the pipeline config from the same
-    file using DQT's typed config loaders.
+    The file supplies both the connection and the pipeline settings. It is a
+    **flat** mapping of DQT config keys, not nested sections::
+
+        id: warehouse
+        dsn: sqlite:///warehouse.db
+        connection_id: warehouse
+        include_schemas: [main]
+
+    A key belonging to neither :class:`ConnectionConfig` nor
+    :class:`DQPipelineConfig` is refused, so a misspelling is an error rather
+    than a silently ignored instruction.
 
     Args:
-        path: Path to a YAML or JSON configuration file containing at least
-            ``connection`` and ``pipeline`` sections.
+        path: Path to a YAML or JSON file holding both the connection and the
+            pipeline settings.
+
+    Raises:
+        FileNotFoundError: If *path* does not exist.
+        ValueError: If the file does not parse, holds a key no config model
+            declares, or a model rejects the keys addressed to it.
 
     Returns:
         A configured :class:`DQTPipeline` ready to call ``.run()`` on.
@@ -115,9 +130,7 @@ def from_yaml_config(path: str | Path) -> DQTPipeline:
         pipeline = from_yaml_config("dqt.pipeline.yaml")
         result, report = pipeline.run()
     """
-    config_path = Path(path)
-    connection = load_connection(config_path)
-    pipeline_config = load_pipeline(config_path)
+    connection, pipeline_config = load_connection_and_pipeline(path)
     return DQTPipeline(connection, pipeline_config)
 
 

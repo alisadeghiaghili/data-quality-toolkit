@@ -345,9 +345,14 @@ All gates must pass before a change is considered done:
 ruff check src/ tests/
 ruff format --check src/ tests/
 mypy src/dqt/ --strict
-pytest --cov=src/dqt --cov-fail-under=80
+pytest --cov=src/dqt
 pytest --collect-only -q | tail -1     # count must not decrease
 ```
+
+The coverage floor lives in [`pyproject.toml`](pyproject.toml)
+(`fail_under = 95`) and is deliberately **not** passed on the command line: a
+flag overrides the config silently, which is the two-number failure
+`tests/unit/test_coverage_gate.py` exists to prevent.
 
 Docstrings are Google style, English only, and may only describe behaviour a
 passing test covers.

@@ -43,7 +43,7 @@ dev = [
     # translation. It is a test dependency, not a runtime one: DQT core never
     # imports pandas. Declared here rather than relying on the bridges extra so
     # CI runs those tests instead of skipping them -- a skipped test
-    # contributes no coverage, which would make the 90% gate measure less than
+    # contributes no coverage, which would make the 95% gate measure less than
     # it claims to.
     "pandas>=2.0",
     # tests/unit/sql/test_pdf_report.py reads the generated PDF back through

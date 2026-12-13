@@ -177,7 +177,11 @@ class PostgresqlDialect:
         PostgreSQL through ``psycopg2`` and issued ``SET SESSION
         CHARACTERISTICS AS TRANSACTION READ ONLY``. This is the ``psycopg``
         v3 equivalent, not a translation of that statement. Both make the
-        session read-only; neither is exercised by a test in this repository.
+        session read-only. Both are exercised: CI runs the four-hash read-only
+        proof against a live PostgreSQL 16 container — the ``test-postgres``
+        job in ``.github/workflows/ci.yaml``, via
+        ``tests/integration/test_read_only_proof.py`` — and that job fails if
+        its suite skips.
 
         Args:
             connection_config: Validated connection configuration whose DSN

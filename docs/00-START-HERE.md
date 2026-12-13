@@ -56,6 +56,8 @@ docs/
   PLAN-TDD.md                       ← sequencing plan for TDD units; not a task list
   CONVENTIONS-DQT.md                ← scope, vocabulary, safety model, statuses
   CONVENTIONS-DQT-data-model.md     ← classes, aggregation contract, storage
+  METRICS-FA.md                     ← every data-quality metric, with the reason
+                                       for each formula; Persian, descriptive
   DQT-UI-Ecosystem.md               ← UI screens and design direction
   dqt_ecosystem.md                  ← where DQT sits among adjacent tools
   dqt_competitors.md                ← capability floor + honest gap analysis
@@ -64,6 +66,11 @@ docs/
     GUIDE-dqt-architect.md          ← how to reason about backend/data changes
     GUIDE-dqt-ui-designer.md        ← how to reason about UI changes
 ```
+
+**On `METRICS-FA.md`:** descriptive, not normative — it explains *why* each
+metric has the formula it has, and where the honest gaps are. The normative
+vocabulary remains `CONVENTIONS-DQT.md` §0.1. The `-FA` suffix follows the
+existing convention for Persian documents in this repo (`DQT-Critical-Review-FA.md`).
 
 **On `guides/`:** reference documents, not installed tooling. Prose you read when
 working on the relevant area; no runtime effect. They were previously named
@@ -79,166 +86,166 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 
 ---
 
-## 3. Verified state — 2026-08-17, `origin/main` at `4629925`
+## 3. Verified state — 2026-12-13, `main` at `c08feb4`
 
-> **⚠ Read §3.0 first. The public repository is behind verified local work.**
+> **How to read this section.** Every line below was checked against the source
+> tree on the date stamped above. Statuses rot, and this section is the one
+> that claims precedence over the rest of the set — so if you are reading it
+> later than the stamp, re-run the gates in §5 step 6 before trusting a word
+> of it. §3.4 records what the previous version of this section got wrong, and
+> why that direction of error is the dangerous one.
 
-### 3.0 `DQT-02` is fixed on a branch in this repository; `DQT-03` is a separate, unverified claim
-
-The record that used to stand here claimed `DQT-02` was fixed at commit
-`a1f6ce7`. That commit does not exist in this repository
-(`git cat-file -t a1f6ce7` fails) — it was never landed, just claimed.
-`DQT-02` (parameterize all SQL, unify identifier quoting) is now actually
-implemented in this repository, on branch `dqt-02`: 158 → 166 passing tests,
-with a pre-fix exploit reproduced against unfixed `main` and a
-revert → fail → restore → pass transcript
-(`tests/unit/sql/test_sql_injection.py`). It has since been merged to `main`
-via PR #3 (`e72d93d`).
-
-`DQT-03` (enforce `read_only`, add `--dry-run`) was also recorded elsewhere in
-this document set as done at commit `7ae3fdc`. That commit does not exist in
-this repository (`git cat-file -t 7ae3fdc` fails, the same problem as the old
-`DQT-02` record). `DQT-03` has since actually been implemented, from scratch,
-in this repository, on branch `dqt-03`: 166 → 183 passing tests, with a
-four-hash checksum proof (hash before / after a read-only run / after a
-guarded write attempt / after a real write with the guard removed — the first
-three match, the fourth differs) and a revert → fail → restore → pass
-transcript (`tests/unit/sql/test_read_only.py`). It has since been merged to
-`main` via PR #4 (`1b3f917`). See `BACKLOG.md` §1.
-
-Everything in §3.1–§3.3 below therefore describes **the `main` branch**. §3.3
-items 1 and 2 — the `DQT-02` and `DQT-03` defects — are kept as history: both
-are now fixed and merged, and the entries record what was wrong and how each
-fix was verified.
+**Version 1.8.0.** 1329 tests collected; 1286 passing, 43 skipped. Every skip
+is environment-conditional — no `DQT_POSTGRES_TEST_DSN` or
+`DQT_SQLSERVER_TEST_DSN`, or an optional extra that is not installed — and each
+carries its reason in the skip message.
 
 ### 3.1 Works, and is tested
 
-- **Rules engine, column scope** — `not_null`, `unique`, `range` are
-  YAML/JSON-driven and unit-tested; unknown expressions are rejected rather than
-  executed. **`regex` is the exception: it does not work at all on SQLite** and
-  has no test — see §3.3.
-- **Storage (`RunStore`)** — SQLite. `runs`, `run_metrics`, `run_issues`, with
-  `NOT NULL` foreign keys and a `COALESCE`-based unique index that makes
-  `save_run` idempotent. Unit-tested.
-- **Config loading** — Pydantic v2 validation, env-var expansion. Unit-tested.
-- **CI** — `ruff check` → `ruff format --check` → `mypy --strict` → `pytest` with
-  an 80% coverage gate. Matrix: Python 3.11 and 3.12.
+Each bullet names the test or job that holds it. Nothing here is marked done
+without one.
 
-### 3.2 Exists, works, but has no tests
+- **Schema discovery, profiling, diagnostics** — `sql/schema_discovery.py`,
+  `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
+  Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
+  `test_schema_discovery.py`, `test_profiling_cost.py`.
+- **Rules engine** — eight expressions over a closed set; an unknown one is
+  rejected rather than executed (`sql/rules.py`). Column-level: `NOT NULL`,
+  `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`. Table-level: `UNIQUE_TOGETHER`,
+  `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`. Held by `test_rules.py`,
+  `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`.
+- **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
+  callback, PostgreSQL its native `~`, and SQL Server is refused with a named
+  error rather than reporting a false result. Held by `test_rules.py`.
+- **Storage (`RunStore`)** — SQLite, with `runs`, `run_metrics`, `run_issues`,
+  `run_rule_results` and `cleansing_log`. Held by `tests/unit/common/`.
+- **Config loading** — Pydantic v2 validation, `${VAR}` expansion, and unknown
+  keys refused. Held by `test_config_loader.py`, `test_config_schema_frozen.py`.
+- **Cleansing** (DQT-05) — the `cleanse_plan` / `cleanse_apply` / `revert`
+  triple, with a persisted log and an apply-time fingerprint check. The legacy
+  `apply_cleansing` is deprecated and warns. Held by `test_cleansing.py`,
+  `test_deduplicate_plan_apply.py`, `test_cleansing_roundtrip.py`.
+- **Read-only enforcement** (DQT-03) — SQLite opens `mode=ro`; PostgreSQL sets
+  a read-only transaction; SQL Server is advisory and says so. Proven by a
+  four-hash checksum in `tests/unit/sql/test_read_only.py` and by live-server
+  jobs in CI.
+- **Run status is derived, not constant** (NEW-B) — `failed` when a chaining
+  stage broke, `partial` when a facet did, `success` otherwise, with
+  `stage_errors` naming what broke. Held by `test_pipeline.py`.
+- **Exit codes** (DQT-06) and an **exception hierarchy** (DQT-09) —
+  `exit_codes.py`, `exceptions.py`. Held by `test_exit_codes.py`,
+  `test_cli_exit_codes.py`, `test_exception_hierarchy.py`.
+- **Monitoring and drift** — `sql/monitoring.py` compares a run against the
+  stored previous one and reports falls only. Held by `test_drift_detection.py`.
+- **Six quality dimensions** — completeness, uniqueness, validity,
+  timeliness, accuracy and consistency are all emitted. Held by
+  `test_validity_and_timeliness.py`, `test_uniqueness_and_consistency.py`.
+- **Reporting** — HTML always; PDF behind the `pdf` extra, with a packaged font
+  and Persian shaping. Held by `test_pdf_report.py`, `test_report_charts.py`,
+  `test_report_contract.py`.
+- **UI** — a read-only FastAPI dashboard over `RunStore`: six frozen JSON
+  endpoints and six HTML screens, refusing to bind a non-loopback address
+  without an explicit flag. Held by `tests/unit/ui/`.
+- **i18n** — English and Persian, with RTL. Held by `test_i18n.py`.
+- **Bridges** — `missingly` behind `bridges/`, optional; DQT is fully usable
+  without it. Held by `tests/unit/bridges/`.
+- **CLI** — `dqt profile`, `dqt check` and `dqt serve`, each executed
+  end-to-end against a real SQLite file with its exit code checked, not only
+  through the test suite.
+- **CI** — ruff, format, mypy `--strict`, the documentation and architecture
+  audits, unit tests behind a 95% floor, SQLite integration, and live
+  PostgreSQL 16 and SQL Server 2022 containers whose jobs **fail if their suite
+  skips**. Matrix: Python 3.11, 3.12 and 3.14.
 
-- `metrics.py`, `monitoring.py`, `schema_discovery.py`, `reports.py` —
-  **four modules, zero unit tests.**
-- `profiling.py`, `diagnostics.py` — **no longer on this list.** Grounded by
-  `tests/unit/sql/test_profiling.py` and `tests/unit/sql/test_diagnostics.py`
-  (`NEW-C` slice 1, 2026-09-04): row and null counts checked against a
-  hand-counted literal `INSERT` list, the completeness formula checked as
-  closed-form arithmetic on it, the empty-table boundary locked at `1.0`, and
-  the `>= 0.5` severity cut bracketed by 0.49 and 0.50 fixtures. Both modules
-  now report 100% line coverage.
-- `src/dqt/ui/` — a FastAPI skeleton (`app.py`) over a read-only data-access
-  layer (`api.py`) exposing `/runs`, `/runs/{id}`, `/runs/{id}/tables`,
-  `/runs/{id}/metrics`, `/runs/{id}/issues`, `/health`. **No tests, no
-  frontend.** Behind the `ui` extra.
+### 3.2 Known gaps
 
-### 3.3 Known defects on `origin/main`
+The honest list. Each is tracked, and none is described elsewhere as closed.
 
-Each began as a correctness or safety problem that constrained what could be built on top; check each item's own status line, since some are now fixed and merged while others remain open on `main`.
+- **`revert()` does not check for post-apply edits.** `cleanse_apply` refuses a
+  stale plan by fingerprint; `revert` does not, so reverting a plan whose data
+  has since moved can overwrite the newer state. Disclosed in
+  `docs/GETTING-STARTED.md` and tracked in `docs/BACKLOG.md`.
+- **SQLite `regex` rules do not scale.** `REGEXP` is a Python callback invoked
+  per row, so a regex rule there is a full scan with per-row overhead. Use
+  PostgreSQL's native operator at size. A documented limit, not a defect.
+- **PostgreSQL and SQL Server are covered only by their own CI jobs.** Locally,
+  and in the unit job, those tests skip for want of a server. The dialect
+  modules are therefore measured less thoroughly than SQLite's.
+- **Approximate distinct is dialect-dependent.** SQL Server has
+  `APPROX_COUNT_DISTINCT`; SQLite and PostgreSQL return `None` and DQT falls
+  back to an exact count, which is the safe direction.
 
-1. **SQL injection via rule files** — fixed and merged to `main` (`DQT-02`,
-   PR #3, `e72d93d`). `range` bounds were f-string-interpolated at `rules.py:295-319`; table
-   identifiers were not quoted in the rules engine. `DQT-critical-review.md`
-   §1.3 **reproduced a working exploit** — a subquery executing through a
-   range bound. → **`DQT-02`, fixed on branch `dqt-02` in this repository,
-   merged to `main` via PR #3 (`e72d93d`).** The fix parameterizes every literal reaching SQL
-   in `rules.py`/`cleansing.py` and routes every identifier through the
-   single quoting authority in `sql/_identifiers.py`; see
-   `tests/unit/sql/test_sql_injection.py` for the exploit reproduction and
-   the fixed-code regression tests.
-2. **`read_only` was enforced nowhere** on `main` before this fix.
-   `ConnectionConfig.read_only` was accepted but had zero consumers; there was
-   no `--dry-run`; the tool issued `UPDATE` and `DELETE` regardless of the
-   flag. → **`DQT-03`, fixed on branch
-   `dqt-03` in this repository, merged to `main` via PR #4 (`1b3f917`).** The fix enforces
-   `read_only` at the connection layer (`sql/rules.py::_get_connection` opens
-   SQLite with `mode=ro`; PostgreSQL sessions get
-   `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`), adds an
-   independent `ReadOnlyViolationError` guard in
-   `sql/cleansing.py::apply_cleansing` before any mutating statement is built,
-   and adds `dry_run=True`-by-default to `apply_cleansing` plus
-   `--dry-run`/`--commit` flags on `dqt profile`; see
-   `tests/unit/sql/test_read_only.py` for the checksum proof and the
-   revert → fail → restore → pass transcript.
-3. **`regex` rules were dead on the only fully supported backend.** SQLite ships
-   no `REGEXP` implementation of its own, and nothing called `create_function`
-   to register one, so `rules.py`'s `NOT REGEXP ?` query failed with
-   `sqlite3.OperationalError: no such function: REGEXP` on every regex rule —
-   including the email rule in `examples/rules/advanced_rules.yaml` — turning
-   it into a permanent false `error`-severity issue instead of validating
-   anything. → **`DQT-04`, fixed on branch `dqt-04` in this repository (PR
-   open, not yet merged).** The fix registers a Python `re`-backed `REGEXP`
-   function on every SQLite connection returned by
-   `sql/rules.py::_get_connection` (the connection's read/write mode does not
-   affect this), backed by a bounded, length-limited compiled-pattern cache,
-   and makes `_eval_regex` raise `ValueError` for a malformed pattern before
-   any query runs rather than reporting it as a data failure. Note:
-   `sql/schema_discovery.py::connect_sql` is a second, non-conforming
-   connection-opening path that was already known and is unaffected by this
-   fix — a `regex` rule evaluated through that path still has no `REGEXP`
-   support; see `tests/unit/sql/test_rules.py` for the fixed-code tests and
-   the reproduction of the original defect.
-4. **Cleansing is neither reversible nor persisted.** No `revert()` or `undo()`
-   exists; `storage.py` has no cleansing table. `CleansingLog` is built in memory
-   and returned — drop the return value and the before-values are gone. → **`DQT-05`.**
-5. **`cleanse()` is on the default call path.** `run()` calls
-   `self.cleanse(result)` unconditionally at stage 5. It reaches a pass-through
-   today, but the write-capable primitives live in the same module. Whether to
-   remove the call or rely on `DQT-03`'s enforcement is an **open design
-   question** — `BACKLOG.md` §3, Q1.
-6. **`dimension` means two different things.** `diagnostics.py` and `rules.py`
-   write real dimensions; `metrics.py` and `profiling.py` write metric names
-   (`table_count`, `column_count`, `average_completeness`, `row_count`). Any
-   grouping or scoring by dimension is wrong. → **`BACKLOG.md` `NEW-A`.**
-7. **Run status is always `success`.** `run()` hardcodes it and no stage is
-   wrapped in error handling. → **`NEW-B`.**
-8. **Only one of six dimensions is implemented** — `completeness`.
-9. **`monitor()` returns its input unchanged.** → **`NEW-G`.**
-10. **`README.md` is factually wrong and publicly visible** — it describes DQT as
-    a pandas DataFrame utility, its pre-repurpose identity. → **`DQT-01`.**
-11. **PostgreSQL is the primary production target and is untested in CI.**
-12. **The `postgres` extra installs two redundant drivers** (`psycopg[binary]`
-    and `psycopg2-binary`). → **`DQT-08`.**
-13. **No exception hierarchy.** → **`DQT-09`.**
-14. **No exit-code contract**, so the "DQ gate in CI" use case is impossible. → **`DQT-06`.**
-
-### 3.4 Confirmed *not* problems
+### 3.3 Confirmed *not* problems
 
 Recorded so they are not re-investigated:
 
 - No duplicate `.github/workflows/ci.yml`. Only `ci.yaml` exists.
-- No orphaned `tests/test_visualization_heatmap.py`.
 - The legacy `src/data_quality_toolkit/` pandas package is gone; the tree
   contains only `src/dqt/`.
 - `black` is not used. `ruff format` replaces it.
-- The coverage gate is 80% in both `pyproject.toml` and CI.
-- The CLI runs. The `rowid` aliasing bug and the NULL-key dedup data-loss bug
-  were both fixed in the Phase 0 remediation.
-- `DQT-04`'s `REGEXP` registration does not add a raw-SQL rule type or a
-  second identifier-quoting path: it registers one Python callable on the
-  connection and leaves `rules.py`'s fixed set of expression types
-  (`NOT NULL`, `UNIQUE`, `range`, `regex`) unchanged.
+- The coverage gate is **95**, set in `pyproject.toml` alone. No command in this
+  repository passes `--cov-fail-under`, because a flag overrides the config
+  silently. `tests/unit/test_coverage_gate.py` holds that, and
+  `tests/unit/test_docs_match_the_code.py` now holds `AGENTS.md` and `README.md`
+  to it as well.
+- `run()` cannot reach a cleansing mutation, structurally rather than by
+  default: `tests/unit/test_architecture.py::TestProfilingCannotMutate` and
+  `tools/arch_audit.py` both enforce it.
+- Identifier quoting comes from the dialect a caller is holding, never from
+  `sql/_identifiers.py`, whose name-based fallback defaults to SQLite.
+  `tests/unit/test_architecture.py::TestQuotingComesFromTheLiveDialect` fails on
+  the fallback import.
 
----
+### 3.4 What this section got wrong, and why the direction matters
 
+This section was frozen at 2026-08-17 while the project moved through ten
+releases. An audit on 2026-12-13 found almost every entry in its defect list
+had been fixed and merged, and the document still described them as open:
+"`regex` does not work at all on SQLite", "cleansing is neither reversible nor
+persisted", "run status is always `success`", "PostgreSQL is untested in CI",
+"no exit-code contract", "the UI has no tests". It also cited two commits,
+`a1f6ce7` and `7ae3fdc`, as the fixes for DQT-02 and DQT-03 — **neither exists
+in this repository**. The real merges are `e72d93d` (DQT-02, PR #3) and
+`1b3f917` (DQT-03, PR #4); both are verified ancestors of `HEAD`.
+
+The stale direction is the one to watch. A document that says a working feature
+is missing does not merely fail to inform — it tells a future agent to rebuild
+something that exists, or to delete it, and it says so from the page that
+claims precedence over everything else. The false-"done" failure this
+repository was founded on at least produced a loud crash. This one produces
+confidence.
+
+Statuses were re-verified against the tree on 2026-12-13. Re-verify before
+trusting them later.
 ## 4. Doc drift
 
-**Three files in the repo are behind these docs:** `README.md` (wrong
-description), and the root-level `CONVENTIONS-DQT.md` and
-`CONVENTIONS-DQT-data-model.md`, which predate the current model and storage
-layer and still say `cleanse` is not wired into the pipeline.
+**None of the three files this section used to name is behind any more.** It
+claimed `README.md` described DQT as a pandas DataFrame utility, and that
+root-level `CONVENTIONS-DQT.md` and `CONVENTIONS-DQT-data-model.md` predated the
+current model. The README was corrected by `DQT-01`, and the two root-level
+conventions files no longer exist — the only copies are the ones under `docs/`,
+which is where this document's own hierarchy has always pointed.
 
-Landing the corrected versions is part of `DQT-01`. Note that `DQT-01` specifies
-a **verbatim status block** for the README; use it rather than paraphrasing, and
-keep its five bullets tied to their task IDs.
+What *was* behind, and is the reason this section is worth keeping: the status
+content of `docs/CONVENTIONS-DQT.md` §3 and §5,
+`docs/CONVENTIONS-DQT-data-model.md`, and this file's own §3. All three were
+re-verified against the tree on 2026-12-13.
+
+The lesson is the one `AGENTS.md` already states: a document is not "up to date"
+because its version number was bumped. `DQT-01` updated the version string in
+this file's header and left 150 lines of August statuses beneath it, so the
+document looked current while describing a project ten releases old. A version
+badge is not a status check.
+
+Two rules for keeping this true:
+
+- When a contract changes, update the document **in the same session**. Never
+  edit a document to match broken code — fix the code, or mark the claim
+  planned and say so.
+- When you change something a document asserts, grep the document set for the
+  old claim. `tests/unit/test_docs_match_the_code.py` now holds `AGENTS.md`,
+  `README.md`, this file and `docs/CONVENTIONS-DQT.md` to the numbers and
+  phrases that have already gone stale once; extend it when a new one does.
 
 ---
 

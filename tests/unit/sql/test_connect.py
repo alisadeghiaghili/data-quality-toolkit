@@ -154,9 +154,13 @@ class TestAdvisoryReadOnlyIsAnnounced:
 
 @pytest.mark.skip(
     reason=(
-        "Requires a live SQL Server and pyodbc; neither exists in this "
-        "repository's CI or development environment. Un-skip and point "
-        "DQT_SQLSERVER_TEST_DSN at a throwaway database to exercise it."
+        "Requires a live SQL Server and pyodbc, neither of which is installed "
+        "in a development environment. CI *does* run SQL Server — see the "
+        "test-sqlserver job in .github/workflows/ci.yaml, which installs "
+        "msodbcsql18 and runs tests/integration/test_sqlserver.py against a "
+        "2022 container. This placeholder stays skipped here because a unit "
+        "test cannot reach a server that is not running; point "
+        "DQT_SQLSERVER_TEST_DSN at a throwaway database to exercise it locally."
     )
 )
 def test_sqlserver_discovery_against_a_live_server():

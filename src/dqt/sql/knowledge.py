@@ -40,7 +40,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from dqt.classification import PERSIAN_FOLD_RULES
-from dqt.sql._identifiers import qualified_identifier, quote_identifier
 from dqt.sql.dialects.base import Dialect
 
 __all__ = [
@@ -242,7 +241,7 @@ def unmatched_count_query(
         reference,
         normalize_persian=normalize_persian,
     )
-    table = qualified_identifier(schema_name, table_name)
+    table = dialect.qualified_identifier(schema_name, table_name)
     from_clause = f"{table}{fragment.join_clause or ''}"
     return (
         dialect.select_aggregates_sql(from_clause, list(fragment.expressions)),
@@ -284,8 +283,8 @@ def unmatched_count_fragment(
     Example:
         fragment = unmatched_count_fragment(dialect, None, "t", "c", reference)
     """
-    table = qualified_identifier(schema_name, table_name)
-    column = f"{table}.{quote_identifier(column_name)}"
+    table = dialect.qualified_identifier(schema_name, table_name)
+    column = f"{table}.{dialect.quote_identifier(column_name)}"
     compared_column = persian_fold_expression(column) if normalize_persian else column
     checked = f"COUNT({column})"
 
@@ -305,9 +304,9 @@ def unmatched_count_fragment(
         )
         return ReferenceFragment(expressions=(checked, unmatched), binds=binds, join_clause=None)
 
-    reference_table = qualified_identifier(reference.schema_name, reference.table_name)
-    alias = quote_identifier("dqt_reference")
-    allowed = f"{alias}.{quote_identifier(_REFERENCE_VALUE_ALIAS)}"
+    reference_table = dialect.qualified_identifier(reference.schema_name, reference.table_name)
+    alias = dialect.quote_identifier("dqt_reference")
+    allowed = f"{alias}.{dialect.quote_identifier(_REFERENCE_VALUE_ALIAS)}"
     compared_reference = persian_fold_expression(allowed) if normalize_persian else allowed
     # SELECT DISTINCT, not a bare join to the table. A reference column holding
     # the same value twice would otherwise match each data row twice, and the
@@ -318,8 +317,8 @@ def unmatched_count_fragment(
     # is one statement too, but a single NULL in the reference column makes the
     # whole predicate UNKNOWN and the rule reports nothing wrong at all.
     distinct_values = (
-        f"SELECT DISTINCT {quote_identifier(reference.column_name)} "
-        f"AS {quote_identifier(_REFERENCE_VALUE_ALIAS)} FROM {reference_table}"
+        f"SELECT DISTINCT {dialect.quote_identifier(reference.column_name)} "
+        f"AS {dialect.quote_identifier(_REFERENCE_VALUE_ALIAS)} FROM {reference_table}"
     )
     join_clause = (
         f" LEFT JOIN ({distinct_values}) AS {alias} ON {compared_column} = {compared_reference}"

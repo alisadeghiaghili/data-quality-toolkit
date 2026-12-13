@@ -459,3 +459,91 @@ class TestApplyCleansing:
         )
         result = apply_cleansing("my-run-id", _conn_cfg(users_db), [cfg], dry_run=False)
         assert result.run_id == "my-run-id"
+
+
+class TestSchemaScopedIdentity:
+    """A config that names a schema is matched on schema *and* table.
+
+    Matching on table name alone let a same-named table in a different schema
+    supply the row identity -- and therefore the WHERE clause -- of the wrong
+    table. On PostgreSQL that means the mutation lands somewhere the config
+    never named, which is the one failure a cleansing tool must not have.
+
+    SQLite makes the mismatch reachable rather than theoretical: its catalogue
+    reports ``main``, so a config naming any other schema is a real mismatch
+    discovery can reject.
+    """
+
+    def test_a_named_schema_that_exists_is_accepted(self, make_sqlite_db):
+        """The happy path: ``main`` is what SQLite's catalogue reports."""
+        from dqt.sql._connect import get_dialect_for
+        from dqt.sql.cleansing import _resolve_identities
+
+        db_file = make_sqlite_db(
+            "scoped-ok.db",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+        )
+        cfg = _conn_cfg(db_file)
+        configs = [
+            CleansingConfig(
+                table_name="t",
+                column_name="v",
+                operation="standardize",
+                schema_name="main",
+                params={"trim": True},
+            )
+        ]
+
+        identities = _resolve_identities(cfg, configs, get_dialect_for(cfg))
+
+        assert "t" in identities
+
+    def test_a_named_schema_that_is_absent_is_refused(self, make_sqlite_db):
+        """Guessing which table to mutate is not an option.
+
+        Before this check the wrong table's identity was used silently. Now the
+        run stops and says which schemas the name was actually found in.
+        """
+        from dqt.sql._connect import get_dialect_for
+        from dqt.sql.cleansing import _resolve_identities
+
+        db_file = make_sqlite_db(
+            "scoped-bad.db",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+        )
+        cfg = _conn_cfg(db_file)
+        configs = [
+            CleansingConfig(
+                table_name="t",
+                column_name="v",
+                operation="standardize",
+                schema_name="reporting",
+                params={"trim": True},
+            )
+        ]
+
+        with pytest.raises(ValueError, match="reporting"):
+            _resolve_identities(cfg, configs, get_dialect_for(cfg))
+
+    def test_an_unqualified_config_still_matches_any_schema(self, make_sqlite_db):
+        """No schema named means "wherever it is", which is what that means."""
+        from dqt.sql._connect import get_dialect_for
+        from dqt.sql.cleansing import _resolve_identities
+
+        db_file = make_sqlite_db(
+            "scoped-none.db",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');",
+        )
+        cfg = _conn_cfg(db_file)
+        configs = [
+            CleansingConfig(
+                table_name="t",
+                column_name="v",
+                operation="standardize",
+                params={"trim": True},
+            )
+        ]
+
+        identities = _resolve_identities(cfg, configs, get_dialect_for(cfg))
+
+        assert "t" in identities

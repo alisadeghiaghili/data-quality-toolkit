@@ -261,3 +261,134 @@ class TestRunReportsFailure:
 
         assert result.status == "success"
         assert result.stage_errors == []
+
+
+class TestAFailingFacetDegradesTheRunRatherThanKillingIt:
+    """Stages 1-3 are a chain; stage 4 onward is a set of independent facets.
+
+    ``run()`` wrapped discovery, profiling and diagnostics in per-stage
+    ``try/except`` and let everything after them run bare. That is the wrong
+    shape for the second group: a facet that raises says nothing about the
+    facets around it, so propagating it throws away a run that discovered,
+    profiled and diagnosed correctly.
+
+    It also contradicted the CLI, which documents ``run()`` as reporting
+    rather than raising and maps an escape to ``INTERNAL_ERROR``. The concrete
+    trigger was real: the missingness facet built SQLite/PostgreSQL-shaped SQL
+    (a ``||`` concatenation and a trailing ``LIMIT``), so enabling it against
+    SQL Server raised inside ``run()`` and turned one optional facet into a
+    dead run.
+    """
+
+    @staticmethod
+    def _pipeline(tmp_path: Path, db_file: Path, **config: object) -> DQTPipeline:
+        """Build a pipeline over *db_file* with extra pipeline config.
+
+        Args:
+            tmp_path: Where the store and report go.
+            db_file: The seeded database.
+            **config: Keyword arguments for :class:`DQPipelineConfig`.
+
+        Returns:
+            A configured pipeline.
+
+        Example:
+            pipeline = _pipeline(tmp_path, db_file)
+        """
+        return DQTPipeline(
+            ConnectionConfig(id="x", dsn=f"sqlite:///{db_file}"),
+            DQPipelineConfig(connection_id="x", **config),  # type: ignore[arg-type]
+            store_path=tmp_path / "runs.db",
+            report_dir=tmp_path,
+        )
+
+    def test_a_raising_facet_does_not_escape_run(self, tmp_path: Path, make_sqlite_db) -> None:
+        """The run comes back, which is what a scripting caller needs.
+
+        An exception escaping forces every caller to reimplement the same
+        try/except and invent its own vocabulary for what went wrong.
+        """
+        db_file = make_sqlite_db("d.db", "CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")
+
+        def boom(*_args: object, **_kwargs: object) -> list[object]:
+            raise RuntimeError("facet exploded")
+
+        monkey = _BrokenFacet("check_missingness_patterns", boom)
+        with monkey:
+            result, _ = self._pipeline(tmp_path, db_file).run()
+
+        assert result.status == "partial"
+        assert any(error.stage == "check_missingness_patterns" for error in result.stage_errors)
+
+    def test_the_other_facets_still_report(self, tmp_path: Path, make_sqlite_db) -> None:
+        """A degraded run is still an answer, not a null.
+
+        The facets that did run must keep their findings: reporting nothing
+        because one sibling broke would hide real problems behind the failure.
+        """
+        db_file = make_sqlite_db(
+            "d.db",
+            "CREATE TABLE t (id INTEGER, email TEXT);INSERT INTO t VALUES (1, NULL), (2, NULL);",
+        )
+
+        def boom(*_args: object, **_kwargs: object) -> list[object]:
+            raise RuntimeError("facet exploded")
+
+        with _BrokenFacet("check_missingness_patterns", boom):
+            result, _ = self._pipeline(tmp_path, db_file).run()
+
+        # Diagnostics ran before the broken facet and their findings survive.
+        assert any("email" in issue.message for issue in result.issues)
+
+    def test_a_broken_facet_is_persisted_as_partial(self, tmp_path: Path, make_sqlite_db) -> None:
+        """The degraded status reaches the store, or monitoring cannot see it.
+
+        A trend built on ``runs`` that omits degraded runs silently reads as
+        "nothing changed", which is the false clean bill of health `NEW-B`
+        exists to stop.
+        """
+        db_file = make_sqlite_db("d.db", "CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")
+        store_path = tmp_path / "runs.db"
+
+        def boom(*_args: object, **_kwargs: object) -> list[object]:
+            raise RuntimeError("facet exploded")
+
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="x", dsn=f"sqlite:///{db_file}"),
+            DQPipelineConfig(connection_id="x"),
+            store_path=store_path,
+            report_dir=tmp_path,
+        )
+        with _BrokenFacet("check_missingness_patterns", boom):
+            result, _ = pipeline.run()
+
+        runs = RunStore(db_path=store_path).load_runs()
+        assert [r["status"] for r in runs] == ["partial"]
+        assert runs[0]["run_id"] == result.run_id
+
+
+class _BrokenFacet:
+    """Context manager that makes one pipeline method raise.
+
+    Args:
+        name: The :class:`~dqt.sql.pipeline.DQTPipeline` method to break.
+        replacement: What to raise in its place.
+
+    Example:
+        with _BrokenFacet("check_missingness_patterns", boom):
+            ...
+    """
+
+    def __init__(self, name: str, replacement: object) -> None:
+        self._name = name
+        self._replacement = replacement
+        self._original: object = None
+
+    def __enter__(self) -> _BrokenFacet:
+        self._original = getattr(DQTPipeline, self._name)
+        setattr(DQTPipeline, self._name, self._replacement)
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        if self._original is not None:
+            setattr(DQTPipeline, self._name, self._original)

@@ -273,3 +273,91 @@ class TestProfilingCannotMutate:
         from dqt.sql.pipeline import DQTPipeline
 
         assert not hasattr(DQTPipeline, "cleanse")
+
+
+class TestQuotingComesFromTheLiveDialect:
+    """A quoting fallback defaults to SQLite, and that default is a bug on other engines.
+
+    ``dqt.sql._identifiers`` resolves a dialect *by name* and defaults that
+    name to ``"sqlite"``. It exists for callers that only have a name string.
+    A caller that already holds a :class:`~dqt.sql.dialects.base.Dialect` --
+    which is every caller downstream of
+    :func:`dqt.sql._connect.get_connection` -- must quote through the object
+    it has, not through a name that happens to default.
+
+    The failure this prevents is silent, not loud. On SQL Server the fallback
+    emits ``"users"`` where the dialect emits ``[users]``, and double quotes
+    degrade to a string literal when ``QUOTED_IDENTIFIER`` is off. On
+    PostgreSQL the fallback *drops* a ``main`` schema qualifier that the
+    SQLite dialect suppresses but a real ``main`` schema does not have, so a
+    schema-qualified ``UPDATE`` lands on whatever ``search_path`` resolves.
+    Neither raises. Both were real defects in ``cleansing.py`` and
+    ``knowledge.py`` until this test existed.
+    """
+
+    #: Modules that may resolve a dialect by name. Everything else holds a
+    #: dialect object and must use it.
+    _NAME_RESOLUTION_ALLOWED = frozenset({"sql/_identifiers.py"})
+
+    def _importers_of_identifiers(self) -> dict[str, list[str]]:
+        offenders: dict[str, list[str]] = {}
+        for path in _source_files():
+            relative = path.relative_to(_SOURCE_ROOT).as_posix()
+            if relative in self._NAME_RESOLUTION_ALLOWED:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "dqt.sql._identifiers":
+                    offenders.setdefault(relative, []).extend(a.name for a in node.names)
+        return offenders
+
+    def test_no_module_quotes_through_the_name_only_fallback(self):
+        """Holding a dialect and quoting by name is the defect, not a style choice.
+
+        The allowlist is empty by construction: `_identifiers.py` is the only
+        module that resolves a name, and nothing else should import it. A
+        future module that genuinely only has a name string gets added here
+        explicitly, which is the point -- the choice becomes visible.
+        """
+        offenders = self._importers_of_identifiers()
+        assert not offenders, (
+            f"These modules resolve a dialect by name instead of using the "
+            f"dialect they hold: {offenders}. The fallback defaults to SQLite, "
+            "which silently changes quoting on SQL Server and drops a real "
+            "schema qualifier on PostgreSQL. Quote through `dialect`."
+        )
+
+    def test_the_fallback_still_defaults_to_sqlite_so_the_test_above_matters(self):
+        """The guard is only meaningful while the default is wrong for others.
+
+        If the default ever became "no default", this case fails and the
+        allowlist above can be revisited -- rather than the guard silently
+        protecting nothing.
+        """
+        import inspect
+
+        from dqt.sql import _identifiers
+
+        signature = inspect.signature(_identifiers.quote_identifier)
+        assert signature.parameters["dialect"].default == "sqlite", (
+            "quote_identifier no longer defaults to SQLite. The fallback is "
+            "now safe to call without a dialect, so TestQuotingComesFromTheLiveDialect "
+            "should be retired rather than kept as a guard against nothing."
+        )
+
+    def test_a_held_dialect_quotes_differently_from_the_fallback(self):
+        """The premise of the guard, asserted rather than assumed.
+
+        If these two ever agreed on every dialect, the rule above would be
+        ceremony. They do not, and this is the evidence.
+        """
+        from dqt.sql._identifiers import qualified_identifier
+        from dqt.sql.dialects import get_dialect_by_name
+
+        sqlserver = get_dialect_by_name("sqlserver")
+        assert qualified_identifier("dbo", "orders") == '"dbo"."orders"'
+        assert sqlserver.qualified_identifier("dbo", "orders") == "[dbo].[orders]"
+
+        postgresql = get_dialect_by_name("postgresql")
+        assert qualified_identifier("main", "orders") == '"orders"'
+        assert postgresql.qualified_identifier("main", "orders") == '"main"."orders"'

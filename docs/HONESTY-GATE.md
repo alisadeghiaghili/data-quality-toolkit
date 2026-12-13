@@ -78,10 +78,24 @@ required transcript has four steps, in this order, all pasted:
 This is what makes a fix a fix rather than a coincidence. It is also what
 already happened for `DQT-02` (control run against `132ba3e` reproduced the
 leak — `out_of_range=3`, exactly the payload arithmetic) and `DQT-03` (control
-run against `a1f6ce7` failed 6 of 8 tests, including `DROP TABLE` succeeding on
-a connection that was supposed to be read-only). Those two are the reference
-examples for what this section requires — not aspirational text, a description
-of work already done correctly.
+run against the pre-fix tree failed 6 of 8 tests, including `DROP TABLE`
+succeeding on a connection that was supposed to be read-only). Those two are
+the reference examples for what this section requires — not aspirational text,
+a description of work already done correctly.
+
+> **One correction, recorded rather than quietly patched.** An earlier version
+> of this paragraph cited `a1f6ce7` as the DQT-03 control run. **That commit
+> does not exist in this repository** — `git cat-file -t a1f6ce7` fails. It is
+> the same phantom that `docs/00-START-HERE.md` §3.0 debunks, and it survived
+> here because this file was never checked against the object database. The
+> real DQT-03 work is `6a078e6` ("test(sql): prove read_only enforcement and
+> the dry-run default"), merged as `1b3f917` (PR #4); both are verified
+> ancestors of `HEAD`. The transcript it describes is real and reproducible —
+> `tests/unit/sql/test_read_only.py` carries it — but a commit hash is a
+> citation like any other claim, and this one was never verified.
+>
+> The lesson is the section's own: a reference is evidence only if something
+> checks it. Run `git cat-file -t <sha>` before citing a commit.
 
 ---
 

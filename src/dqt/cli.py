@@ -17,18 +17,19 @@ Usage examples::
 All log/progress output is written to stderr; only the final report path is
 printed to stdout so the caller can capture it via shell substitution.
 
-Dry run vs. commit
-------------------
+Read-only, unconditionally
+--------------------------
 
-``profile`` defaults to ``--dry-run``: the connection to the profiled
-database is opened read-only (:attr:`~dqt.common.models.ConnectionConfig.read_only`,
-enforced by :func:`dqt.sql.rules._get_connection`), so no mutating
-operation can commit. Pass ``--commit`` to open the connection read-write.
-As of this version, ``profile`` itself never invokes cleansing (stage 5 of
-:meth:`~dqt.sql.pipeline.DQTPipeline.run` is a documented pass-through — see
-``dqt.sql.cleansing.cleanse``), so ``--commit`` currently only affects how
-the connection is opened; it becomes load-bearing once a future task wires
-cleansing configs into the pipeline.
+``profile`` always opens the connection to the profiled database read-only
+(:attr:`~dqt.common.models.ConnectionConfig.read_only`), and there is no flag
+that changes that. ``--dry-run`` is still accepted, as an accepted no-op, so
+that scripts written against an older DQT keep running; its intent is now
+simply unconditional.
+
+``--commit`` no longer exists. It used to open the connection read-write,
+which only mattered while ``run()`` had a cleansing stage. Q1 removed that
+stage, so the flag's sole remaining effect would have been to drop a safety
+guard in exchange for nothing.
 """
 
 from __future__ import annotations
@@ -268,22 +269,19 @@ def _load_config_file(path: str) -> dict[str, Any]:
 
 
 def _build_connection_config(args: argparse.Namespace) -> ConnectionConfig:
-    """Build a ConnectionConfig from CLI args, honoring --dry-run/--commit.
+    """Build a read-only :class:`ConnectionConfig` from CLI args.
 
-    ``args.commit`` defaults to ``False`` (i.e. ``--dry-run``, the default
-    unless ``--commit`` was passed).  This function maps that directly onto
-    :attr:`~dqt.common.models.ConnectionConfig.read_only`: without
-    ``--commit``, the connection used for this run is opened read-only
-    (enforced at the connection layer by
-    :func:`dqt.sql.rules._get_connection`), regardless of what a future
-    mutating stage might otherwise attempt. ``--commit`` is required to open
-    a writable connection.
+    There is no flag that makes this writable, and that is the point: ``run()``
+    has no cleansing stage, so a writable connection would buy nothing and
+    would put a write path in a profiling run's call graph. See
+    ``_build_parser`` for why ``--commit`` was removed.
 
     Args:
         args: Parsed CLI namespace for the ``profile`` subcommand.
 
     Returns:
-        A validated :class:`~dqt.common.models.ConnectionConfig`.
+        A validated :class:`~dqt.common.models.ConnectionConfig` with
+        ``read_only`` set.
 
     Example::
 
