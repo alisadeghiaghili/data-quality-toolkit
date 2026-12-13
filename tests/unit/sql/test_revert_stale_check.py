@@ -33,7 +33,14 @@ import pytest
 from dqt.common.models import ConnectionConfig
 from dqt.common.storage import RunStore
 from dqt.exceptions import CleansingError
-from dqt.sql.cleansing import CleansingConfig, cleanse_apply, cleanse_plan, revert
+from dqt.sql._connect import get_dialect_for
+from dqt.sql.cleansing import (
+    CleansingConfig,
+    _assert_untouched_since_apply,
+    cleanse_apply,
+    cleanse_plan,
+    revert,
+)
 
 SEEDED = """
     CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, city TEXT);
@@ -266,6 +273,62 @@ class TestRevertStillWorksWhenNothingChanged:
         revert(plan.plan_id, config, store=store)
 
         assert _rows(database) == before
+
+
+class TestNullPlannedValueBranch:
+    """A plan that wrote NULL is matched with a column-side ``IS NULL``.
+
+    The branch exists because the first version bound the planned value
+    twice — once for ``= ?`` and once for ``? IS NULL`` — and PostgreSQL
+    cannot infer a parameter's type in the second position: the live-server
+    CI failed the cleansing round trip with ``IndeterminateDatatype`` on
+    $3, while SQLite and SQL Server passed. One comparison, one bind, type
+    inferred from the column. These tests pin the branch's semantics
+    locally, the way ``test_cleansing.py`` pins ``_resolve_identities``;
+    the engine-specific half is held by the CI round trip itself, which is
+    the only test that can catch a dialect's parameter-typing rules.
+    """
+
+    @staticmethod
+    def _entry(after_value: object) -> dict:
+        return {
+            "operation": "standardize",
+            "schema_name": "main",
+            "table_name": "people",
+            "column_name": "email",
+            "row_key": {"id": 1},
+            "before_value": "a@b.com",
+            "after_value": after_value,
+        }
+
+    def test_a_null_planned_value_matches_a_null_column(
+        self, cleansing: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """The column still holds what the plan wrote (NULL): no refusal."""
+        config, _, database = cleansing
+        _execute(database, "UPDATE people SET email = NULL WHERE id = 1")
+        dialect = get_dialect_for(config)
+        with sqlite3.connect(database) as connection:
+            _assert_untouched_since_apply(connection.cursor(), dialect, [self._entry(None)])
+
+    def test_a_null_planned_value_rejects_a_column_that_holds_a_value(
+        self, cleansing: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """The column no longer holds the planned NULL: refuse."""
+        config, _, database = cleansing
+        dialect = get_dialect_for(config)
+        with sqlite3.connect(database) as connection, pytest.raises(CleansingError):
+            _assert_untouched_since_apply(connection.cursor(), dialect, [self._entry(None)])
+
+    def test_a_null_planned_value_rejects_a_deleted_row(
+        self, cleansing: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """The row is gone entirely: refuse, same as any vanished row."""
+        config, _, database = cleansing
+        _execute(database, "DELETE FROM people WHERE id = 1")
+        dialect = get_dialect_for(config)
+        with sqlite3.connect(database) as connection, pytest.raises(CleansingError):
+            _assert_untouched_since_apply(connection.cursor(), dialect, [self._entry(None)])
 
     def test_an_untouched_deduplicate_reverts_exactly(
         self, cleansing: tuple[ConnectionConfig, RunStore, Path]

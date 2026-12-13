@@ -1235,8 +1235,11 @@ def _assert_untouched_since_apply(
 
     - a value change whose column no longer holds the value the plan wrote.
       The comparison happens in SQL, so the column's own affinity governs it
-      -- the same rules that governed the write -- and it is NULL-safe, so a
-      row edited to NULL is caught rather than compared against nothing.
+      -- the same rules that governed the write. A planned NULL is matched
+      with a column-side ``IS NULL`` and no bound parameter; a non-NULL
+      planned value is matched with a single ``=`` bind, whose type
+      PostgreSQL infers from the column. A row edited to NULL is caught
+      either way: ``NULL = ?`` is never true.
     - a deleted row that exists again. Undoing a deletion is an INSERT; if
       the row is back, reinserting would create a second copy of it.
 
@@ -1270,16 +1273,24 @@ def _assert_untouched_since_apply(
             continue
 
         column = dialect.quote_identifier(str(entry["column_name"]))
-        placeholder = dialect.parameter_placeholder
-        # Placeholder order follows the SQL text: the identity binds inside
-        # {where} come first, then the value compared against the column,
-        # then the same value for the NULL-side branch.
-        cursor.execute(
-            f"SELECT 1 FROM {table} WHERE {where} "
-            f"AND ({column} = {placeholder} "
-            f"OR ({column} IS NULL AND {placeholder} IS NULL))",
-            (*binds, entry["after_value"], entry["after_value"]),
-        )
+        # One comparison, at most one bind, and the bind always sits next to
+        # the column so its type is inferable. The first version of this
+        # check bound the value twice — once for `= ?`, once for `? IS NULL`
+        # — and PostgreSQL refused the second position outright: the live
+        # CI failed the cleansing round trip with IndeterminateDatatype on
+        # $3, where SQLite and SQL Server do not care. A NULL planned value
+        # needs no parameter at all; the column-side IS NULL says it.
+        if entry["after_value"] is None:
+            cursor.execute(
+                f"SELECT 1 FROM {table} WHERE {where} AND {column} IS NULL",
+                binds,
+            )
+        else:
+            cursor.execute(
+                f"SELECT 1 FROM {table} WHERE {where} "
+                f"AND {column} = {dialect.parameter_placeholder}",
+                (*binds, entry["after_value"]),
+            )
         if cursor.fetchone() is None:
             problems.append(
                 f"{entry['table_name']}.{entry['column_name']} row "
