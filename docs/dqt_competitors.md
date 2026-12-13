@@ -109,7 +109,30 @@ The difference between those two `MET`s is the whole point of the rule.
 Status key: **Active** · **Retired** · **Commercial** (OSS edition discontinued)
 · **Research** · **Unverified**
 
-### 2.1 Great Expectations — Active
+> **Re-verified 2026-12-13 against live GitHub/PyPI data** (a wider survey of
+> the field was run the same day; its full evidence lives outside this public
+> repository). Three statuses below changed since the 2026-08/09 readings, and
+> one long-standing claim in this section is now wrong in DQT's favour: the
+> field's centre of gravity moved to cloud tiers (GX's profiler left OSS;
+> Soda's anomaly detection did), while nobody entered DQT's actual position —
+> SQL-first, operational-database, read-only-by-default, reversibly-audited
+> cleansing, bilingual EN/FA, Windows-supported. The inline notes below carry
+> the deltas; the sections are not rewritten, because a status line that rot
+> once will rot again, and the dates are what keep it honest.
+
+### 2.1 Great Expectations — Active (now under Fivetran)
+
+> **2026-12-13:** the repository moved to the `fivetran` org (the old
+> `great-expectations` org still exists with zero public repos; acquisition
+> details unverified from this environment). Two retreats since this section
+> was written: the `RuleBasedProfiler` was deprecated in 1.0.0 and **removed
+> in 1.5.1** — auto-profiling is no longer an OSS GX feature at all — and
+> cloud mode (`CloudDataContext`) is deprecated with removal in 2.0.0. The
+> OSS expectation library, execution engines, Data Docs and the checkpoint
+> **notification actions** (Slack/Teams/Email/PagerDuty/Opsgenie/SNS/webhook
+> with `all`/`on_failure`/`on_critical_failure`/`warning` trigger conditions)
+> remain Apache-2.0 and are the borrowable parts. GX also does not support
+> Windows (Mac/Linux only per its compatibility table).
 
 Expectation-based data testing, documentation, and profiling.
 
@@ -124,7 +147,19 @@ Stretch — a curated, extensible rule catalog with generated documentation.
 Any DQT design borrowed from GX must be checked against current GX docs, not the
 0.18 branch, which is explicitly unmaintained.
 
-### 2.2 Soda Core — Active
+### 2.2 Soda Core — Active (v4; license is now ELv2, not OSI open source)
+
+> **2026-12-13:** v4 is a rewrite ("data contracts engine"); weekly releases;
+> the license changed to **Elastic License 2.0** — source-available, forbids
+> offering it as a hosted service, and is *not* OSI open source, so Soda is
+> design-study material for DQT, not code-borrow material. Anomaly detection
+> monitoring is **Soda Cloud only** — the v4 OSS core contains no anomaly
+> detection. Twelve v4 drivers (athena, bigquery, databricks, duckdb, fabric,
+> postgres, redshift, snowflake, sparkdf, sqlserver, synapse, trino). The v4
+> contract language's threshold grammar (`must_be`/`must_be_between` + an
+> `additional` second threshold = two-tier warn/fail on one metric) and its
+> top-level `reconciliation` block (row-count/aggregate/freshness/schema/metric
+> diffs with tolerance) are the two designs worth stealing from it.
 
 SQL-centric checks via YAML or SQL.
 
@@ -135,7 +170,18 @@ warehouse-native design.
 identity. Stretch — a simple outbound integration point for pushing metrics and
 events to an external monitoring stack, rather than building alerting in-house.
 
-### 2.3 Baselinr — Active (young, 2025)
+### 2.3 Baselinr — **Dormant (since 2025-12-28)**
+
+> **2026-12-13:** this section's "Active" status is withdrawn. The repository
+> (`baselinrhq/baselinr`, 4 stars, Apache-2.0) has not been pushed since
+> **2025-12-28** (v0.9.0 on PyPI the same day) — dormant ~11.5 months as of
+> this writing. It is no longer a live competitive baseline; its feature menu
+> (smart table selection, statistical drift tests — KS/PSI/chi-square —
+> anomaly methods — control limits/IQR/EWMA/seasonality — ODCS contract
+> files, LLM root-cause analysis, Quality Studio UI) remains a useful design
+> menu, and its trajectory is the section's warning: feature breadth without
+> maintenance dies. The "closest direct competitor" title in this section
+> should be read as historical.
 
 Open-source data quality and observability for SQL warehouses.
 
@@ -147,7 +193,8 @@ Snowflake, BigQuery, Redshift).
 **For DQT:** this is the **closest direct competitor** and the most useful
 benchmark in this document — same positioning, same stack family, similar
 surface. Floor — profiling and diagnostics for SQL tables. Stretch — drift
-detection for metrics, which maps directly to DQT's unbuilt F8.
+detection for metrics, which maps directly to DQT's F8 — **since built and
+`MET` (1.5.x); the drift row of this section is historical.**
 
 **Honest note:** Baselinr already delivers most of DQT's target row. DQT's
 defensible differentiation is DBA-first framing, a lean dependency footprint, and
