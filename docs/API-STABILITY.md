@@ -35,6 +35,7 @@ to make and expensive to undo.
 | `dqt.bridges` | Optional by design; DQT is fully usable without any sibling analyser. |
 | `dqt.common.storage` | `RunStore` is for tools built on DQT, not for a first run. |
 | `dqt.exceptions`, `dqt.exit_codes` | Re-exported at the top level; the modules are the canonical home. |
+| `dqt.alerts` | Outbound notifications. Like cleansing, reaching it is a deliberate act: `dispatch(result, actions)` is called by the CLI after a run or explicitly by a caller, and the config key that feeds it (`actions`) is frozen with the rest of the config surface. |
 
 ## 2. What is not public
 

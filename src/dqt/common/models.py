@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, get_args
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -840,6 +841,85 @@ class ConnectionConfig(BaseModel):
         return v
 
 
+class ActionConfig(BaseModel):
+    """One outbound notification, fired for a run whose result matches.
+
+    The exit code is the contract for CI; this is the contract for a human.
+    A scheduled ``dqt profile`` that pages nobody on a broken run is a
+    monitor that does not monitor. Each action names a webhook (Slack and
+    Teams incoming webhooks both accept the plain JSON payload DQT sends)
+    and a trigger condition evaluated from the run's two facts — its status
+    and its issues' severities.
+
+    The conditions form a widening ladder:
+
+    - ``all`` — every run, clean or not.
+    - ``on_failure`` — the run itself did not complete cleanly: status
+      ``"failed"`` or ``"partial"``. Rule *findings* do not trip this rung;
+      a run whose stages all completed is not a failed run, however dirty
+      the data. Use the severity rungs for findings.
+    - ``on_critical_failure`` — ``on_failure``, or any issue of severity
+      ``"error"`` or ``"critical"``.
+    - ``warning`` — ``on_critical_failure``, or any issue of severity
+      ``"warning"``.
+
+    Attributes:
+        type: The delivery mechanism. Only ``"webhook"`` exists; the field
+            is a discriminant so a future mechanism (email, a native
+            Slack card) can arrive without renaming anything.
+        name: Label for this action in logs and outcomes. Required: with
+            two actions configured, "the alert failed" is not a message
+            anybody can act on.
+        url: The webhook endpoint. Must be ``http`` or ``https`` with a
+            host. **Treat it as a credential** — Slack-style hooks embed a
+            token in the path — DQT never logs it whole; errors carry a
+            masked form (scheme, host, ``/***``).
+        on: The trigger condition, from the ladder above. Defaults to
+            ``"on_failure"``: the rung a DBA means when they say "page me
+            if this breaks".
+        timeout_seconds: Per-delivery HTTP timeout. Bounded because a
+            webhook endpoint that has stopped answering must not hold a
+            scheduled job hostage.
+
+    Example::
+
+        action = ActionConfig(
+            name="slack-alerts",
+            url="https://hooks.slack.com/services/T00/B00/XXXX",
+            on="on_critical_failure",
+        )
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["webhook"] = "webhook"
+    name: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+    on: Literal["all", "on_failure", "on_critical_failure", "warning"] = "on_failure"
+    timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
+
+    @model_validator(mode="after")
+    def url_must_be_http(self) -> ActionConfig:
+        """Refuse anything that is not an http(s) URL with a host.
+
+        Returns:
+            The validated config.
+
+        Raises:
+            ValueError: If the scheme is not ``http``/``https``, or the URL
+                names no host.
+
+        Example:
+            ActionConfig(name="x", url="https://example.com/hook")  # ok
+        """
+        parts = urlsplit(self.url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(
+                f"Action {self.name!r}: url must be an http(s) URL with a host, got {self.url!r}."
+            )
+        return self
+
+
 class DQPipelineConfig(BaseModel):
     """Configuration for a DQT pipeline run.
 
@@ -872,6 +952,9 @@ class DQPipelineConfig(BaseModel):
             threshold will raise issues.
         rule_files: Paths to YAML or JSON files containing rule definitions.
             Processed in order; later files can override earlier ones.
+        actions: Outbound notifications to fire for this run's result. Empty
+            by default — a config written before this key existed behaves
+            identically. See :class:`ActionConfig` for the trigger ladder.
 
     Example::
 
@@ -905,6 +988,7 @@ class DQPipelineConfig(BaseModel):
     missingness: MissingnessConfig | None = None
     metric_thresholds: dict[str, float] | None = None
     rule_files: list[str] = Field(default_factory=list)
+    actions: list[ActionConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_no_overlap_in_include_exclude(self) -> DQPipelineConfig:

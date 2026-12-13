@@ -13,6 +13,24 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **Outbound alerts for completed runs (`dqt.alerts`, config key `actions`).**
+  Each action is a named webhook with a trigger condition (`all`,
+  `on_failure`, `on_critical_failure`, `warning`) evaluated against the run's
+  status and its issues' severities. The payload is bounded (ten issues
+  maximum), carries a `text` line Slack and Teams render natively, and the
+  configured URL is treated as a credential: masked in every error path, so a
+  webhook token never reaches a log. Delivery is best-effort and reported on
+  stderr; the exit-code contract is unchanged — a webhook that stopped
+  answering is an operations problem, not a data-quality finding.
+  `dqt profile` and `dqt check` both fire the configured actions. Stdlib-only
+  (`urllib.request`); no new dependencies. Held by
+  `tests/unit/test_alerts.py` (trigger ladder both directions, payload
+  bounding, URL masking from both sides, delivery outcomes, a live localhost
+  HTTP server end-to-end, and a full CLI run), plus the frozen-schema,
+  config-round-trip and public-surface tests.
+
 ### Fixed
 
 - **Profiling was broken on both production dialects (`NEW-AF`).** Seven
