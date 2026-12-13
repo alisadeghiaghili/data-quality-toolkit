@@ -1212,6 +1212,96 @@ def _reinsert_deleted_row(
     )
 
 
+def _assert_untouched_since_apply(
+    cursor: Any,
+    dialect: Dialect,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Refuse a revert whose log no longer describes the live data.
+
+    ``cleanse_apply`` refuses a plan whose fingerprint has drifted from the
+    data since it was computed. ``revert`` has the same exposure in reverse:
+    between apply and revert someone can edit the rows the plan wrote, and
+    replaying the log would overwrite those edits with the recorded
+    before-values -- destroying work that exists in no log, while reporting
+    success. This check is NEW-Z (``docs/BACKLOG.md``).
+
+    It runs before anything is written and costs one SELECT per log entry,
+    addressed through the row identity (the primary key where the table has
+    one), so the cost grows with the plan's change count, not with the table
+    size.
+
+    Two shapes of staleness are caught:
+
+    - a value change whose column no longer holds the value the plan wrote.
+      The comparison happens in SQL, so the column's own affinity governs it
+      -- the same rules that governed the write -- and it is NULL-safe, so a
+      row edited to NULL is caught rather than compared against nothing.
+    - a deleted row that exists again. Undoing a deletion is an INSERT; if
+      the row is back, reinserting would create a second copy of it.
+
+    Args:
+        cursor: Open DBAPI cursor, before any write has been issued.
+        dialect: Dialect supplying quoting and the bind placeholder.
+        entries: The plan's log entries, oldest first.
+
+    Raises:
+        CleansingError: If any entry no longer matches the data, naming up to
+            five of the changed entries and counting the rest.
+
+    Example:
+        _assert_untouched_since_apply(cursor, dialect, entries)
+    """
+    problems: list[str] = []
+    for entry in entries:
+        table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
+        identity = _identity_from_row_key(entry["row_key"], dialect)
+        where = identity.where_clause(dialect)
+        binds = identity.bind_values(entry["row_key"])
+
+        if entry["operation"] == "deduplicate":
+            cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
+            if cursor.fetchone() is not None:
+                problems.append(
+                    f"{entry['table_name']} row {entry['row_key']!r}: the plan "
+                    "deleted this row and it exists again; reverting would "
+                    "insert a second copy"
+                )
+            continue
+
+        column = dialect.quote_identifier(str(entry["column_name"]))
+        placeholder = dialect.parameter_placeholder
+        # Placeholder order follows the SQL text: the identity binds inside
+        # {where} come first, then the value compared against the column,
+        # then the same value for the NULL-side branch.
+        cursor.execute(
+            f"SELECT 1 FROM {table} WHERE {where} "
+            f"AND ({column} = {placeholder} "
+            f"OR ({column} IS NULL AND {placeholder} IS NULL))",
+            (*binds, entry["after_value"], entry["after_value"]),
+        )
+        if cursor.fetchone() is None:
+            problems.append(
+                f"{entry['table_name']}.{entry['column_name']} row "
+                f"{entry['row_key']!r}: the value is no longer what the plan "
+                "wrote (it was edited, or the row is gone)"
+            )
+
+    if problems:
+        shown = "; ".join(problems[:5])
+        remainder = len(problems) - 5
+        more = f" (and {remainder} more)" if remainder > 0 else ""
+        raise CleansingError(
+            "The data changed after this plan was applied, so reverting it "
+            "would overwrite those later edits with the plan's before-values "
+            "-- work that exists in no log. Refusing; nothing was written. "
+            f"Changes found: {shown}{more}. "
+            "A revert restores exactly what the plan wrote and nothing else; "
+            "to keep the later edits, do not revert. If the plan itself must "
+            "be undone, reconcile the two by hand first."
+        )
+
+
 def revert(
     plan_id: str,
     connection_config: ConnectionConfig,
@@ -1219,6 +1309,12 @@ def revert(
     store: Any,
 ) -> CleansingResult:
     """Replay a plan's log backwards, restoring the prior values.
+
+    Refuses, before writing anything, if the data changed after the plan was
+    applied: reverting a plan whose rows were edited since would overwrite
+    those edits with the recorded before-values. The check is the revert-side
+    mirror of ``cleanse_apply``'s fingerprint guard, and is held by
+    ``tests/unit/sql/test_revert_stale_check.py`` (NEW-Z).
 
     Args:
         plan_id: Plan to undo.
@@ -1229,7 +1325,9 @@ def revert(
         A :class:`CleansingResult` describing what was restored.
 
     Raises:
-        ValueError: If the plan is unknown or was never applied.
+        CleansingError: If the plan is unknown, was never applied, or the
+            data changed after it was applied. (A subclass of ``ValueError``,
+            which is what these conditions raised before `DQT-09`.)
         ReadOnlyViolationError: If the connection is read-only.
 
     Example:
@@ -1251,6 +1349,9 @@ def revert(
     result = CleansingResult(run_id=plan.run_id or "", dry_run=False)
     try:
         cursor = connection.cursor()
+        # NEW-Z: the check runs before the first write, so a refusal leaves
+        # the database exactly as the post-apply state found it.
+        _assert_untouched_since_apply(cursor, dialect, entries)
         # Backwards: the last change made is the first undone, so overlapping
         # edits to one row unwind in the order they were applied.
         for entry in reversed(entries):

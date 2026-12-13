@@ -524,6 +524,69 @@ deprecation policy, and until now no `CHANGELOG.md`. `CHANGELOG.md` is added
 alongside this fix; the other two are listed as hard gates for 1.0.0 in
 `docs/PROPOSAL-v1.0-roadmap.md` and need an owner decision.
 
+### `NEW-Z` · `revert()` overwrites post-apply edits without warning — **fixed**
+
+**Severity:** high — silent data loss on a write path · **Found:** 2026-12-13
+audit · **Fixed:** 2026-12-13, on branch `audit-remediation-2026-12-13` (PR #85).
+
+`cleanse_apply` refuses a plan whose fingerprint no longer matches the data,
+but `revert` replayed its log unconditionally. A DBA who applied a plan, then
+fixed something by hand, then reverted had the hand fix silently overwritten
+by the plan's recorded before-values — destroying work that exists in no log,
+while the revert itself reported success. The deduplicate shape was worse in
+kind: a row reinserted by hand after the plan deleted it met a blind
+`INSERT`, which on a primary-keyed table crashes with a raw
+`sqlite3.IntegrityError` and on a `rowid`-addressed table duplicates the row.
+
+The gap was disclosed in `docs/GETTING-STARTED.md` ("Known gap, being fixed")
+and listed in `docs/00-START-HERE.md` §3.2 — which claimed it was "tracked in
+`docs/BACKLOG.md`" when no entry existed here. A document pointing at a
+record that does not exist is the same defect this section exists to prevent,
+in miniature; this entry is that record. Per §2 it carries a `NEW-x`
+placeholder until the roadmap owner assigns a real ID.
+
+**The fix** mirrors the apply-side guard. Before writing anything, `revert`
+checks every log entry against the live data (`cleansing.py`
+`_assert_untouched_since_apply`):
+
+- a value change must still hold the value the plan wrote. The comparison is
+  done in SQL, so the column's own affinity governs it — the same rules that
+  governed the write — and is NULL-safe, so a row edited to NULL is caught
+  rather than compared against nothing.
+- a deleted row must still be absent, because undoing a deletion is an
+  INSERT and a row that exists again would get a second copy.
+
+Any mismatch raises `CleansingError` naming up to five changed entries and
+counting the rest, and writes nothing. Cost: one indexed SELECT per log
+entry, addressed by the row identity (the primary key where the table has
+one) — the cost grows with the plan's change count, not with the table size.
+
+Owner decision, 2026-12-13: hard refusal (not warn-and-proceed, and not a
+`force` escape hatch). A caller who followed the documented guidance — do not
+revert a plan on a table changed since it was applied — never sees the new
+exception; one who ignored it was relying on silent destruction.
+
+Held by `tests/unit/sql/test_revert_stale_check.py`: five refusal tests (the
+red side of the honesty-gate transcript below) and two round-trip tests that
+guard against false positives — an untouched plan still reverts exactly, for
+both operations.
+
+Transcript (red → fix → green), against the tree at `df16968`:
+
+```
+$ python -m pytest tests/unit/sql/test_revert_stale_check.py -v     # pre-fix
+FAILED ...::test_a_value_edited_after_apply_is_not_overwritten   (DID NOT RAISE)
+FAILED ...::test_a_row_deleted_after_apply_is_reported            (DID NOT RAISE)
+FAILED ...::test_a_value_set_to_null_after_apply_is_caught        (DID NOT RAISE)
+FAILED ...::test_a_reinserted_deleted_row_is_not_duplicated       (sqlite3.IntegrityError: UNIQUE constraint failed: people.id)
+FAILED ...::test_the_refusal_names_what_changed                   (DID NOT RAISE)
+PASSED ...::TestRevertStillWorksWhenNothingChanged (2 tests)
+5 failed, 2 passed
+
+$ python -m pytest tests/unit/sql/test_revert_stale_check.py -v     # post-fix
+7 passed
+```
+
 ## 3. Open design questions — owner decisions, not agent decisions
 
 Each of these is a place where the conventions in this doc set propose something

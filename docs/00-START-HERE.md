@@ -122,9 +122,11 @@ without one.
 - **Config loading** — Pydantic v2 validation, `${VAR}` expansion, and unknown
   keys refused. Held by `test_config_loader.py`, `test_config_schema_frozen.py`.
 - **Cleansing** (DQT-05) — the `cleanse_plan` / `cleanse_apply` / `revert`
-  triple, with a persisted log and an apply-time fingerprint check. The legacy
-  `apply_cleansing` is deprecated and warns. Held by `test_cleansing.py`,
-  `test_deduplicate_plan_apply.py`, `test_cleansing_roundtrip.py`.
+  triple, with a persisted log, an apply-time fingerprint check, and a
+  revert-time staleness check that refuses to overwrite post-apply edits
+  (NEW-Z). The legacy `apply_cleansing` is deprecated and warns. Held by
+  `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
+  `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`.
 - **Read-only enforcement** (DQT-03) — SQLite opens `mode=ro`; PostgreSQL sets
   a read-only transaction; SQL Server is advisory and says so. Proven by a
   four-hash checksum in `tests/unit/sql/test_read_only.py` and by live-server
@@ -161,10 +163,6 @@ without one.
 
 The honest list. Each is tracked, and none is described elsewhere as closed.
 
-- **`revert()` does not check for post-apply edits.** `cleanse_apply` refuses a
-  stale plan by fingerprint; `revert` does not, so reverting a plan whose data
-  has since moved can overwrite the newer state. Disclosed in
-  `docs/GETTING-STARTED.md` and tracked in `docs/BACKLOG.md`.
 - **SQLite `regex` rules do not scale.** `REGEXP` is a Python callback invoked
   per row, so a regex rule there is a full scan with per-row overhead. Use
   PostgreSQL's native operator at size. A documented limit, not a defect.
