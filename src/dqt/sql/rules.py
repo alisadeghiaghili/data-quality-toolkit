@@ -29,16 +29,22 @@ Supported expressions
 |                  | all and says so rather than reporting a false result.      |
 +------------------+-----------------------------------------------------------+
 
-The closed set is ten expressions. The table above lists the column-level
-family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY`` and ``CONDITIONAL_NOT_NULL``
-are table-level (one target per table, compiled with ``column_name=None``),
-and ``ROW_COUNT_MATCH`` / ``AGGREGATE_MATCH`` reconcile a table against a
-reference table with an explicit tolerance: ``params.reference_table``
-(required) and ``reference_schema`` (optional) name the reference;
-``AGGREGATE_MATCH`` additionally requires ``column`` and ``aggregate`` from
-the closed set SUM/AVG/MIN/MAX/COUNT. Both accept ``tolerance`` (absolute)
+The closed set is thirteen expressions. The table above lists the
+column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
+``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT`` and
+``SCHEMA_MATCH`` are table-level (one target per table, compiled with
+``column_name=None``), and ``ROW_COUNT_MATCH`` / ``AGGREGATE_MATCH``
+reconcile a table against a reference table with an explicit tolerance:
+``params.reference_table`` (required) and ``reference_schema`` (optional)
+name the reference; ``AGGREGATE_MATCH`` additionally requires ``column``
+and ``aggregate`` from the closed set SUM/AVG/MIN/MAX/COUNT, while
+``SCHEMA_MATCH`` compares the two tables' discovered column metadata with
+no query at all. The reconciliation pair accepts ``tolerance`` (absolute)
 and ``tolerance_percent`` (of the reference value); absent, the comparison
-is exact.
+is exact. ``FRESHNESS`` requires ``column``, ``max_age`` and ``unit``
+(minute/hour/day); ``ROW_COUNT`` requires ``min`` and/or ``max``.
+``DATE_GAP`` is deliberately absent: it needs dialect-level date functions
+and settled weekend/holiday gap semantics, and is deferred (parity 1.3b).
 
 Engine architecture
 -------------------
@@ -75,10 +81,11 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -212,7 +219,7 @@ class _CompiledCheck:
         decode: Turns the values those expressions produced into issues.
 
     Example:
-        check = _compile_check(run_id, rule, 0, table, "email", dialect)
+        check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
     """
 
     rule_index: int
@@ -558,6 +565,7 @@ def _compile_table_check(
     table: DiscoveredTable,
     dialect: Dialect,
     expression: str,
+    discovered: Sequence[DiscoveredTable],
 ) -> _CompiledCheck:
     """Compile a check that is about a table rather than a column.
 
@@ -568,6 +576,8 @@ def _compile_table_check(
         table: The target table.
         dialect: Resolved dialect.
         expression: The already-normalised expression keyword.
+        discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
+            resolve its reference without a query.
 
     Returns:
         The compiled check, with ``column_name`` set to None.
@@ -577,7 +587,9 @@ def _compile_table_check(
             runnable check.
 
     Example:
-        check = _compile_table_check(run_id, rule, 0, table, dialect, "UNIQUE_TOGETHER")
+        check = _compile_table_check(
+            run_id, rule, 0, table, dialect, "UNIQUE_TOGETHER", discovered
+        )
     """
     qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
 
@@ -656,6 +668,15 @@ def _compile_table_check(
 
     if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
         return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+
+    if expression == "FRESHNESS":
+        return _compile_freshness(run_id, rule, rule_index, table, dialect)
+
+    if expression == "ROW_COUNT":
+        return _compile_row_count(run_id, rule, rule_index, table, dialect)
+
+    if expression == "SCHEMA_MATCH":
+        return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
 
     when_column = _require_columns(rule, "when_column", table)
     then_column = _require_columns(rule, "then_column", table)
@@ -860,6 +881,407 @@ def _compile_reconciliation(
     )
 
 
+#: The units ``FRESHNESS`` accepts, and how many seconds each is worth. A
+#: closed set for the same reason the aggregates are one: "week" or
+#: "month" would make the threshold's meaning depend on a convention DQT
+#: does not control.
+_FRESHNESS_UNITS = {"minute": 60, "hour": 3600, "day": 86400}
+
+
+def _freshness_age_seconds(value: Any) -> float | None:
+    """How old a driver-returned timestamp value is, in seconds.
+
+    The timezone rule, documented and tested: a naive value is read as
+    UTC — DQT's reference frame, every clock in the package being
+    ``datetime.now(UTC)`` — and an aware one is converted. SQLite holds
+    dates as ISO-8601 text (this repo's own seed convention), so text is
+    parsed; anything else returns ``None`` and the caller reports it rather
+    than guessing. A negative age (a future value) passes the freshness
+    check: this rule judges staleness, not clock sanity.
+
+    Args:
+        value: What MAX returned — a date, a datetime, ISO text, or None.
+
+    Returns:
+        The age in seconds, or ``None`` when the value carries no readable
+        moment.
+
+    Example:
+        age = _freshness_age_seconds(datetime(2026, 1, 1, tzinfo=UTC))
+        assert age is None or age >= 0
+    """
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - moment.astimezone(UTC)).total_seconds()
+    if isinstance(value, date):
+        moment = datetime(value.year, value.month, value.day, tzinfo=UTC)
+        return (datetime.now(UTC) - moment).total_seconds()
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return _freshness_age_seconds(parsed)
+    return None
+
+
+def _type_token(data_type: str) -> str:
+    """The leading word of a reported type name, uppercased.
+
+    ``VARCHAR(50)`` -> ``VARCHAR``, ``character varying(255)`` ->
+    ``CHARACTER``, ``INTEGER`` -> ``INTEGER``. ``SCHEMA_MATCH`` compares
+    shapes, not modifiers: lengths and precisions differ between
+    environments without meaning a different column, and the dialects
+    spell the same type differently.
+
+    Args:
+        data_type: The type name as discovery reported it.
+
+    Returns:
+        The first whitespace-or-parenthesis-delimited word.
+
+    Example:
+        assert _type_token("VARCHAR(50)") == "VARCHAR"
+    """
+    return re.split(r"[\s(]", data_type.strip().upper(), maxsplit=1)[0]
+
+
+def _compile_freshness(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> _CompiledCheck:
+    """Compile a FRESHNESS check: is data still arriving?
+
+    The aggregate (``MAX`` of the column) rides the table's shared query —
+    a bare aggregate answers even on an empty table, which is the NEW-P
+    lesson the reconciliation compiler took and this one keeps. The age is
+    judged in Python because date arithmetic is where the dialects
+    disagree; the timezone rule (naive means UTC) is documented in
+    :func:`_freshness_age_seconds`.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+
+    Returns:
+        The compiled check; its issues carry the column name.
+
+    Raises:
+        RuleEvaluationError: If the parameters do not describe a runnable
+            check, or the dialect refuses MAX over the column's type.
+
+    Example:
+        check = _compile_freshness("run-1", rule, 0, table, dialect)
+    """
+    columns = _require_columns(rule, "column", table)
+    if len(columns) != 1:
+        raise RuleEvaluationError(
+            f"FRESHNESS takes exactly one column in params.column, got {len(columns)}."
+        )
+    column = columns[0]
+
+    max_age = rule.params.get("max_age")
+    if isinstance(max_age, bool) or not isinstance(max_age, int | float) or max_age < 0:
+        raise RuleEvaluationError(
+            f"FRESHNESS requires params.max_age: a number >= 0 (got {max_age!r})."
+        )
+    raw_unit = rule.params.get("unit")
+    unit = raw_unit.strip().lower() if isinstance(raw_unit, str) else ""
+    if unit not in _FRESHNESS_UNITS:
+        allowed = ", ".join(sorted(_FRESHNESS_UNITS))
+        raise RuleEvaluationError(
+            f"FRESHNESS requires params.unit from the closed set ({allowed}), got {raw_unit!r}."
+        )
+
+    data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
+    if not dialect.supports_min_max(data_type):
+        raise RuleEvaluationError(
+            f"FRESHNESS over '{column}' is not meaningful on {data_type} in this "
+            "dialect: it refuses MAX over this type."
+        )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+    quoted_column = dialect.quote_identifier(column)
+    threshold_seconds = float(max_age) * _FRESHNESS_UNITS[unit]
+
+    def decode_freshness(values: Sequence[Any]) -> list[DQIssue]:
+        value = values[0]
+        if value is None:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"FRESHNESS: '{table.table_name}.{column}' has no timestamp "
+                        "values (empty table or all NULL) -- data is not arriving."
+                    ),
+                    evidence={
+                        "column": column,
+                        "newest_value": None,
+                        "age_seconds": None,
+                        "max_age": max_age,
+                        "unit": unit,
+                    },
+                )
+            ]
+        age = _freshness_age_seconds(value)
+        if age is None:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"FRESHNESS: MAX('{column}') on '{table.table_name}' returned "
+                        f"{type(value).__name__}, which is not a temporal value on this "
+                        f"dialect; freshness cannot be judged. Value: {value!r}"
+                    ),
+                    evidence={
+                        "column": column,
+                        "newest_value": _json_safe_evidence_value(value),
+                    },
+                    severity="error",
+                )
+            ]
+        if age <= threshold_seconds:
+            return []
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"FRESHNESS: the newest '{table.table_name}.{column}' value is "
+                    f"{age:.0f} seconds old, older than the {max_age} {unit} threshold "
+                    f"({threshold_seconds:.0f} seconds)."
+                ),
+                evidence={
+                    "column": column,
+                    "newest_value": _json_safe_evidence_value(value),
+                    "age_seconds": age,
+                    "max_age": max_age,
+                    "unit": unit,
+                },
+            )
+        ]
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column,
+        qualified_table,
+        (f"MAX({quoted_column})",),
+        (),
+        decode_freshness,
+    )
+
+
+def _compile_row_count(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> _CompiledCheck:
+    """Compile a ROW_COUNT check: did the load land a plausible count?
+
+    An absolute range (``min``/``max``), not a comparison against another
+    table -- that is ``ROW_COUNT_MATCH``'s job. ``COUNT(*)`` is an ordinary
+    aggregate: it rides the shared query and answers on an empty table.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+
+    Returns:
+        The compiled check.
+
+    Raises:
+        RuleEvaluationError: If neither bound is given (a range rule that
+            checks nothing is a false clean bill), a bound is not an
+            integer >= 0, or the range is empty.
+
+    Example:
+        check = _compile_row_count("run-1", rule, 0, table, dialect)
+    """
+    minimum = rule.params.get("min")
+    maximum = rule.params.get("max")
+    for name, value in (("min", minimum), ("max", maximum)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise RuleEvaluationError(
+                f"ROW_COUNT params.{name} must be an integer >= 0 (or absent), got {value!r}."
+            )
+    if minimum is None and maximum is None:
+        raise RuleEvaluationError(
+            "ROW_COUNT requires params.min and/or params.max: a range rule with "
+            "neither bound checks nothing, and checks nothing is a false clean bill."
+        )
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise RuleEvaluationError(
+            f"ROW_COUNT min ({minimum}) is above max ({maximum}); the range is empty."
+        )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+
+    def decode_row_count(values: Sequence[Any]) -> list[DQIssue]:
+        count = int(values[0])
+        breaches: list[str] = []
+        if minimum is not None and count < minimum:
+            breaches.append(f"{count} row(s) is below the minimum {minimum}")
+        if maximum is not None and count > maximum:
+            breaches.append(f"{count} row(s) is above the maximum {maximum}")
+        if not breaches:
+            return []
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                None,
+                message=f"ROW_COUNT: {' and '.join(breaches)} on '{table.table_name}'.",
+                evidence={"row_count": count, "min": minimum, "max": maximum},
+            )
+        ]
+
+    return _CompiledCheck(
+        rule_index, table, None, qualified_table, ("COUNT(*)",), (), decode_row_count
+    )
+
+
+def _compile_schema_match(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    discovered: Sequence[DiscoveredTable],
+) -> _CompiledCheck:
+    """Compile a SCHEMA_MATCH check: do two tables still have the same shape?
+
+    A pure comparison of the already-discovered column metadata -- no query
+    runs at all, which is why it can answer "the migration dropped a
+    column" without touching the data, and why a typo'd reference table is
+    caught at compile time instead of as a driver error.
+
+    v1 compares the leading type token (``VARCHAR(50)`` matches
+    ``VARCHAR(100)``): lengths and precisions differ between environments
+    without meaning a different column. The three difference classes --
+    columns missing from the target, extra columns in the target, type
+    mismatches -- are one issue. The evidence lists are schema metadata,
+    not row sets, so they are complete rather than bounded.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        discovered: The run's discovered tables.
+
+    Returns:
+        The compiled check. Its decode returns the verdict computed at
+        compile time; the check contributes no expressions, so no query
+        runs for it.
+
+    Raises:
+        RuleEvaluationError: If the reference table is missing from the
+            parameters or was not discovered.
+
+    Example:
+        check = _compile_schema_match("run-1", rule, 0, table, dialect, discovered)
+    """
+    reference_name = rule.params.get("reference_table")
+    if not isinstance(reference_name, str) or not reference_name:
+        raise RuleEvaluationError(
+            "SCHEMA_MATCH requires params.reference_table: the table to compare shapes with."
+        )
+    reference_schema = rule.params.get("reference_schema") or table.schema_name
+    reference = next(
+        (
+            candidate
+            for candidate in discovered
+            if candidate.table_name == reference_name and candidate.schema_name == reference_schema
+        ),
+        None,
+    )
+    if reference is None:
+        known = sorted(candidate.table_name for candidate in discovered)
+        raise RuleEvaluationError(
+            f"SCHEMA_MATCH reference table {reference_name!r} (schema "
+            f"{reference_schema!r}) was not discovered. Known tables: {known}."
+        )
+
+    target_columns = {c.column_name: c.data_type for c in table.columns}
+    reference_columns = {c.column_name: c.data_type for c in reference.columns}
+    missing = sorted(set(reference_columns) - set(target_columns))
+    extra = sorted(set(target_columns) - set(reference_columns))
+    mismatches = sorted(
+        (name, target_columns[name], reference_columns[name])
+        for name in set(target_columns) & set(reference_columns)
+        if _type_token(target_columns[name]) != _type_token(reference_columns[name])
+    )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+
+    if not (missing or extra or mismatches):
+
+        def decode_agrees(_: Sequence[Any]) -> list[DQIssue]:
+            return []
+
+        return _CompiledCheck(rule_index, table, None, qualified_table, (), (), decode_agrees)
+
+    def _named(names: list[str]) -> str:
+        if not names:
+            return ""
+        shown = ", ".join(names[:5])
+        return f" ({shown}{'...' if len(names) > 5 else ''})"
+
+    issue = _issue(
+        run_id,
+        rule,
+        table,
+        None,
+        message=(
+            f"SCHEMA_MATCH: '{table.table_name}' differs from "
+            f"'{reference.table_name}': {len(missing)} column(s) missing"
+            f"{_named(missing)}, {len(extra)} extra{_named(extra)}, "
+            f"{len(mismatches)} type mismatch(es)."
+        ),
+        evidence={
+            "reference_table": reference.table_name,
+            "missing_columns": missing,
+            "missing_count": len(missing),
+            "extra_columns": extra,
+            "extra_count": len(extra),
+            "type_mismatches": [
+                {"column": name, "target_type": target, "reference_type": ref}
+                for name, target, ref in mismatches
+            ],
+            "type_mismatch_count": len(mismatches),
+        },
+    )
+
+    def decode_differs(_: Sequence[Any]) -> list[DQIssue]:
+        return [issue]
+
+    return _CompiledCheck(rule_index, table, None, qualified_table, (), (), decode_differs)
+
+
 def _evaluation_error_issue(
     run_id: str,
     rule: RuleConfig,
@@ -911,6 +1333,9 @@ TABLE_LEVEL_EXPRESSIONS = frozenset(
         "CONDITIONAL_NOT_NULL",
         "ROW_COUNT_MATCH",
         "AGGREGATE_MATCH",
+        "FRESHNESS",
+        "ROW_COUNT",
+        "SCHEMA_MATCH",
     }
 )
 
@@ -1091,6 +1516,7 @@ def _compile_check(
     table: DiscoveredTable,
     column_name: str | None,
     dialect: Dialect,
+    discovered: Sequence[DiscoveredTable],
 ) -> _CompiledCheck:
     """Compile one rule against one column into shareable aggregates.
 
@@ -1102,6 +1528,8 @@ def _compile_check(
         table: The target table.
         column_name: The target column.
         dialect: Resolved :class:`~dqt.sql.dialects.base.Dialect`.
+        discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
+            resolve its reference without a query.
 
     Returns:
         The compiled check.
@@ -1112,7 +1540,7 @@ def _compile_check(
             reported as itself rather than as a driver error.
 
     Example:
-        check = _compile_check(run_id, rule, 0, table, "email", dialect)
+        check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
     """
     qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
     expression = rule.expression.strip().upper()
@@ -1120,7 +1548,9 @@ def _compile_check(
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
     if expression in TABLE_LEVEL_EXPRESSIONS:
-        return _compile_table_check(run_id, rule, rule_index, table, dialect, expression)
+        return _compile_table_check(
+            run_id, rule, rule_index, table, dialect, expression, discovered
+        )
 
     # Everything past the dispatch above is column-level, so a missing column
     # is not a user's mistake -- it means an expression was added to
@@ -1527,7 +1957,15 @@ def apply_rules(
                 targets_checked[rule_index] += 1
                 try:
                     compiled.append(
-                        _compile_check(run_id, rule, rule_index, table, column_name, dialect)
+                        _compile_check(
+                            run_id,
+                            rule,
+                            rule_index,
+                            table,
+                            column_name,
+                            dialect,
+                            discovered_tables,
+                        )
                     )
                 except Exception as error:  # noqa: BLE001
                     issues_by_rule[rule_index].append(

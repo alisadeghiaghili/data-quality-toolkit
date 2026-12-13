@@ -208,16 +208,22 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly ten values, normalised to upper case
-and dispatched in `sql/rules.py`: five column-level — `NOT NULL`, `UNIQUE`,
-`RANGE`, `REGEX`, `REFERENCE` — three table-level (`TABLE_LEVEL_EXPRESSIONS`)
-— `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL` — and two
+The `expression` field accepts exactly thirteen values, normalised to upper
+case and dispatched in `sql/rules.py`: five column-level — `NOT NULL`,
+`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE` — six table-level
+(`TABLE_LEVEL_EXPRESSIONS`) — `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
+`CONDITIONAL_NOT_NULL`, and the three added 2026-12-13 (parity Phase 1.3a):
+`FRESHNESS` (newest timestamp vs `max_age` + `unit`, minute/hour/day; naive
+values read as UTC; an empty table is a finding), `ROW_COUNT` (absolute
+`min`/`max` range; neither bound refused) and `SCHEMA_MATCH` (compares the
+two tables' discovered column metadata — no query runs) — and two
 cross-table reconciliation expressions (added 2026-12-13, parity Phase 1.2)
 — `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` — which compare a table against
 `params.reference_table` with an explicit `tolerance` / `tolerance_percent`
 and, for the latter, `column` and `aggregate` from the closed set
-SUM/AVG/MIN/MAX/COUNT. The same ten are documented for users in
-`docs/GETTING-STARTED.md`. Unknown expressions are
+SUM/AVG/MIN/MAX/COUNT. `DATE_GAP` is deliberately absent pending
+dialect-level date functions and settled gap semantics (parity 1.3b). The
+same thirteen are documented for users in `docs/GETTING-STARTED.md`. Unknown expressions are
 rejected with an `error` issue rather than executed. **Preserve this.** It is
 the single design decision keeping rule files from being arbitrary code
 execution, and it should not be relaxed into a raw-SQL escape hatch without the

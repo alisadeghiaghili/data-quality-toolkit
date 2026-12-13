@@ -173,7 +173,7 @@ emit نمی‌شود** (`pipeline.py:776-777`). همان اصل قاعده‌ی 
 
 ---
 
-## ۵. عبارت‌های rule — ده عبارت، مجموعه‌ی بسته
+## ۵. عبارت‌های rule — سیزده عبارت، مجموعه‌ی بسته
 
 ناشناخته → **اجرا نمی‌شود** و یک `DQIssue` با severity خطا می‌گیرد
 (`rules.py:1015-1018`).
@@ -181,8 +181,12 @@ emit نمی‌شود** (`pipeline.py:776-777`). همان اصل قاعده‌ی 
 | سطح | عبارت‌ها |
 |---|---|
 | ستون (۵) | `NOT NULL` · `UNIQUE` · `RANGE` · `REGEX` · `REFERENCE` |
-| جدول (۳) | `UNIQUE_TOGETHER` · `FOREIGN_KEY` · `CONDITIONAL_NOT_NULL` |
+| جدول (۶) | `UNIQUE_TOGETHER` · `FOREIGN_KEY` · `CONDITIONAL_NOT_NULL` · `FRESHNESS` (جدیدترین timestamp در برابر `max_age`+`unit`؛ جدول خالی یک **یافته** است نه خطا) · `ROW_COUNT` (بازهٔ مطلق `min`/`max`؛ نبودِ هر دو bound رد می‌شود) · `SCHEMA_MATCH` (مقایسهٔ metadata کشف‌شدهٔ دو جدول — بدون هیچ query) |
 | بین‌جدولی (۲) | `ROW_COUNT_MATCH` · `AGGREGATE_MATCH` — مقایسه با `reference_table` و با `tolerance`/`tolerance_percent` صریح؛ بدون آن‌ها مقایسه **دقیق** است |
+
+`DATE_GAP` عمداً غایب است: به توابع تاریخ در سطح dialect و معنای settled
+برای gapهای آخر هفته/تعطیلات نیاز دارد — به parity 1.3b موکول شده، نه
+فراموش‌شده.
 
 | تصمیم | دلیل |
 |---|---|

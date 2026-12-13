@@ -373,6 +373,62 @@ it was the stale side). Until BACKLOG NEW-Q is fixed, a rule whose dimension
 is outside the closed set runs normally and its findings are then **silently
 dropped at persistence** — so spell the dimension exactly as above.
 
+### Volume, freshness and schema verdicts
+
+Three more table-level expressions answer the questions a DBA asks after the
+migration, not about the data itself:
+
+```yaml
+  # Is data still arriving?
+  - name: events_are_fresh
+    dimension: timeliness
+    severity: error
+    scope: {table_pattern: "events"}
+    expression: FRESHNESS
+    params:
+      column: occurred_at
+      max_age: 24
+      unit: hour            # minute | hour | day
+
+  # Did the load land a plausible number of rows?
+  - name: people_volume
+    dimension: completeness
+    severity: critical
+    scope: {table_pattern: "staging_people"}
+    expression: ROW_COUNT
+    params: {min: 1}        # and/or max; a bound left out is not checked
+
+  # Did the migration keep the shape?
+  - name: staging_schema_intact
+    dimension: consistency
+    severity: error
+    scope: {table_pattern: "staging_orders"}
+    expression: SCHEMA_MATCH
+    params: {reference_table: orders}
+```
+
+`FRESHNESS` compares the newest value of a timestamp column against
+`max_age` + `unit`. A naive timestamp is read as **UTC** (DQT's reference
+frame — every clock in the package is UTC); on SQLite, dates are ISO-8601
+text. An empty table is a finding ("no timestamp values — data is not
+arriving"), not a crash, and a column whose type the dialect refuses MAX
+over is an error issue, not a silent pass.
+
+`ROW_COUNT` is an absolute range, not a comparison against another table —
+that is `ROW_COUNT_MATCH`'s job. With neither bound the rule is refused: a
+range that checks nothing is a false clean bill.
+
+`SCHEMA_MATCH` compares the two tables' **discovered column metadata** —
+no query runs at all. Three difference classes are reported together:
+columns missing from the target, extra columns in the target, and type
+mismatches. v1 compares the leading type token, so `VARCHAR(50)` matches
+`VARCHAR(100)` — lengths differ between environments without meaning a
+different column.
+
+`DATE_GAP` (gap detection with weekend/holiday exclusions) is deliberately
+absent: it needs dialect-level date functions and settled gap semantics
+before it is worth writing — recorded as parity 1.3b, not as an oversight.
+
 ---
 
 ## 5b. Naming what a column holds (optional)
