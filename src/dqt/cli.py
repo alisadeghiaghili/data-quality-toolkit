@@ -49,13 +49,20 @@ try:
 except ImportError:
     _YAML_AVAILABLE = False
 
+from pydantic import ValidationError
 from rich import box
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
+from dqt.alerts import dispatch
 from dqt.common.config_loader import load_rules
-from dqt.common.models import ConnectionConfig, DQPipelineConfig, PipelineResult
+from dqt.common.models import (
+    ActionConfig,
+    ConnectionConfig,
+    DQPipelineConfig,
+    PipelineResult,
+)
 from dqt.exceptions import ConfigurationError
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
 from dqt.sql.pipeline import DQTPipeline
@@ -441,6 +448,38 @@ def _print_issues_table(result: PipelineResult) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _dispatch_alerts(actions: list[ActionConfig], result: PipelineResult) -> None:
+    """Fire the configured outbound alerts for a finished run.
+
+    Delivery is best-effort and reported, never fatal: the exit code is a
+    data-quality contract, and a webhook that has stopped answering is an
+    operations problem, not a finding about the data. Outcomes go to stderr
+    so stdout stays reserved for the report path.
+
+    Args:
+        actions: The configured actions; empty is a no-op.
+        result: The finished run.
+
+    Returns:
+        None.
+
+    Example::
+
+        _dispatch_alerts(pipeline_config.actions, result)
+    """
+    if not actions:
+        return
+    for outcome in dispatch(result, actions):
+        if not outcome.triggered:
+            continue
+        if outcome.delivered:
+            _err.print(
+                f"[green]Alert '{outcome.name}': delivered (HTTP {outcome.status_code}).[/green]"
+            )
+        else:
+            _err.print(f"[red]Alert '{outcome.name}' FAILED: {outcome.error}[/red]")
+
+
 def _cmd_profile(args: argparse.Namespace) -> int:
     """Execute the profile command.
 
@@ -538,6 +577,8 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     if getattr(args, "pdf", False):
         pdf_path = generate_pdf_report(result, args.report_dir, language=args.language)
         _err.print(f"[bold]PDF:[/bold] {pdf_path}")
+
+    _dispatch_alerts(pipeline_config.actions, result)
 
     # Only the report path goes to stdout for shell capture
     _out.print(str(report_path))
@@ -679,9 +720,17 @@ def _cmd_check(args: argparse.Namespace) -> int:
     Example:
         code = _cmd_check(args)
     """
+    file_cfg: dict[str, Any] = _load_config_file(args.config) if args.config else {}
     rule_paths = list(args.rules or [])
-    if args.config:
-        rule_paths.extend(_load_config_file(args.config).get("rule_files", []))
+    rule_paths.extend(file_cfg.get("rule_files", []))
+
+    # check does not build a DQPipelineConfig, so the actions are validated
+    # here rather than by the model — and validated *before* the rules run,
+    # because a config problem must exit 3 without checking anything.
+    try:
+        actions = [ActionConfig.model_validate(item) for item in file_cfg.get("actions", [])]
+    except ValidationError as exc:
+        raise ConfigurationError(f"Invalid 'actions' entry in the config file: {exc}") from exc
 
     # Naming the same file in both --rules and a config's rule_files loaded
     # it twice, so every violation was counted twice. Nothing errored and the
@@ -727,6 +776,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
             f"{rule_run.targets_failed} failed, {rule_run.targets_error} error(s)"
         )
     _print_issues_table(result)
+
+    _dispatch_alerts(actions, result)
 
     return int(decide_exit_code(result, fail_on=args.fail_on))
 

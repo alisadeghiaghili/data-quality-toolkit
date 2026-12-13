@@ -502,6 +502,52 @@ column statistics are computed. Same exit codes as `profile`.
 must not report success — that failure would be silent, in CI, exactly where
 nobody is watching.
 
+## 6c. Alerts — paging when a run breaks
+
+The exit code is for CI. A scheduled job has nobody watching it, so the config
+file can carry an `actions` section: each action is a webhook (Slack and Teams
+incoming webhooks both work) with a trigger condition.
+
+```json
+{
+  "connection_id": "prod",
+  "actions": [
+    {
+      "name": "dba-page",
+      "url": "https://hooks.slack.com/services/T00/B00/XXXX",
+      "on": "on_critical_failure"
+    }
+  ]
+}
+```
+
+The conditions form a ladder over the run's two facts — its status and its
+issues' severities:
+
+| `on` | Fires when |
+|---|---|
+| `all` | always |
+| `on_failure` | the run itself did not complete cleanly (`failed` or `partial`) |
+| `on_critical_failure` | `on_failure`, or any issue of severity `error`/`critical` |
+| `warning` | `on_critical_failure`, or any issue of severity `warning` |
+
+Note what `on_failure` does **not** react to: rule findings on a run whose
+stages all completed. "The machine broke" and "the data is dirty" are two
+different pages — use the severity rungs for the latter.
+
+The payload is JSON: run identity, status, counts by severity, up to ten
+issues (bounded, the same rule as database evidence), stage errors, and a
+`text` one-liner that Slack and Teams render natively. **Treat the webhook URL
+as a credential** — DQT never logs it whole; a delivery failure is reported on
+stderr with the URL masked, and the exit code is unchanged: a webhook that
+stopped answering is an operations problem, not a data-quality finding.
+
+`dqt check` reads the same `actions` section from its config file.
+
+What this does not do (yet): cross-run suppression or grouping (a scheduled
+job is a fresh process each time, and honest suppression needs durable state),
+email, retries.
+
 ## 7. Giving it to someone who does not use Python
 
 This is the normal deployment, and it works today:

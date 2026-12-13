@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 
 from dqt.common.models import (
+    ActionConfig,
     ClassificationConfig,
     ConnectionConfig,
     DQPipelineConfig,
@@ -68,6 +69,11 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         "missingness",
         "metric_thresholds",
         "rule_files",
+        # Added 2026-12-13 for the alerts layer (competitive parity Phase
+        # 1.1). Optional and empty by default -- a config written before
+        # the key exists parses unchanged and fires nothing, which is what
+        # makes it a minor rather than a break.
+        "actions",
     },
     "SamplingConfig": {"strategy", "limit", "seed"},
     "ProfilingConfig": {"distinct_counts", "approximate_distinct"},
@@ -84,6 +90,9 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
     "MissingnessConfig": {"enabled", "top_patterns"},
     "RuleConfig": {"name", "dimension", "severity", "scope", "expression", "params"},
     "RuleScope": {"schema_pattern", "table_pattern", "column_pattern"},
+    # Added 2026-12-13 with the alerts layer. `type` is a discriminant for
+    # delivery mechanisms; only "webhook" exists today.
+    "ActionConfig": {"type", "name", "url", "on", "timeout_seconds"},
 }
 
 _MODELS = {
@@ -92,6 +101,7 @@ _MODELS = {
     "TimelinessConfig": TimelinessConfig,
     "MonitoringConfig": MonitoringConfig,
     "MissingnessConfig": MissingnessConfig,
+    "ActionConfig": ActionConfig,
     "ConnectionConfig": ConnectionConfig,
     "DQPipelineConfig": DQPipelineConfig,
     "SamplingConfig": SamplingConfig,

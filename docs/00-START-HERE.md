@@ -157,6 +157,11 @@ without one.
 - **CLI** — `dqt profile`, `dqt check` and `dqt serve`, each executed
   end-to-end against a real SQLite file with its exit code checked, not only
   through the test suite.
+- **Outbound alerts** — webhook actions with a trigger ladder (`all` /
+  `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,
+  and URL masking so a webhook token never reaches a log. Stdlib-only. Held
+  by `tests/unit/test_alerts.py`, including a live localhost server
+  end-to-end and a full CLI run.
 - **CI** — ruff, format, mypy `--strict`, the documentation and architecture
   audits, unit tests behind a 95% floor, SQLite integration, and live
   PostgreSQL 16 and SQL Server 2022 containers whose jobs **fail if their suite
@@ -175,6 +180,10 @@ The honest list. Each is tracked, and none is described elsewhere as closed.
 - **Approximate distinct is dialect-dependent.** SQL Server has
   `APPROX_COUNT_DISTINCT`; SQLite and PostgreSQL return `None` and DQT falls
   back to an exact count, which is the safe direction.
+- **No alert suppression or grouping.** A scheduled job is a fresh process
+  each run, and cross-run suppression needs durable state the RunStore's
+  refuse-don't-migrate schema is not for. v1 delivers every triggered action
+  and reports failures on stderr; email and retries are likewise absent.
 
 ### 3.3 Confirmed *not* problems
 
