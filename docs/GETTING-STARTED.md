@@ -22,12 +22,15 @@ different things:
 |---|---|---|
 | SQLite | `mode=ro` on the connection | the driver |
 | PostgreSQL | a read-only session | the server |
-| **SQL Server** | an ODBC access-mode hint | **nobody** |
+| **SQL Server** | an ODBC access-mode hint **plus a probe of the login's real write permissions** | the server — when the login holds no write permission; otherwise **nobody** |
 
-On SQL Server the hint is **advisory**. DQT warns you and still refuses to
-build a mutating statement itself, but nothing at the server end would stop a
-write that reached it. On SQL Server, DQT's own guard is the only guard —
-so give it a login that cannot write, and the question stops mattering.
+On SQL Server the hint is **advisory** — but DQT now *probes* it. On every
+`read_only=True` connection it asks the server what the login may actually
+write. A login verified as unable to write opens **without a warning** —
+silence means the guarantee is real on that connection. A login that can
+write gets a `RuntimeWarning` naming the permissions it holds. DQT still
+refuses to build a mutating statement itself in either case; the probe is what
+tells you whether the server end would *also* stop a write that reached it.
 
 Creating one takes a minute:
 
@@ -41,6 +44,7 @@ GRANT VIEW DEFINITION TO dqt_reader;
 `db_datareader` covers the data. `VIEW DEFINITION` is what lets DQT discover
 tables and columns; without it, discovery returns nothing and DQT reports an
 empty database rather than an error.
+The same recipe ships as an executable script: `examples/mssql_read_only_login.sql`.
 
 ---
 
@@ -577,7 +581,10 @@ permanently. Use the three-step cycle.
 **Discovery finds no tables** — the login is missing `VIEW DEFINITION`. See §1.
 
 **A `RuntimeWarning` about read-only being advisory on SQL Server** — that is
-DQT telling you the truth from §1, not a bug. Use a read-only login.
+DQT telling you the truth from §1, not a bug: the probe found your login holds
+write permissions, and the warning names them. Create the read-only login from
+§1 (or run `examples/mssql_read_only_login.sql`) and connect with it — a
+verified login is not warned at.
 
 **Telling a DQT failure from a bug in your script** — every error DQT raises
 for a condition of its own descends from `DQTError`:

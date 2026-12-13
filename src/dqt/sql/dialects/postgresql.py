@@ -30,6 +30,7 @@ from dqt.sql.dialects.base import (
     ColumnMetadata,
     ForeignKeyMetadata,
     ReadOnlyEnforcement,
+    ReadOnlyProbeResult,
     _group_foreign_key_rows,
     ansi_select_aggregates_sql,
     normalized_type_name,
@@ -448,6 +449,25 @@ class PostgresqlDialect:
         return (
             f"{quoted_column} IS NOT NULL AND NOT ({quoted_column} ~ {self.parameter_placeholder})"
         )
+
+    def probe_read_only(self, connection: Any) -> ReadOnlyProbeResult | None:
+        """Nothing to ask: PostgreSQL enforces read-only at the session.
+
+        The read-only transaction set at connect makes every write fail at
+        the server for this connection, so there is no privilege state for a
+        probe to discover. Returns ``None``; the probe protocol exists for
+        the ``ADVISORY`` dialects.
+
+        Args:
+            connection: An open DBAPI connection (unused).
+
+        Returns:
+            Always ``None``.
+
+        Example:
+            assert PostgresqlDialect().probe_read_only(connection) is None
+        """
+        return None
 
     def supports_min_max(self, data_type: str) -> bool:
         """Whether ``MIN``/``MAX`` are meaningful over this type.

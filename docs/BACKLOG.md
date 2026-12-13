@@ -594,6 +594,53 @@ $ python -m pytest tests/unit/sql/test_revert_stale_check.py -v     # post-fix
 7 passed
 ```
 
+### `NEW-O` · `regex` rules on SQL Server — full support blocked on server verification — **open**
+
+**Severity:** medium — a capability gap, not a defect; the refusal is honest
+and test-held · **Found:** 2026-12-13, competitive survey · **Status:** open,
+needs a live server (owner decision recorded 2026-12-13: SQL Server is the
+first-class target; both its weaknesses were to be closed "in the most
+complete form" — the read-only one is closed, see `S1` in CONVENTIONS and
+`examples/mssql_read_only_login.sql`; this one is the other half).
+
+`regex` rules are refused on SQL Server
+(`sqlserver.py::regex_not_matching_predicate`): T-SQL has no regex operator.
+The LIKE translation was analysed and **rejected** for three reasons, recorded
+here so nobody re-litigates it without the facts:
+
+1. **Collation-dependent case.** `LIKE` is case-sensitive only when the
+   database collation is; default collations are case-insensitive, while
+   DQT's regex semantics on SQLite and PostgreSQL are case-sensitive. A
+   translation silently changes the rule's meaning per server — the
+   "different-but-plausible answer" this dialect's refusal exists to prevent.
+2. **No character classes.** `[^@]+@[^@]+` — email and phone patterns — has
+   no LIKE equivalent, so the translatable subset (literals, `.`, `.*`,
+   anchors) covers none of the common cases.
+3. **The binary workaround breaks Unicode.** Forcing a binary collation
+   restores case but makes `_` match bytes instead of characters — corrupting
+   multi-byte text, including Persian.
+
+**What unblocks it:**
+
+1. **A live server.** Reports — unverified from the development environment
+   (learn.microsoft.com unreachable, no 2025 instance available) — that SQL
+   Server 2025 adds `REGEXP_LIKE`. The owner is providing a server; once its
+   version and function surface are known, native support lands in the same
+   method behind a connection-level capability probe (the `probe_read_only`
+   pattern), tested against that server and, where the CI container version
+   has it, in CI.
+2. **If the owner accepts narrower semantics:** a collation-probed LIKE
+   subset — translate only literals, `.`, `.*` and anchors, only when the
+   database collation is case-sensitive, refuse everything else with a named
+   error. Shippable, but per reason 2 above it covers none of the common
+   email/phone cases, and CI would need a case-sensitive-collation test
+   database.
+
+**What must not happen:** shipping a translation that silently changes case
+semantics on default-collation servers. That is the repo's founding failure
+mode — a stated contract and an actual behaviour that disagree — in a new
+shape.
+
 ## 3. Open design questions — owner decisions, not agent decisions
 
 Each of these is a place where the conventions in this doc set propose something

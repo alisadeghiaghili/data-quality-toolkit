@@ -46,9 +46,19 @@ def get_connection(connection_config: ConnectionConfig) -> Any:
     Where a dialect cannot enforce read-only at the driver or server — today
     only SQL Server, whose
     :attr:`~dqt.sql.dialects.base.ReadOnlyEnforcement.ADVISORY` value says so
-    — a :class:`RuntimeWarning` is emitted for a ``read_only=True``
-    connection. Opening it silently would let a caller believe it had a
-    guarantee DQT cannot give on that database.
+    — the connection is additionally *probed*: the dialect asks the server
+    what the login may actually write (:meth:`Dialect.probe_read_only`), and
+    the finding is reported with the :class:`RuntimeWarning`. When the probe
+    verifies the login holds no write permission, no warning is emitted: on
+    that connection the guarantee is real. Opening an advisory connection
+    silently would let a caller believe it had a guarantee DQT cannot give on
+    that database; warning blindly would hide the connections that *are*
+    protected.
+
+    The probe costs one metadata query per connection open on an ADVISORY
+    dialect with ``read_only=True`` — no table is touched, no write attempted.
+    A failing probe never breaks the connection: it falls back to the plain
+    advisory warning.
 
     Args:
         connection_config: Validated connection configuration. Its
@@ -69,20 +79,55 @@ def get_connection(connection_config: ConnectionConfig) -> Any:
         connection.close()
     """
     dialect = get_dialect(connection_config.dsn)
+    connection = dialect.connect(connection_config)
     if (
         connection_config.read_only
         and dialect.read_only_enforcement is ReadOnlyEnforcement.ADVISORY
     ):
-        warnings.warn(
-            f"Connection {connection_config.id!r} asks for read_only=True, but the "
-            f"{dialect.name!r} dialect cannot enforce it: read-only is advisory there, "
-            "not enforced by the driver or the server. DQT still refuses to build "
-            "mutating SQL against this connection, but the database will not stop a "
-            "write that reaches it. Connect with a read-only login.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    return dialect.connect(connection_config)
+        _warn_advisory_read_only(connection_config, dialect, connection)
+    return connection
+
+
+def _warn_advisory_read_only(
+    connection_config: ConnectionConfig, dialect: Dialect, connection: Any
+) -> None:
+    """Warn about an advisory read-only connection, enriched by the probe.
+
+    The warning says what DQT cannot guarantee; the probe says what *this
+    login* can. A verified read-only login is not warned at — a warning that
+    fires on protected connections is noise a DBA learns to ignore, and the
+    day it matters it gets missed.
+
+    Args:
+        connection_config: The configuration whose connection was just opened.
+        dialect: The dialect that opened it (``ADVISORY``; the caller gates).
+        connection: The open connection to probe.
+
+    Returns:
+        None.
+
+    Example:
+        _warn_advisory_read_only(config, SQLSERVER, connection)  # doctest: +SKIP
+    """
+    base_message = (
+        f"Connection {connection_config.id!r} asks for read_only=True, but the "
+        f"{dialect.name!r} dialect cannot enforce it: read-only is advisory there, "
+        "not enforced by the driver or the server. DQT still refuses to build "
+        "mutating SQL against this connection, but the database will not stop a "
+        "write that reaches it."
+    )
+    try:
+        probe = dialect.probe_read_only(connection)
+    except Exception:  # noqa: BLE001 - a probe must never break opening a connection
+        probe = None
+    if probe is not None and probe.server_side_enforced:
+        return
+    finding = (
+        probe.details
+        if probe is not None
+        else "the probe could not run; the login's write privileges are unknown"
+    )
+    warnings.warn(f"{base_message} Probe finding: {finding}", RuntimeWarning, stacklevel=3)
 
 
 def get_dialect_for(connection_config: ConnectionConfig) -> Dialect:

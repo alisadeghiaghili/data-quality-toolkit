@@ -134,6 +134,33 @@ class ReadOnlyEnforcement(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class ReadOnlyProbeResult:
+    """What a dialect's read-only probe found about one open connection.
+
+    An ``ADVISORY`` dialect cannot make a write fail at the driver or the
+    server, so its read-only guarantee rests on the login's privileges. The
+    probe asks the server what the login may actually write and reports the
+    finding, so a caller learns whether *this* connection is protected
+    rather than being told the same blanket warning every time.
+
+    Attributes:
+        server_side_enforced: ``True`` only when the probe verified that the
+            login holds no write permission in the audited scope. A probe
+            that cannot cover every grant path must not claim more than its
+            scope, and ``details`` says what was audited.
+        details: Human-readable finding, safe to embed in a warning message.
+            It names what was found, and what the probe does not cover.
+
+    Example:
+        result = ReadOnlyProbeResult(True, "no write permissions found")
+        assert result.server_side_enforced is True
+    """
+
+    server_side_enforced: bool
+    details: str
+
+
+@dataclass(frozen=True, slots=True)
 class ColumnMetadata:
     """One column as reported by a dialect's introspection query.
 
@@ -237,6 +264,33 @@ class Dialect(Protocol):
             config = ConnectionConfig(id="dev", dsn="sqlite:///dev.db")
             connection = dialect.connect(config)
             connection.close()
+        """
+        ...
+
+    def probe_read_only(self, connection: Any) -> ReadOnlyProbeResult | None:
+        """Ask the server whether this open connection can actually write.
+
+        Only meaningful for a dialect whose :attr:`read_only_enforcement` is
+        ``ADVISORY``: a ``DRIVER_ENFORCED`` dialect has nothing to ask, and
+        returns ``None``. The probe is a metadata query, not an attempted
+        write — it must never mutate, and its scope is whatever the dialect
+        states in its own finding text.
+
+        Args:
+            connection: An open DBAPI connection to the user database.
+
+        Returns:
+            A :class:`ReadOnlyProbeResult`, or ``None`` when the dialect
+            enforces read-only at the driver and no probe applies.
+
+        Raises:
+            Exception: Whatever the driver raises for a failed metadata
+                query. Callers that must not fail
+                (:func:`dqt.sql._connect.get_connection`) catch it and fall
+                back to the plain advisory warning.
+
+        Example:
+            result = dialect.probe_read_only(connection)
         """
         ...
 
