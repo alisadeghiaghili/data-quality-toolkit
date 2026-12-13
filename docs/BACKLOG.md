@@ -714,6 +714,72 @@ and
 `tests/integration/test_sqlserver.py::TestProfilingAcrossSqlServerTypes` —
 the last run live against a local SQL Server 2022 instance.
 
+### `NEW-P` · Table-level rules error out on empty tables — **open**
+
+**Severity:** medium — a wrong answer in a plausible-looking report ·
+**Found:** 2026-12-13, while building the reconciliation rules (reproduced
+empirically: `UNIQUE_TOGETHER` on an empty table yields an error issue
+`'NoneType' object is not iterable` instead of a verdict) · **Not fixed
+here:** out of that task's scope; recorded per the "list what you notice,
+fix none of it" rule.
+
+`UNIQUE_TOGETHER` and `FOREIGN_KEY` ride as scalar subqueries in
+`SELECT ... FROM <table>`. On an empty table that statement returns **zero
+rows**, `_run_aggregate` calls `tuple(None)`, the group query fails, the
+per-check retry fails the same way, and the DBA gets an evaluation-error
+issue for a table that is fine — it is empty. `CONDITIONAL_NOT_NULL` is a
+plain `SUM(CASE ...)`, which always returns one row, so it is unaffected;
+the column-level rules are aggregates too and unaffected.
+
+An empty staging table is a normal state, not an edge case, so this fires
+exactly when a DBA most wants the verdict ("nothing duplicated — there is
+nothing there").
+
+**Proposed fix (not settled):** give table-level checks a one-row `FROM` —
+the reconciliation compiler (`_compile_reconciliation`) demonstrates the
+shape: each side as a derived table that always answers one row, CROSS
+JOINed. Whether existing checks should adopt that shape, or `_run_aggregate`
+should learn to read zero rows as "the subqueries' values, which were
+never fetched", is a design call: the first changes the statement shape,
+the second cannot recover values the query never returned, so the first is
+the only real option — it just needs the honesty gate's transcript.
+
+### `NEW-Q` · A rule dimension outside the closed set is silently dropped at persistence — **open**
+
+**Severity:** high — silent loss of findings, the repo's founding failure
+mode · **Found:** 2026-12-13, a reconciliation test written against a
+stale document name (`dimension: "accuracy"`) ran cleanly and its issue
+vanished: `run_issues.dimension` has a `CHECK` over the six-value
+`DQDimension` set, and `save_run`'s `INSERT OR IGNORE` (NEW-Y) swallows the
+violation without a word. The run reports success; the findings are gone.
+**Not fixed here:** the fix is a behaviour change with two candidate homes
+and an owner-shaped question between them.
+
+What was fixed the same day: the document that caused the trap.
+`00-START-HERE.md` §3.1 claimed the six dimensions include "accuracy"; the
+closed set (`common/models.py::DQDimension`, mirrored by the storage
+`CHECK`) has always been completeness, validity, uniqueness, consistency,
+**referential_integrity**, timeliness. A document pointing at a name the
+code refuses is the same defect class this file exists to record.
+
+What remains open, for the owner:
+
+1. **Compile-time guard** — reject a `RuleConfig` whose `dimension` is not
+   in `DQDimension`, as an error-severity issue before any query runs.
+   Loud, early, and it changes behaviour for any existing rule file that
+   carries an out-of-set dimension today (those runs are currently losing
+   their issues silently, so "breaking" them is the point — but it is a
+   break, and API-STABILITY §3 says a change a correct caller observes is
+   not a patch).
+2. **Storage honesty** — NEW-Y proper: stop `OR IGNORE` from swallowing
+   `CHECK` violations, so any constraint breach surfaces instead of
+   deleting a row. Broader blast radius (every insert path), and the
+   idempotent re-save behaviour it currently provides has tests of its own.
+
+Either alone narrows the silent-loss surface; both together close it.
+Until one lands, rule authors must pick dimensions from the closed set —
+the reconciliation docs say so explicitly.
+
 ## 3. Open design questions — owner decisions, not agent decisions
 
 Each of these is a place where the conventions in this doc set propose something

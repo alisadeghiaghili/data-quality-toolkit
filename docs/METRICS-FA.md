@@ -173,7 +173,7 @@ emit نمی‌شود** (`pipeline.py:776-777`). همان اصل قاعده‌ی 
 
 ---
 
-## ۵. عبارت‌های rule — هشت عبارت، مجموعه‌ی بسته
+## ۵. عبارت‌های rule — ده عبارت، مجموعه‌ی بسته
 
 ناشناخته → **اجرا نمی‌شود** و یک `DQIssue` با severity خطا می‌گیرد
 (`rules.py:1015-1018`).
@@ -182,6 +182,7 @@ emit نمی‌شود** (`pipeline.py:776-777`). همان اصل قاعده‌ی 
 |---|---|
 | ستون (۵) | `NOT NULL` · `UNIQUE` · `RANGE` · `REGEX` · `REFERENCE` |
 | جدول (۳) | `UNIQUE_TOGETHER` · `FOREIGN_KEY` · `CONDITIONAL_NOT_NULL` |
+| بین‌جدولی (۲) | `ROW_COUNT_MATCH` · `AGGREGATE_MATCH` — مقایسه با `reference_table` و با `tolerance`/`tolerance_percent` صریح؛ بدون آن‌ها مقایسه **دقیق** است |
 
 | تصمیم | دلیل |
 |---|---|

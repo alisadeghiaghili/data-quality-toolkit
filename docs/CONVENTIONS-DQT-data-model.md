@@ -208,11 +208,16 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly eight values, normalised to upper case
+The `expression` field accepts exactly ten values, normalised to upper case
 and dispatched in `sql/rules.py`: five column-level — `NOT NULL`, `UNIQUE`,
-`RANGE`, `REGEX`, `REFERENCE` — and three table-level (`TABLE_LEVEL_EXPRESSIONS`)
-— `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`. The same eight are
-documented for users in `docs/GETTING-STARTED.md`. Unknown expressions are
+`RANGE`, `REGEX`, `REFERENCE` — three table-level (`TABLE_LEVEL_EXPRESSIONS`)
+— `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL` — and two
+cross-table reconciliation expressions (added 2026-12-13, parity Phase 1.2)
+— `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` — which compare a table against
+`params.reference_table` with an explicit `tolerance` / `tolerance_percent`
+and, for the latter, `column` and `aggregate` from the closed set
+SUM/AVG/MIN/MAX/COUNT. The same ten are documented for users in
+`docs/GETTING-STARTED.md`. Unknown expressions are
 rejected with an `error` issue rather than executed. **Preserve this.** It is
 the single design decision keeping rule files from being arbitrary code
 execution, and it should not be relaxed into a raw-SQL escape hatch without the
@@ -220,7 +225,10 @@ allowlist and privilege model described in `CONVENTIONS-DQT.md` §1 (S6). Tests:
 `tests/unit/sql/test_rules.py` (including
 `test_unknown_expression_produces_error_issue`),
 `tests/unit/sql/test_table_rules.py` (the three table-level expressions),
-`tests/unit/sql/test_rules_grouped.py` (`REFERENCE`).
+`tests/unit/sql/test_rules_grouped.py` (`REFERENCE`),
+`tests/unit/sql/test_reconciliation_rules.py` (the two reconciliation
+expressions, including the empty-table verdicts and the live-localhost CLI
+runs).
 
 ---
 

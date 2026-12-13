@@ -281,7 +281,7 @@ rules:
 Point a config file at it and pass that to `--config`. There are working
 examples in `examples/rules/`.
 
-Eight expressions are available. Five apply to a **column** — `NOT NULL`,
+Ten expressions are available. Five apply to a **column** — `NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference
 list or table).
 
@@ -329,6 +329,49 @@ hand a config file the ability to run arbitrary SQL.
 operator, so DQT *refuses* the rule rather than reporting zero violations. On
 SQLite it works but is a per-row Python callback and will not scale; PostgreSQL
 evaluates it natively and is the right place for regex at size.
+
+### Reconciling two tables
+
+The last two expressions compare a table against a **reference table** — the
+check a DBA runs by hand after every migration, load, or replica promotion:
+
+```yaml
+  # Did the staging load land everything?
+  - name: staging_row_count
+    dimension: consistency
+    severity: critical
+    scope: {table_pattern: "staging_orders"}
+    expression: ROW_COUNT_MATCH
+    params:
+      reference_table: orders        # same schema, unless reference_schema says otherwise
+
+  # Does the money still add up?
+  - name: amount_sum_matches
+    dimension: consistency
+    severity: error
+    scope: {table_pattern: "staging_orders"}
+    expression: AGGREGATE_MATCH
+    params:
+      reference_table: orders
+      column: amount
+      aggregate: SUM                 # SUM | AVG | MIN | MAX | COUNT
+      tolerance: 0.01                # absolute; or tolerance_percent: 0.5
+```
+
+The tolerance is explicit: with neither parameter the comparison is **exact**;
+a difference of zero always passes; `tolerance_percent` is relative to the
+**reference** value (a zero reference has nothing for a percent to be relative
+to, so only an absolute tolerance can save it). An empty table is a verdict,
+not an error: two empty tables reconcile to "they agree", and an empty
+staging table against a populated source reports the gap — that shape is
+exactly why these rules answer even on empty tables.
+
+**Use `consistency` as the dimension.** The closed set is completeness,
+validity, uniqueness, consistency, referential_integrity and timeliness —
+there is no `accuracy` dimension (`00-START-HERE` said so until 2026-12-13;
+it was the stale side). Until BACKLOG NEW-Q is fixed, a rule whose dimension
+is outside the closed set runs normally and its findings are then **silently
+dropped at persistence** — so spell the dimension exactly as above.
 
 ---
 
