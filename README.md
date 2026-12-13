@@ -147,7 +147,11 @@ Requires Python 3.11 or newer.
 dqt profile --dsn "sqlite:///path/to/database.db"   # profile, rules, report
 dqt check   --dsn "..." --rules rules.yaml          # rules only, for CI
 dqt serve   --store dqt_runs.db                     # the read-only dashboard
+dqt suggest-rules --dsn "..." --output rules.json   # candidate rules to review
 ```
+
+`suggest-rules` reads what a profile measured and proposes the rules that
+would keep it measured — a file for a human to review, never applied.
 
 `dqt serve` binds `127.0.0.1` and **refuses** any address other machines can
 reach, unless told that something authenticates in front of it. The dashboard
