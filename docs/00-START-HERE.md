@@ -126,11 +126,16 @@ without one.
   tier. A `filter` (added 2026-12-14, parity Phase 1.5b) narrows a rule to
   a row subset through a closed set of operators — a rule file narrows
   rows, it does not write SQL; v1: the four column-level count-based
-  expressions, refused by name elsewhere. Held by `test_rules.py`,
+  expressions, refused by name elsewhere. `params.sample_rows` (added
+   2026-12-14, parity Phase 1.6b) opts a rule into carrying up to five
+   failing rows in its evidence — flowing to the store, the JSON export
+   and the report; v1: NOT NULL / RANGE / CONDITIONAL_NOT_NULL, refused
+   by name elsewhere. Held by `test_rules.py`,
   `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`,
   `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
   `test_threshold_rules.py`, `test_rule_thresholds_models.py`,
-  `test_rule_filter.py`.
+  `test_rule_filter.py`,
+   `test_sample_rows.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.

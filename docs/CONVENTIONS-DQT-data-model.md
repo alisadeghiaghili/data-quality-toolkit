@@ -175,6 +175,17 @@ that is the discriminator between the two sources.
 on the issue without re-querying: counts, and sample values where they are not
 sensitive. Never put credentials, DSNs, or full row dumps in it.
 
+The one bounded exception, added 2026-12-14 (parity Phase 1.6b): a rule that
+opts in with `params.sample_rows: true` carries `evidence["sample_rows"]` —
+at most five rows of the failing subset, an arbitrary bounded page (no
+ordering claimed), from the expressions whose violating rows are a single
+portable WHERE clause (NOT NULL, RANGE, CONDITIONAL_NOT_NULL). It is a
+decision the rule author makes per rule, not a default: without the opt-in
+the evidence is exactly what it was, and the bound is five rows per issue —
+an issue is per target, so the growth is bounded by targets × five. The
+rows flow to the run store, the JSON export and the HTML report through the
+evidence itself; no consumer knows what a sample is.
+
 ### 2.4 `SchemaResult` / `TableResult` / `ColumnResult`
 
 Navigational views (see §1), each carrying its own `metrics` and `issues` lists.

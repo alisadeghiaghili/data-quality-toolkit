@@ -13,6 +13,32 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **Sample failing rows (`params.sample_rows`) — Phase 1.6b.** A count says
+  "seven emails are NULL"; this answers "which seven?". A rule that opts in
+  with `params.sample_rows: true` carries up to five rows of its failing
+  subset in `evidence["sample_rows"]` when the check fails: one more bounded
+  read — `SELECT * … WHERE <the violation> LIMIT 5` through the dialect's
+  own `limited_select_sql`, so LIMIT/TOP stays the dialect's business —
+  attached to the issue's evidence. The rows flow into the run store, the
+  JSON export and the HTML report's issues section without any of them
+  knowing what a sample is. The contract: **opt-in per rule** (without the
+  flag the evidence is exactly what it was — evidence growth is the rule
+  author's decision, not a default); **bounded** (five rows, an arbitrary
+  page — no ordering claimed); **matching** (the sample predicate mirrors
+  the aggregate's: a filtered rule samples from its subset, RANGE's samples
+  exclude NULLs because its count does). v1 covers the expressions whose
+  violating rows are a single portable WHERE clause — `NOT NULL`, `RANGE`,
+  `CONDITIONAL_NOT_NULL`; UNIQUE, REFERENCE and REGEX are refused by name
+  (row-extraction design of their own — parity 1.6c), and a non-boolean
+  flag is refused rather than guessed. A failing sample read fails the
+  check like any other query failure — a diagnostic extra is not a silent
+  second verdict. Held by `tests/unit/sql/test_sample_rows.py` (15 tests:
+  each expression's samples hand-counted, the bound, opt-out purity, the
+  filter interplay, every refusal, the store/export/report flow, and the
+  CLI end-to-end).
+
 ## [1.10.0] — 2026-12-14
 
 ### Added
