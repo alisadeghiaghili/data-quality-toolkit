@@ -14,8 +14,9 @@ The mechanics, stated so the tests below have a contract:
   its aggregates run inside it. The shape is the reconciliation compiler's
   precedent: the check pays for its own scan, because a filtered rule's
   WHERE narrows rows and narrowing is never shareable with an unfiltered
-  check. Two rules with the *same* filter share the derived table, since
-  the engine groups by identical from_clause.
+  check. Two rules with the *same* filter share the derived table — the
+  engine groups by identical from_clause *and* identical filter binds,
+  because one placeholder in the shared FROM holds one value.
 - Bare aggregates answer on an empty subset: a filter matching no rows
   makes every count zero, and zero violations pass. An empty filtered set
   is a verdict ("nothing to check"), not an error.
@@ -313,6 +314,139 @@ class TestTheFilteredVerdict:
             [_rule("NOT NULL", {}, column="email", thresholds={"fail_at": 2})],
         )
         assert len(failing) == 1
+
+
+class TestTheBindsFollowTheStatementOrder:
+    """The statement projects the SELECT list before the FROM, so the binds
+    do too — found 2026-12-14 while building the 1.6c samples, and it was a
+    false-clean-bill defect.
+
+    The engine used to pass the filter's binds *ahead of* the expression's,
+    but the derived table lives in the FROM clause, which the statement text
+    places after the whole SELECT list — so a filtered RANGE/REGEX rule
+    bound the filter value to the expression's first placeholder and the
+    subset predicate to a bound meant for a range edge. The verdicts the
+    tests below assert are the hand-counted ones; the pre-fix engine
+    reported zero violations for both (the filter matched nothing, and a
+    filtered set of zero rows counts zero violations — the empty-subset
+    verdict, fed the wrong numbers).
+    """
+
+    def test_a_filtered_range_counts_its_own_violations(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """RANGE [0, 25] over amount, restricted to active rows: amounts
+        10 and 20 are inside, 30 (row 4) is outside. One violation — the
+        filter value must not land on the range's first bound."""
+        issues, _ = _run(
+            make_sqlite_db,
+            "f_bind_range.db",
+            [
+                _rule(
+                    "RANGE",
+                    {"min": 0, "max": 25},
+                    column="amount",
+                    dimension="validity",
+                    filter_spec=ACTIVE,
+                )
+            ],
+        )
+        assert len(issues) == 1
+        assert issues[0].evidence["out_of_range_count"] == 1
+
+    def test_a_filtered_regex_counts_its_own_violations(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """'^b@' over email, restricted to active rows: the non-NULL active
+        emails are 'a@x.com' (row 1, does not match) and 'b@x.com' (row 4,
+        matches). One violation — and the pattern must not be bound to the
+        filter's placeholder."""
+        issues, _ = _run(
+            make_sqlite_db,
+            "f_bind_regex.db",
+            [
+                _rule(
+                    "REGEX",
+                    {"pattern": "^b@"},
+                    column="email",
+                    dimension="validity",
+                    filter_spec=ACTIVE,
+                )
+            ],
+        )
+        assert len(issues) == 1
+        assert issues[0].evidence["non_matching_count"] == 1
+
+    def test_rules_with_the_same_filter_share_one_scan(
+        self,
+        make_sqlite_db: Callable[[str, str], Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The grouping promise, measured: two filtered rules over one
+        filter are one group and one statement. Pre-fix the group's binds
+        carried the filter value once per rule while the statement's FROM
+        carried one placeholder — the bind count did not match, the group
+        failed, and the retry path ran each rule alone: correct verdicts by
+        accident, at twice the scans, with the sharing claim quietly false.
+        """
+        import dqt.sql.rules as rules_module
+        from tests.counting import CountingConnection
+
+        db_file = make_sqlite_db("f_share.db", SEED)
+        config = ConnectionConfig(id="s", dsn=f"sqlite:///{db_file}")
+        tables = discover_schema(config)
+        real_connect = rules_module.get_connection
+        seen: list[str] = []
+
+        def counting_connect(connection_config: ConnectionConfig) -> Any:
+            wrapper = CountingConnection(real_connect(connection_config))
+            wrapper.statements = seen
+            return wrapper
+
+        monkeypatch.setattr(rules_module, "get_connection", counting_connect)
+        rules = [
+            _rule("NOT NULL", {}, column="email", filter_spec=ACTIVE),
+            _rule("NOT NULL", {}, column="amount", filter_spec=ACTIVE),
+        ]
+        apply_rules("run-1", config, rules, tables)
+
+        assert len(seen) == 1, f"the same filter should share the scan: {seen}"
+
+    def test_rules_with_different_filters_do_not_share(
+        self,
+        make_sqlite_db: Callable[[str, str], Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The guard on the other side: identical from_clause text with
+        different filter values is two populations — one placeholder can
+        hold one value — so they must not share a statement."""
+        import dqt.sql.rules as rules_module
+        from tests.counting import CountingConnection
+
+        db_file = make_sqlite_db("f_noshare.db", SEED)
+        config = ConnectionConfig(id="s", dsn=f"sqlite:///{db_file}")
+        tables = discover_schema(config)
+        real_connect = rules_module.get_connection
+        seen: list[str] = []
+
+        def counting_connect(connection_config: ConnectionConfig) -> Any:
+            wrapper = CountingConnection(real_connect(connection_config))
+            wrapper.statements = seen
+            return wrapper
+
+        monkeypatch.setattr(rules_module, "get_connection", counting_connect)
+        rules = [
+            _rule("NOT NULL", {}, column="email", filter_spec=ACTIVE),
+            _rule(
+                "NOT NULL",
+                {},
+                column="email",
+                filter_spec={"column": "status", "op": "equals", "value": "inactive"},
+            ),
+        ]
+        apply_rules("run-1", config, rules, tables)
+
+        assert len(seen) == 2, f"different filters must not share: {seen}"
 
 
 class TestTheRefusals:

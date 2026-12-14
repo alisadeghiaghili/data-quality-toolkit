@@ -110,6 +110,12 @@ class ReferenceFragment:
             the check needs none. Only a reference *table* needs one, and a
             check that carries one cannot share a query with checks that do
             not -- the join changes which rows they would see.
+        violation_condition: The predicate body (without ``WHERE``) selecting
+            the rows the *unmatched* aggregate counts, built here next to the
+            aggregate so the sample read and the count are the same rows by
+            construction (the parity 1.6b lesson, for REFERENCE). It is only
+            valid together with *join_clause* as the statement's FROM: a
+            table reference's condition names the join's value column.
 
     Example:
         fragment = unmatched_count_fragment(dialect, None, "t", "c", reference)
@@ -118,6 +124,7 @@ class ReferenceFragment:
     expressions: tuple[str, ...]
     binds: tuple[Any, ...]
     join_clause: str | None
+    violation_condition: str = ""
 
 
 def reference_set_from_params(params: dict[str, Any]) -> ReferenceSet:
@@ -302,7 +309,13 @@ def unmatched_count_fragment(
             f"SUM(CASE WHEN {column} IS NOT NULL "
             f"AND {compared_column} NOT IN ({placeholders}) THEN 1 ELSE 0 END)"
         )
-        return ReferenceFragment(expressions=(checked, unmatched), binds=binds, join_clause=None)
+        violation = f"{column} IS NOT NULL AND {compared_column} NOT IN ({placeholders})"
+        return ReferenceFragment(
+            expressions=(checked, unmatched),
+            binds=binds,
+            join_clause=None,
+            violation_condition=violation,
+        )
 
     reference_table = dialect.qualified_identifier(reference.schema_name, reference.table_name)
     alias = dialect.quote_identifier("dqt_reference")
@@ -324,7 +337,13 @@ def unmatched_count_fragment(
         f" LEFT JOIN ({distinct_values}) AS {alias} ON {compared_column} = {compared_reference}"
     )
     unmatched = f"SUM(CASE WHEN {column} IS NOT NULL AND {allowed} IS NULL THEN 1 ELSE 0 END)"
-    return ReferenceFragment(expressions=(checked, unmatched), binds=(), join_clause=join_clause)
+    violation = f"{column} IS NOT NULL AND {allowed} IS NULL"
+    return ReferenceFragment(
+        expressions=(checked, unmatched),
+        binds=(),
+        join_clause=join_clause,
+        violation_condition=violation,
+    )
 
 
 #: Column name the derived reference table exposes its values under.

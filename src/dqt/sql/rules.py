@@ -217,11 +217,21 @@ class _CompiledCheck:
             including any join it needs. Checks sharing a from_clause share
             a query.
         expressions: The aggregates this check contributes, in order.
-        binds: Values for the placeholders in *expressions*.
+        binds: Values for the placeholders in *expressions* — the SELECT
+            list's, which the statement text places ahead of the FROM
+            clause's. The filter's value lives in *filter_binds*, not here:
+            it has one placeholder in the shared FROM, whatever number of
+            checks read through it.
         decode: Turns the values those expressions produced into issues.
         sample_statement: A bounded row-read run when the check fails and
             the rule asked for samples (``params.sample_rows``), or None.
-        sample_binds: Values for the placeholders in *sample_statement*.
+        sample_binds: Values for the placeholders in *sample_statement* —
+            there the order is the reverse: the derived table's FROM comes
+            before the condition's WHERE.
+        filter_binds: The row filter's value, or empty. Part of the group
+            key beside *from_clause*: two rules whose filters hold different
+            values produce identical from_clause text but are different
+            populations, and one placeholder can hold only one value.
 
     Example:
         check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
@@ -236,6 +246,7 @@ class _CompiledCheck:
     decode: _Decoder
     sample_statement: str | None = None
     sample_binds: tuple[Any, ...] = ()
+    filter_binds: tuple[Any, ...] = ()
 
 
 def _fragment_not_null(quoted_column: str) -> tuple[tuple[str, ...], tuple[Any, ...]]:
@@ -635,13 +646,25 @@ _FILTERABLE_EXPRESSIONS = frozenset({"NOT NULL", "UNIQUE", "RANGE", "REGEX"})
 #: reading time.
 SAMPLE_ROW_LIMIT = 5
 
-#: The expressions whose violating rows are a single portable WHERE clause —
-#: the ones ``params.sample_rows`` can sample. The same set as the
-#: quarantine operation's v1 predicates, for the same reason: the row is
-#: identifiable by the violation itself. UNIQUE (duplicate groups),
-#: REFERENCE (a joined predicate) and REGEX (a dialect-dependent match)
-#: need row-extraction design of their own — parity 1.6c.
-_SAMPLEABLE_EXPRESSIONS = frozenset({"NOT NULL", "RANGE", "CONDITIONAL_NOT_NULL"})
+#: The expressions whose violating rows the engine can name — the ones
+#: ``params.sample_rows`` can sample. v1 (parity 1.6b) covered the three
+#: whose violating rows are a single portable WHERE clause; 1.6c added the
+#: three that need a row-extraction shape of their own: UNIQUE (duplicate
+#: groups, via a window rank so the sampled rows are exactly the count's
+#: "extra" rows), REFERENCE (the fragment's own violation condition —
+#: built next to the aggregate, so sample and count cannot drift), and
+#: REGEX (the dialect's own match predicate). The table-level expressions
+#: still cannot: their verdicts are about a table, not about rows.
+_SAMPLEABLE_EXPRESSIONS = frozenset(
+    {
+        "NOT NULL",
+        "RANGE",
+        "CONDITIONAL_NOT_NULL",
+        "UNIQUE",
+        "REFERENCE",
+        "REGEX",
+    }
+)
 
 
 def _maybe_sample(
@@ -650,6 +673,7 @@ def _maybe_sample(
     from_clause: str,
     condition: str,
     binds: tuple[Any, ...],
+    columns: Sequence[str] | None = None,
 ) -> tuple[str | None, tuple[Any, ...]]:
     """The sample statement for a rule that asked for one, or nothing.
 
@@ -664,6 +688,10 @@ def _maybe_sample(
         from_clause: The table reference (or derived table) the check reads.
         condition: The violating-row predicate body, without WHERE.
         binds: Values for the condition's placeholders.
+        columns: What to project, already quoted — or None for ``*``. The
+            extraction shapes need explicit columns: a window rank or a join
+            column rides the FROM clause, and ``*`` would carry them into
+            the evidence as if they were data.
 
     Returns:
         ``(statement, binds)`` when ``params.sample_rows`` is true,
@@ -675,7 +703,10 @@ def _maybe_sample(
     if not rule.params.get("sample_rows"):
         return None, ()
     statement = dialect.limited_select_sql(
-        from_clause, ["*"], where_clause=condition, limit=SAMPLE_ROW_LIMIT
+        from_clause,
+        list(columns) if columns is not None else ["*"],
+        where_clause=condition,
+        limit=SAMPLE_ROW_LIMIT,
     )
     return statement, binds
 
@@ -1985,11 +2016,10 @@ def _compile_check(
             )
         if wants_samples and expression not in _SAMPLEABLE_EXPRESSIONS:
             raise RuleEvaluationError(
-                f"{expression} does not support params.sample_rows in v1: its "
-                "violating rows are not a single portable WHERE clause (UNIQUE's "
-                "are duplicate groups, REFERENCE's a joined predicate, REGEX's a "
-                "dialect-dependent match). Supported: NOT NULL, RANGE, "
-                "CONDITIONAL_NOT_NULL."
+                f"{expression} does not support params.sample_rows: its verdict "
+                "is about a table, not about rows, so there is no failing-row "
+                "set to sample. Supported: NOT NULL, RANGE, "
+                "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX."
             )
 
     # Dispatched before the column is quoted, because a table-level check has
@@ -2049,10 +2079,11 @@ def _compile_check(
             column_name,
             effective_table,
             expressions,
-            filter_binds + binds,
+            binds,
             decode_not_null,
             sample_statement=sample_statement,
             sample_binds=sample_binds,
+            filter_binds=filter_binds,
         )
 
     if expression == "UNIQUE":
@@ -2060,6 +2091,36 @@ def _compile_check(
             quoted_column,
             dialect,
             approximate=bool(rule.params.get("approximate", False)),
+        )
+
+        # The sample extraction (parity 1.6c). The count is the number of
+        # "extra" rows — COUNT(col) - COUNT(DISTINCT col), every duplicate
+        # group contributing its members minus one. The window below numbers
+        # each group's members and the outer read keeps rank > 1, so the
+        # sampled rows match the count in size: one arbitrary member of each
+        # group stays behind, and which one is not promised — no ordering is
+        # claimed anywhere in the sample contract. NULLs are excluded here
+        # because the aggregate's COUNT(col) never saw them either. With
+        # ``approximate`` the count is an estimate; the sample is always
+        # real rows — the evidence carries ``approximate`` for the count's
+        # kind.
+        projected = [dialect.quote_identifier(c.column_name) for c in table.columns]
+        rank = dialect.quote_identifier("dqt_dup_rank")
+        window_alias = dialect.quote_identifier("dqt_duplicates")
+        ranked = (
+            f"(SELECT {', '.join(projected)}, "
+            f"ROW_NUMBER() OVER (PARTITION BY {quoted_column} "
+            f"ORDER BY {quoted_column}) AS {rank} "
+            f"FROM {effective_table} WHERE {quoted_column} IS NOT NULL) "
+            f"AS {window_alias}"
+        )
+        sample_statement, sample_binds = _maybe_sample(
+            rule,
+            dialect,
+            ranked,
+            f"{window_alias}.{rank} > 1",
+            filter_binds,
+            columns=projected,
         )
 
         def decode_unique(values: Sequence[Any]) -> list[DQIssue]:
@@ -2098,8 +2159,11 @@ def _compile_check(
             column_name,
             effective_table,
             expressions,
-            filter_binds + binds,
+            binds,
             decode_unique,
+            sample_statement=sample_statement,
+            sample_binds=sample_binds,
+            filter_binds=filter_binds,
         )
 
     if expression == "RANGE":
@@ -2146,10 +2210,11 @@ def _compile_check(
             column_name,
             effective_table,
             expressions,
-            filter_binds + binds,
+            binds,
             decode_range,
             sample_statement=sample_statement,
             sample_binds=sample_binds,
+            filter_binds=filter_binds,
         )
 
     if expression == "REGEX":
@@ -2157,6 +2222,20 @@ def _compile_check(
         if not pattern:
             raise RuleEvaluationError("regex rule requires params.pattern.")
         expressions, binds = _fragment_regex(quoted_column, dialect, str(pattern))
+        # The sample extraction (parity 1.6c): the dialect's own match
+        # predicate, asked of the dialect twice with the same inputs — the
+        # aggregate's CASE wraps it, the sample's WHERE is it. Same pure
+        # function, same arguments, so the two cannot drift; whether a NULL
+        # reaches the operator stays the dialect's business on both sides.
+        # The placeholder order mirrors the statement: the filtered derived
+        # table's binds come from the FROM clause, ahead of the predicate's.
+        sample_statement, sample_binds = _maybe_sample(
+            rule,
+            dialect,
+            effective_table,
+            dialect.regex_not_matching_predicate(quoted_column, str(pattern)),
+            filter_binds + (str(pattern),),
+        )
 
         def decode_regex(values: Sequence[Any]) -> list[DQIssue]:
             total, non_matching = int(values[0]), int(values[1] or 0)
@@ -2192,8 +2271,11 @@ def _compile_check(
             column_name,
             effective_table,
             expressions,
-            filter_binds + binds,
+            binds,
             decode_regex,
+            sample_statement=sample_statement,
+            sample_binds=sample_binds,
+            filter_binds=filter_binds,
         )
 
     if expression == "REFERENCE":
@@ -2242,6 +2324,22 @@ def _compile_check(
                 base_severity=rule.severity,
             )
 
+        # The sample extraction (parity 1.6c): the fragment carries the
+        # violation condition it was built with, so the sampled rows and the
+        # counted rows cannot drift apart — the 1.6b lesson applied to the
+        # joined shape. The projection is explicit because a table
+        # reference's join carries the reference value column, and ``*``
+        # would smuggle it into the evidence as if it were data.
+        sample_columns = [dialect.quote_identifier(c.column_name) for c in table.columns]
+        sample_statement, sample_binds = _maybe_sample(
+            rule,
+            dialect,
+            f"{qualified_table}{fragment.join_clause or ''}",
+            fragment.violation_condition,
+            fragment.binds,
+            columns=sample_columns,
+        )
+
         # A joined check cannot share a query: the join changes which rows the
         # other aggregates would see. It pays its own scan, and says so.
         return _CompiledCheck(
@@ -2252,6 +2350,8 @@ def _compile_check(
             fragment.expressions,
             fragment.binds,
             decode_reference,
+            sample_statement=sample_statement,
+            sample_binds=sample_binds,
         )
 
     def decode_unknown(_: Sequence[Any]) -> list[DQIssue]:
@@ -2296,7 +2396,13 @@ def _decode_group(
         per_check = _decode_group(cursor, dialect, '"t"', checks)
     """
     expressions = [expression for check in checks for expression in check.expressions]
+    # The statement text places the SELECT list ahead of the FROM clause, so
+    # the expression binds come first and the group's single filter bind —
+    # one placeholder in the shared derived table, whatever number of checks
+    # read through it — comes last. Every check in a group carries the same
+    # filter_binds: it is part of the grouping key.
     binds = [bind for check in checks for bind in check.binds]
+    binds += list(checks[0].filter_binds)
 
     values: tuple[Any, ...] = ()
     if expressions:
@@ -2501,15 +2607,18 @@ def apply_rules(
     # Checks reading the same table reference share one scan. That is the
     # whole point: `AGENTS.md` "Performance rules" asks for a table to be read once, not
     # once per rule, and a DBA writes the most rules against the table they
-    # care about most.
-    groups: dict[str, list[_CompiledCheck]] = {}
+    # care about most. The filter's binds are part of the key beside the
+    # from_clause: identical filter text with different values is identical
+    # SQL with different populations, and the shared FROM carries one
+    # placeholder — which can hold one value.
+    groups: dict[tuple[str, tuple[Any, ...]], list[_CompiledCheck]] = {}
     for check in compiled:
-        groups.setdefault(check.from_clause, []).append(check)
+        groups.setdefault((check.from_clause, check.filter_binds), []).append(check)
 
     db_conn = get_connection(connection_config)
     try:
         cursor = db_conn.cursor()
-        for from_clause, checks in groups.items():
+        for (from_clause, _filter_binds), checks in groups.items():
             for check, produced, errored in _run_group(
                 run_id, rules, cursor, dialect, from_clause, checks
             ):
