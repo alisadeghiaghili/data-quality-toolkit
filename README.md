@@ -237,6 +237,16 @@ ladder (`warn` before `fail`, counts or percents), a `filter` row subset,
 `sample_rows` (up to five failing rows in the evidence), and `enabled`.
 `docs/GETTING-STARTED.md` §5 covers each with its YAML.
 
+A rule file can be individually sound and together wrong, and `dqt check`
+says so by name before it runs: `validate_rules` (importable as
+`from dqt import validate_rules`) detects **duplicate rule names** (the run
+summary and issue attribution key on the name, so two rules sharing one
+would merge their verdicts), **duplicate checks** (same expression, scope
+and parameters — a second verdict for the same evidence), and **conflicting
+ranges** (two ranges over one column whose intersection is empty, so every
+row fails at least one). The findings are advisory: named on stderr, the run
+proceeds, and the exit code stays the data's verdict.
+
 No rule takes SQL from you: identifiers are quoted and checked against the
 table, values are bound parameters.
 

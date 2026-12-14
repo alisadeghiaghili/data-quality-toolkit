@@ -87,6 +87,10 @@ TOP_LEVEL_API = {
     "ExitCode",
     "FAIL_ON_CHOICES",
     "decide_exit_code",
+    # Added 2026-12-14 for parity Phase 1.5d (semantic rule-file validation):
+    # additive — every name above is unchanged.
+    "SemanticFinding",
+    "validate_rules",
 }
 
 #: Modules whose own ``__all__`` is part of the promise. Reaching one level
@@ -118,6 +122,9 @@ SUBMODULE_API = {
         "RuleEvaluationError",
     },
     "dqt.exit_codes": {"ExitCode", "FAIL_ON_CHOICES", "decide_exit_code"},
+    # Added 2026-12-14 for parity Phase 1.5d: the validator's own surface —
+    # additive, and the module declares exactly what it promises.
+    "dqt.semantic": {"SemanticFinding", "validate_rules"},
 }
 
 
