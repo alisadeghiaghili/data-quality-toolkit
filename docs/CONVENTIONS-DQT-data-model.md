@@ -17,7 +17,7 @@ file.
 | Family | Mechanism | Classes | Validation |
 |---|---|---|---|
 | **Result models** | plain `@dataclass` | `StageError`, `DQMetric`, `DQIssue`, `ColumnResult`, `TableResult`, `SchemaResult`, `RuleResult`, `RuleRunResult`, `PipelineResult`, `Rule`, `CleansingConfig`, `CleansingLog`, `CleansingResult`, `CleansingPlan` | Type hints only — except `DQMetric`, whose `__post_init__` enforces the `dimension`/`metric_name` split and the closed `DQDimension` set. |
-| **Config models** | Pydantic v2 `BaseModel` | `SamplingConfig`, `ClassificationConfig`, `TimelinessConfig`, `MissingnessConfig`, `MonitoringConfig`, `ProfilingConfig`, `RuleScope`, `RuleThresholds`, `ConnectionConfig`, `DQPipelineConfig`, `RuleConfig` | Full Pydantic validation, plus `field_validator` / `model_validator`. Every one sets `extra="forbid"`. |
+| **Config models** | Pydantic v2 `BaseModel` | `SamplingConfig`, `ClassificationConfig`, `TimelinessConfig`, `MissingnessConfig`, `MonitoringConfig`, `ProfilingConfig`, `RuleScope`, `RuleThresholds`, `RuleFilter`, `ConnectionConfig`, `DQPipelineConfig`, `RuleConfig` | Full Pydantic validation, plus `field_validator` / `model_validator`. Every one sets `extra="forbid"`. |
 
 Consequences you must design around:
 
@@ -311,9 +311,16 @@ outside `[0.0, 1.0]`.
 ### 3.5 `RuleConfig`
 
 `name`, `dimension`, `severity`, `scope`, `expression`, `params`,
-`thresholds: RuleThresholds | None = None`, `enabled: bool = True` (the last
-two added 2026-12-14, parity Phase 1.5a; both optional, both frozen with
-dated comments in `test_config_schema_frozen.py`). The serialized
+`thresholds: RuleThresholds | None = None`, `enabled: bool = True`,
+`filter: RuleFilter | None = None` (the last three added 2026-12-14, parity
+Phases 1.5a/1.5b; all optional, all frozen with dated comments in
+`test_config_schema_frozen.py`). `RuleFilter` — `column`, `op` from the
+closed `RuleFilterOp` set, `value` — narrows a rule to a row subset: the
+engine runs the rule's aggregates inside a filtered derived table, so a
+filtered rule pays its own scan and percent thresholds are of the filtered
+population. v1: the four column-level count-based expressions; elsewhere
+refused by name. The model refuses a value on a null operator or a missing
+value on a comparing one, at config-load time. The serialized
 form of `Rule`; this is what a YAML rule file deserializes into. A name
 containing a space is refused, and non-numeric `params.min`/`params.max` are
 refused before the query builder ever sees them.

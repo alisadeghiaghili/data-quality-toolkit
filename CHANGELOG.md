@@ -15,6 +15,24 @@ Dates are the merge dates on `main`.
 
 ### Added
 
+- **Row filters (`RuleConfig.filter`) — Phase 1.5b.** A rule can now narrow
+  itself to the rows it should judge: `filter: {column, op, value}` with a
+  closed operator set (`equals`, `not_equals`, `is_null`, `is_not_null`,
+  `greater_than`, `greater_or_equal`, `less_than`, `less_or_equal`) — a rule
+  file narrows rows, it does not write SQL. The engine runs the rule's
+  aggregates inside a filtered derived table (the reconciliation compiler's
+  precedent): a filtered rule pays its own scan, identical filters share it,
+  an empty subset is a verdict rather than an error, and percent thresholds
+  are of the filtered population. v1 covers the four column-level
+  count-based expressions (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`); the
+  table-level shapes and `REFERENCE` are refused by name rather than
+  silently ignoring the key. The model refuses a value on a null operator
+  or a missing value on a comparing one at config-load time. The key is
+  frozen with a dated comment in `test_config_schema_frozen.py`. Held by
+  `tests/unit/sql/test_rule_filter.py` (hand-counted subset verdicts, the
+  threshold interaction both directions, every refusal, the CLI
+  end-to-end).
+
 - **Quarantine — the fourth cleansing operation (Phase 1.7a).** The Q3
   middle path: rows a rule marks invalid are *moved* to a destination table
   the DBA owns, each carrying its reason, instead of being deleted by a

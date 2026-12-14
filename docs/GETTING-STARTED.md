@@ -475,6 +475,40 @@ To switch a rule off entirely during a migration, set `enabled: false`.
 The rule is skipped before any scan, and the run summary still names it
 with zero targets — the decision stays visible.
 
+### Filtering the rows a rule sees
+
+Some tables carry rows that were never meant to satisfy the rule: soft-
+deleted records, test data, closed accounts. `filter` narrows a rule to the
+rows it should judge:
+
+```yaml
+  - name: active_order_email
+    dimension: completeness
+    severity: error
+    scope: {table_pattern: orders, column_pattern: email}
+    expression: NOT NULL
+    params: {}
+    filter: {column: status, op: equals, value: active}
+```
+
+The operators are a closed set — `equals`, `not_equals`, `is_null`,
+`is_not_null`, `greater_than`, `greater_or_equal`, `less_than`,
+`less_or_equal` — because a rule file narrows rows; it does not write SQL.
+The value is bound, and the column's own affinity governs the comparison.
+
+Under the hood the rule's aggregates run inside a filtered derived table,
+so a filtered rule pays for its own scan (the reconciliation and REFERENCE
+precedent) — and two rules sharing the same filter share that scan. An
+empty subset is a verdict, not an error: a filter matching no rows makes
+every count zero, and zero violations pass. Percent thresholds are of the
+**filtered** population — "warn at 1%" for a rule that only sees active
+rows means 1% of active rows.
+
+v1 covers the four column-level count-based expressions (`NOT NULL`,
+`UNIQUE`, `RANGE`, `REGEX`). The table-level expressions and `REFERENCE`
+are refused by name — their shapes need per-fragment filter integration —
+rather than silently ignoring the key.
+
 ### Let DQT draft the first pass
 
 Writing rules for a schema you have never seen is the slowest part of
