@@ -13,6 +13,8 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-14
+
 ### Fixed
 
 - **The README was stale in five places, and is current again.** Found in
