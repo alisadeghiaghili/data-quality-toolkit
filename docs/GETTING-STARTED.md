@@ -176,6 +176,13 @@ HTML report** — one file, no external assets, safe to email:
 Report: reports/dqt_report_run-4681e24c.html
 ```
 
+The report also carries a **Rule Verdicts** section: one row per evaluated
+rule with its target counts, its verdict (pass/fail/error), and the
+threshold tiers its findings reached (§5, "Two-tier thresholds"). A
+zero-target rule — a disabled one, or one whose scope matched nothing —
+still gets its row, because a rule that silently vanished from the report is
+a rule nobody notices stopping.
+
 Results are also written to a **run store** (`dqt_runs.db` by default, a SQLite
 file). That is what gives you history and what the dashboard reads. Keep it
 somewhere stable:
@@ -668,6 +675,21 @@ column statistics are computed. Same exit codes as `profile`.
 **Running it with no rules exits `3`, not `0`.** A gate that checks nothing
 must not report success — that failure would be silent, in CI, exactly where
 nobody is watching.
+
+### Machine-readable output
+
+Both `dqt check` and `dqt profile` accept `--json-out PATH`: the whole run —
+identity, status, timing, stage errors, metrics, issues and the per-rule
+summaries — as one JSON document, for CI to consume, a dashboard to load, or
+two runs to be diffed (keys are sorted and the document indented, so the
+diff is readable):
+
+```bash
+dqt check --dsn "..." --rules rules.yaml --json-out run-results.json
+```
+
+The exit codes are the same contract they always were — the export is an
+additional artifact, not a changed gate.
 
 ## 6c. Alerts — paging when a run breaks
 

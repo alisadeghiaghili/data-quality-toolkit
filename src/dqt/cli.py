@@ -66,7 +66,7 @@ from dqt.common.models import (
 from dqt.exceptions import ConfigurationError
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
 from dqt.sql.pipeline import DQTPipeline
-from dqt.sql.reports import generate_pdf_report
+from dqt.sql.reports import export_run_json, generate_pdf_report
 from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import discover_schema
 from dqt.suggest import suggest_rules
@@ -144,6 +144,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default="cli",
         metavar="ID",
         help="Logical connection identifier stored in run history (default: cli).",
+    )
+    profile.add_argument(
+        "--json-out",
+        dest="json_out",
+        default=None,
+        metavar="PATH",
+        help="Write a machine-readable JSON export of the run here. Exit codes are unchanged.",
     )
     # --commit is deliberately absent. It used to open the connection
     # read-write, which mattered while run() had a cleansing stage; Q1 removed
@@ -228,6 +235,13 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=list(FAIL_ON_CHOICES),
         default="error",
         help=_FAIL_ON_HELP,
+    )
+    check.add_argument(
+        "--json-out",
+        dest="json_out",
+        default=None,
+        metavar="PATH",
+        help="Write a machine-readable JSON export of the run here. Exit codes are unchanged.",
     )
 
     # -- suggest-rules subcommand
@@ -598,6 +612,10 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         pdf_path = generate_pdf_report(result, args.report_dir, language=args.language)
         _err.print(f"[bold]PDF:[/bold] {pdf_path}")
 
+    if args.json_out:
+        Path(args.json_out).write_text(export_run_json(result) + "\n", encoding="utf-8")
+        _err.print(f"[bold]JSON:[/bold] {args.json_out}")
+
     _dispatch_alerts(pipeline_config.actions, result)
 
     # Only the report path goes to stdout for shell capture
@@ -798,6 +816,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
     _print_issues_table(result)
 
     _dispatch_alerts(actions, result)
+
+    if args.json_out:
+        Path(args.json_out).write_text(export_run_json(result) + "\n", encoding="utf-8")
+        _err.print(f"[bold]JSON:[/bold] {args.json_out}")
 
     return int(decide_exit_code(result, fail_on=args.fail_on))
 
