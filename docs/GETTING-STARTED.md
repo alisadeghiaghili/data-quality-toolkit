@@ -915,12 +915,19 @@ Three things to know:
   `revert()` puts every row back — NULLs included — and empties the
   destination. The log is the source of truth, so a revert works even if the
   destination was altered since.
-- **v1 covers `NOT NULL`, `RANGE` and `CONDITIONAL_NOT_NULL`** — the
-  expressions whose violating rows are a single portable WHERE clause. The
-  target table needs a primary key (the destination copy carries columns,
-  not a physical locator). UNIQUE/REFERENCE/REGEX and the table-level
-  expressions need row-extraction design of their own — parity 1.7b, by
-  decision.
+- **Six expressions are covered**: `NOT NULL`, `RANGE` and
+  `CONDITIONAL_NOT_NULL` (1.7a — violating rows are a single portable
+  WHERE clause), plus `UNIQUE`, `REFERENCE` and `REGEX` (1.7b, same day).
+  UNIQUE moves **every member of a duplicate group** — keeping "the first"
+  would be an arbitrary, non-reproducible choice about which row survives
+  a destructive operation. REFERENCE moves through the rule fragment's own
+  violation condition, so the moved set is the counted set *by
+  construction* (a NULL in the reference side cannot make the predicate
+  UNKNOWN). REGEX moves through the dialect's own match predicate — on a
+  dialect with no regex support the plan fails by name, as the rule
+  engine refuses. The table-level expressions stay out: their verdicts are
+  about a table, not rows. The target table needs a primary key (the
+  destination copy carries columns, not a physical locator).
 
 The timestamp on a quarantined row is an ISO-8601 *string* on every engine
 (it sorts, it is unambiguous across engines, and it binds without a
