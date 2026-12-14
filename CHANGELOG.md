@@ -13,6 +13,21 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The README was stale in five places, and is current again.** Found in
+  the 2026-12-14 documentation pass: the expression count (eight, three
+  table-scoped — now thirteen, eight table-scoped), the SQL Server
+  read-only story (the pre-probe "DQT emits a RuntimeWarning saying so" —
+  the probe arbitrates now: silent when a read-only login is verified, a
+  warning naming the permissions when it is not), the shared-scan exceptions
+  (REFERENCE alone — now the reconciliation pair and filtered rules pay
+  their own scan, and `SCHEMA_MATCH` pays none), the missing feature bullets
+  (alerts, candidate rules, the JSON export, quarantine), and the
+  documentation table (GETTING-STARTED was missing from it). The same pass
+  recorded BACKLOG `NEW-R`: the `Rule` dataclass docstring claims a
+  conversion the engine does not perform.
+
 ### Added
 
 - **Sample failing rows (`params.sample_rows`) — Phase 1.6b.** A count says
