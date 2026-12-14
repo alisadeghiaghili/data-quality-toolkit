@@ -15,6 +15,25 @@ Dates are the merge dates on `main`.
 
 ### Added
 
+- **Machine-readable run export (`--json-out`) and the report's Rule
+  Verdicts section.** Phase 1.6a of the competitive parity roadmap.
+  `export_run_json(result)` serialises the whole `PipelineResult` — identity,
+  status, timing, stage errors, tables, metrics, issues and the per-rule
+  summaries — as one JSON document with sorted, indented keys so two runs
+  diff cleanly; datetimes serialize as ISO-8601 and Decimals as exact
+  strings, the policies the rest of the package already follows. `dqt check`
+  and `dqt profile` both take `--json-out PATH`; the exit codes are the same
+  contract they always were. The HTML report gains a **Rule Verdicts**
+  section: one row per rule with target counts, verdict, and the threshold
+  tiers its findings reached — and zero-target rules (disabled, or scope
+  unmatched) still get their row, because a rule that silently vanished from
+  the report is the NEW-Q pattern wearing a different hat. HTML is explicitly
+  outside the API freeze, so the section evolves per release. Held by
+  `tests/unit/sql/test_run_export.py` (export policies, determinism, section
+  rendering, and the CLI in both exit-code directions). Bounded failing-row
+  samples (1.6b) are engine work and deferred with reasons in the parity
+  roadmap.
+
 - **Two-tier threshold ladders and rule suppression (`thresholds`,
   `enabled`).** Phase 1.5a of the competitive parity roadmap: a rule no
   longer has to fire on its first violation. `RuleConfig.thresholds`

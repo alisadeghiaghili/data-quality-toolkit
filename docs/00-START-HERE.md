@@ -178,7 +178,11 @@ without one.
   2026-12-13, parity Phase 1.4) derives candidate rules from a profile —
   NOT NULL for complete columns, UNIQUE for keys, REFERENCE for string
   enums, RANGE for numeric bounds — and writes a file for review; nothing
-  is applied. Held by `tests/unit/test_suggest_rules.py`.
+  is applied. `check` and `profile` also export the whole run as
+  machine-readable JSON (`--json-out`, added 2026-12-14, parity Phase 1.6a),
+  and the HTML report carries a Rule Verdicts section with the threshold
+  tiers. Held by `tests/unit/test_suggest_rules.py` and
+  `tests/unit/sql/test_run_export.py`.
 - **Outbound alerts** — webhook actions with a trigger ladder (`all` /
   `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,
   and URL masking so a webhook token never reaches a log. Stdlib-only. Held

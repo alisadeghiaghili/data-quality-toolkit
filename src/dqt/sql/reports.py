@@ -14,9 +14,10 @@ The output is a single HTML file with inline CSS; no external dependencies.
 from __future__ import annotations
 
 import html
+import json
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,59 @@ def generate_html_report(result: PipelineResult, output_path: Path | str | None 
     html_content = _render(result)
     output_path.write_text(html_content, encoding="utf-8")
     return output_path
+
+
+def _json_default(value: Any) -> str:
+    """Coerce the values ``json.dumps`` cannot serialize on its own.
+
+    A datetime becomes its ISO-8601 form; everything else — Decimal most
+    importantly — becomes ``str()``, which for a Decimal is the exact
+    decimal string: the same policy the metric metadata and the issue
+    evidence follow. A value this function could not describe honestly does
+    not reach a run export: PipelineResult's fields are dataclasses, lists,
+    dicts, strings, numbers, booleans, None, datetime and Decimal.
+
+    Args:
+        value: The object json.dumps could not serialize.
+
+    Returns:
+        The string form.
+
+    Example:
+        assert _json_default(Decimal("10.55")) == "10.55"
+    """
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def export_run_json(result: PipelineResult) -> str:
+    """Serialize a completed run to machine-readable JSON.
+
+    The whole :class:`~dqt.common.models.PipelineResult` — run identity and
+    status, timing, stage errors, tables, metrics, issues and the per-rule
+    summaries — as one JSON document: for CI to consume, a dashboard to
+    load, or a diff to be taken between two runs. Keys are sorted and the
+    document indented, so two exports of the same run diff cleanly.
+
+    What is deliberately NOT here: the HTML report's presentation (scores
+    decorated as badges) — the export carries the numbers, not their
+    rendering. Bounded failing-row samples (parity 1.6b) will arrive as
+    evidence entries when they exist; this serializes what the run produced,
+    nothing more.
+
+    Args:
+        result: The completed run.
+
+    Returns:
+        The JSON document text (no trailing newline; a caller writing it to
+        a file adds one).
+
+    Example:
+        text = export_run_json(result)
+        assert json.loads(text)["run_id"] == result.run_id
+    """
+    return json.dumps(asdict(result), indent=2, sort_keys=True, default=_json_default)
 
 
 def generate_report(
@@ -773,6 +827,75 @@ def _issue_chart_section(result: PipelineResult) -> Raw:
     return element("section", element("h2", "Issues by dimension"), _chart_block(chart))
 
 
+def _rule_section(result: PipelineResult) -> Raw:
+    """Render the per-rule verdicts section.
+
+    One row per rule evaluated: targets checked, failed, errored, the
+    rule's verdict word, and the threshold tiers its issues reached (added
+    2026-12-14, parity Phase 1.6a). HTML is explicitly outside the API
+    freeze, so this section is free to evolve per release; what it must not
+    do is hide a rule — a zero-target rule (a disabled one, or one whose
+    scope matched nothing) still gets its row, because a rule that silently
+    vanished is the NEW-Q pattern wearing a different hat.
+
+    Args:
+        result: The completed run.
+
+    Returns:
+        The section markup; a paragraph instead of a table when the run
+        evaluated no rules.
+
+    Example:
+        section = _rule_section(result)
+    """
+    if not result.rules_run:
+        return element(
+            "section",
+            element("h2", "Rule Verdicts"),
+            element("p", "No rules were evaluated in this run."),
+        )
+
+    tiers_by_rule: dict[str, list[str]] = {}
+    for issue in result.issues:
+        if not issue.rule_name:
+            continue
+        tier = issue.evidence.get("threshold_tier")
+        if tier:
+            tiers = tiers_by_rule.setdefault(issue.rule_name, [])
+            tier_text = str(tier)
+            if tier_text not in tiers:
+                tiers.append(tier_text)
+
+    rows: list[list[object]] = []
+    for run in result.rules_run:
+        if run.targets_error:
+            verdict = "error"
+        elif run.targets_failed:
+            verdict = "fail"
+        else:
+            verdict = "pass"
+        tier_text = ", ".join(tiers_by_rule.get(run.rule_name, [])) or "-"
+        rows.append(
+            [
+                run.rule_name,
+                run.targets_checked,
+                run.targets_failed,
+                run.targets_error,
+                verdict,
+                tier_text,
+            ]
+        )
+
+    return element(
+        "section",
+        element("h2", "Rule Verdicts"),
+        table(
+            ["Rule", "Targets", "Failed", "Errors", "Verdict", "Threshold tiers"],
+            rows,
+        ),
+    )
+
+
 def _render(result: PipelineResult) -> str:
     """Assemble the whole report.
 
@@ -884,6 +1007,7 @@ def _render(result: PipelineResult) -> str:
         element("h2", "Run Summary"),
         summary,
         Raw(_stage_error_section(result)),
+        _rule_section(result),
         _dimension_section(result),
         _issue_chart_section(result),
         element("h2", "Table Summary"),
