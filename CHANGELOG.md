@@ -13,6 +13,8 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-14
+
 ### Added
 
 - **Row filters (`RuleConfig.filter`) — Phase 1.5b.** A rule can now narrow
