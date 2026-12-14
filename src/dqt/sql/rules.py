@@ -94,6 +94,7 @@ from dqt.common.models import (
     DQIssue,
     IssueSeverity,
     RuleConfig,
+    RuleFilter,
     RuleRunResult,
     RuleThresholds,
 )
@@ -581,6 +582,75 @@ COUNT_BASED_EXPRESSIONS = frozenset(
 _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
     {"UNIQUE_TOGETHER", "FOREIGN_KEY", "CONDITIONAL_NOT_NULL"}
 )
+
+#: The expressions a row filter may narrow, in v1: the column-level
+#: count-based ones, whose aggregates are ordinary aggregates over
+#: unqualified columns — they run inside a filtered derived table unchanged.
+#: The table-level expressions carry subquery/CASE shapes that need
+#: per-fragment filter integration, and REFERENCE compares through qualified
+#: references a derived table does not carry; both are refused by name.
+_FILTERABLE_EXPRESSIONS = frozenset({"NOT NULL", "UNIQUE", "RANGE", "REGEX"})
+
+#: The SQL each filter operator produces. The closed set is the point: a
+#: rule file is trusted input, and "trusted" still does not mean "arbitrary
+#: SQL" — the same reasoning the expression set rests on.
+_FILTER_OPERATORS: dict[str, str] = {
+    "equals": "{column} = {placeholder}",
+    "not_equals": "{column} <> {placeholder}",
+    "is_null": "{column} IS NULL",
+    "is_not_null": "{column} IS NOT NULL",
+    "greater_than": "{column} > {placeholder}",
+    "greater_or_equal": "{column} >= {placeholder}",
+    "less_than": "{column} < {placeholder}",
+    "less_or_equal": "{column} <= {placeholder}",
+}
+
+
+def _filter_predicate(
+    rule_filter: RuleFilter,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> tuple[str, tuple[Any, ...]]:
+    """The predicate body (and its binds) narrowing a rule to its rows.
+
+    The column is checked against the discovered table before any SQL is
+    built: a typo'd column is a configuration mistake named as one, not a
+    driver error discovered mid-query. The value is bound, never
+    interpolated; the column's own affinity governs the comparison, the same
+    rules that govern every other bound in the engine.
+
+    Args:
+        rule_filter: The validated filter from the rule config.
+        table: The target table.
+        dialect: Dialect supplying quoting and the placeholder.
+
+    Returns:
+        The predicate body (without ``WHERE``) and the value to bind, if the
+        operator takes one.
+
+    Raises:
+        RuleEvaluationError: If the column is not one of the table's.
+
+    Example:
+        body, binds = _filter_predicate(
+            RuleFilter(column="status", op="equals", value="active"),
+            table,
+            dialect,
+        )
+    """
+    known = {c.column_name for c in table.columns}
+    if rule_filter.column not in known:
+        raise RuleEvaluationError(
+            f"The filter column {rule_filter.column!r} is not a column of "
+            f"{table.table_name!r}. Known columns: {sorted(known)}."
+        )
+    template = _FILTER_OPERATORS[rule_filter.op]
+    body = template.format(
+        column=dialect.quote_identifier(rule_filter.column),
+        placeholder=dialect.parameter_placeholder,
+    )
+    needs_value = rule_filter.op not in ("is_null", "is_not_null")
+    return body, (rule_filter.value,) if needs_value else ()
 
 
 def _threshold_tier(count: int, total_rows: int, thresholds: RuleThresholds) -> str | None:
@@ -1743,6 +1813,28 @@ def _compile_check(
             "ROW_COUNT_MATCH/AGGREGATE_MATCH take tolerance/tolerance_percent."
         )
 
+    # A row filter runs the rule's aggregates inside a filtered derived
+    # table. The refusal is checked before the table-level dispatch, so a
+    # table-level expression with a filter is refused by name rather than
+    # misrouted; the derived-table construction below serves the four
+    # column-level branches, which quote columns bare and run unchanged
+    # inside it.
+    effective_table = qualified_table
+    filter_binds: tuple[Any, ...] = ()
+    if rule.filter is not None:
+        if expression not in _FILTERABLE_EXPRESSIONS:
+            raise RuleEvaluationError(
+                f"{expression} does not take a filter in v1: the filter runs a "
+                "rule's aggregates inside a filtered derived table, and this "
+                "expression's shape does not carry one (the table-level shapes "
+                "need per-fragment integration; REFERENCE compares through "
+                "qualified references a derived table does not carry). Supported "
+                "with a filter in v1: NOT NULL, UNIQUE, RANGE, REGEX."
+            )
+        predicate, filter_binds = _filter_predicate(rule.filter, table, dialect)
+        alias = dialect.quote_identifier("dqt_filtered")
+        effective_table = f"(SELECT * FROM {qualified_table} WHERE {predicate}) AS {alias}"
+
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
     if expression in TABLE_LEVEL_EXPRESSIONS:
@@ -1789,7 +1881,13 @@ def _compile_check(
             )
 
         return _CompiledCheck(
-            rule_index, table, column_name, qualified_table, expressions, binds, decode_not_null
+            rule_index,
+            table,
+            column_name,
+            effective_table,
+            expressions,
+            filter_binds + binds,
+            decode_not_null,
         )
 
     if expression == "UNIQUE":
@@ -1830,7 +1928,13 @@ def _compile_check(
             )
 
         return _CompiledCheck(
-            rule_index, table, column_name, qualified_table, expressions, binds, decode_unique
+            rule_index,
+            table,
+            column_name,
+            effective_table,
+            expressions,
+            filter_binds + binds,
+            decode_unique,
         )
 
     if expression == "RANGE":
@@ -1868,7 +1972,13 @@ def _compile_check(
             )
 
         return _CompiledCheck(
-            rule_index, table, column_name, qualified_table, expressions, binds, decode_range
+            rule_index,
+            table,
+            column_name,
+            effective_table,
+            expressions,
+            filter_binds + binds,
+            decode_range,
         )
 
     if expression == "REGEX":
@@ -1906,7 +2016,13 @@ def _compile_check(
             )
 
         return _CompiledCheck(
-            rule_index, table, column_name, qualified_table, expressions, binds, decode_regex
+            rule_index,
+            table,
+            column_name,
+            effective_table,
+            expressions,
+            filter_binds + binds,
+            decode_regex,
         )
 
     if expression == "REFERENCE":

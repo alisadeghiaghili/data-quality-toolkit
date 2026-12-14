@@ -1053,6 +1053,86 @@ class DQPipelineConfig(BaseModel):
         return v
 
 
+#: The operators a row filter may use — a closed set for the same reason
+#: the expressions are one: a rule file is trusted input, and "trusted"
+#: still does not mean "arbitrary SQL". ``LIKE`` and friends would hand a
+#: config file the pattern-matching escape hatch the expression set exists
+#: to refuse.
+RuleFilterOp = Literal[
+    "equals",
+    "not_equals",
+    "is_null",
+    "is_not_null",
+    "greater_than",
+    "greater_or_equal",
+    "less_than",
+    "less_or_equal",
+]
+
+
+class RuleFilter(BaseModel):
+    """The row subset a rule evaluates over (added 2026-12-14, parity Phase 1.5b).
+
+    ``status = 'active'`` as data, not as SQL: a column, one operator from
+    the closed set, and a bound value. The rules engine runs the rule's
+    aggregates inside a filtered derived table built from it, so the rule
+    sees only the rows it names — "check NOT NULL on email, but only for
+    active customers".
+
+    Attributes:
+        column: The column the predicate tests.
+        op: One of :data:`RuleFilterOp`.
+        value: The value compared against — required for every operator
+            except ``is_null`` / ``is_not_null``, which take none. The
+            value is bound, never interpolated; the column's own affinity
+            governs the comparison, the same rules that govern every other
+            bound in the engine.
+
+    Example:
+        filter = RuleFilter(column="status", op="equals", value="active")
+        assert filter.op == "equals"
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str = Field(..., min_length=1, description="Column the predicate tests.")
+    op: RuleFilterOp
+    value: Any = None
+
+    @model_validator(mode="after")
+    def the_value_must_match_the_operator(self) -> RuleFilter:
+        """Refuse a filter that says two things at once, or neither.
+
+        ``is_null`` with a value states two different predicates; a value
+        operator without one compares against nothing. Both are refused at
+        config-load time, where the author can see them, rather than at
+        evaluation time, where they would surface as an error issue among
+        data findings.
+
+        Returns:
+            The validated filter.
+
+        Raises:
+            ValueError: On a mismatch between operator and value.
+
+        Example:
+            with pytest.raises(ValidationError):
+                RuleFilter(column="s", op="is_null", value="x")
+        """
+        needs_value = self.op not in ("is_null", "is_not_null")
+        if needs_value and self.value is None:
+            raise ValueError(
+                f"a filter with op {self.op!r} requires a value: comparing a "
+                "column against nothing is never what the author meant"
+            )
+        if not needs_value and self.value is not None:
+            raise ValueError(
+                f"a filter with op {self.op!r} takes no value: "
+                f"{self.value!r} says two different predicates at once"
+            )
+        return self
+
+
 class RuleThresholds(BaseModel):
     """Two-tier verdict thresholds for a count-based rule.
 
@@ -1201,6 +1281,12 @@ class RuleConfig(BaseModel):
             tiered and the warn tier reports at ``"warning"`` regardless.
             Applies to the count-based expressions only; the engine refuses
             it elsewhere, by name.
+        filter: Optional :class:`RuleFilter` row subset (added 2026-12-14,
+            parity Phase 1.5b). The rule's aggregates run inside a filtered
+            derived table, so the rule sees only the rows it names; percent
+            thresholds are of that subset. v1: the four column-level
+            count-based expressions (NOT NULL, UNIQUE, RANGE, REGEX); the
+            engine refuses it elsewhere, by name.
         enabled: ``False`` skips the rule before any compile (added
             2026-12-14). The run summary still names it, with zero targets —
             a disabled rule is a decision the rule file recorded, and the
@@ -1234,6 +1320,7 @@ class RuleConfig(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     thresholds: RuleThresholds | None = None
     enabled: bool = True
+    filter: RuleFilter | None = None
 
     @field_validator("name")
     @classmethod

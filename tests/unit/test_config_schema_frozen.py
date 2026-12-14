@@ -33,6 +33,7 @@ from dqt.common.models import (
     MonitoringConfig,
     ProfilingConfig,
     RuleConfig,
+    RuleFilter,
     RuleScope,
     RuleThresholds,
     SamplingConfig,
@@ -102,12 +103,20 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         # is what makes them a minor rather than a break.
         "thresholds",
         "enabled",
+        # Added 2026-12-14 for the row filter (competitive parity Phase
+        # 1.5b). Optional: a rule file written before it parses unchanged and
+        # sees every row, which is what makes it a minor rather than a break.
+        "filter",
     },
     "RuleScope": {"schema_pattern", "table_pattern", "column_pattern"},
     # Added 2026-12-14 with the threshold ladder. All four bounds optional;
     # the model refuses an empty ladder, two bounds on one tier, and an
     # inverted same-kind ladder, so every accepted shape is a real ladder.
     "RuleThresholds": {"warn_at", "fail_at", "warn_percent_at", "fail_percent_at"},
+    # Added 2026-12-14 with the row filter. The operator set is closed in
+    # the model (RuleFilterOp): a rule file narrows rows, it does not write
+    # SQL.
+    "RuleFilter": {"column", "op", "value"},
     # Added 2026-12-13 with the alerts layer. `type` is a discriminant for
     # delivery mechanisms; only "webhook" exists today.
     "ActionConfig": {"type", "name", "url", "on", "timeout_seconds"},
@@ -126,6 +135,7 @@ _MODELS = {
     "RuleConfig": RuleConfig,
     "RuleScope": RuleScope,
     "RuleThresholds": RuleThresholds,
+    "RuleFilter": RuleFilter,
 }
 
 
