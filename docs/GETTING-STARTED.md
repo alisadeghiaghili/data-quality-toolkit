@@ -509,6 +509,41 @@ v1 covers the four column-level count-based expressions (`NOT NULL`,
 are refused by name — their shapes need per-fragment filter integration —
 rather than silently ignoring the key.
 
+### Show me the rows that failed
+
+A count says "seven emails are NULL"; the next question is always "which
+seven?". Opt a rule in with `sample_rows`:
+
+```yaml
+  - name: email_completeness
+    dimension: completeness
+    severity: error
+    scope: {table_pattern: people, column_pattern: email}
+    expression: NOT NULL
+    params: {sample_rows: true}
+```
+
+When the check fails, the engine runs one more bounded read —
+`SELECT * … WHERE <the violation> LIMIT 5`, through the dialect's own
+limit syntax — and attaches the rows to the issue's evidence. They flow
+into the run store, the JSON export (`--json-out`), and the report's
+issues section without anything else knowing about them.
+
+Three things to know. **Opt-in, per rule**: without the flag the evidence
+is exactly what it was — evidence growth is the rule author's decision, not
+a default. **Bounded**: five rows, an arbitrary page (no ordering is
+claimed), and a rule with seven violations samples five — which five is not
+promised. **Matching**: the sample predicate mirrors the aggregate's — a
+filtered rule samples from its subset, and RANGE's samples exclude NULLs
+because its count does.
+
+v1 covers the expressions whose violating rows are a single portable WHERE
+clause (`NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL`); UNIQUE, REFERENCE and
+REGEX need row-extraction design of their own and are refused by name
+rather than silently skipping the samples. A failing sample read fails the
+check like any other query — a diagnostic extra is not a silent second
+verdict.
+
 ### Let DQT draft the first pass
 
 Writing rules for a schema you have never seen is the slowest part of

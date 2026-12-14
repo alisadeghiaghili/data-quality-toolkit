@@ -205,6 +205,17 @@ UNIQUE / RANGE / REGEX در v1) می‌توانند خودشان را به زی�
 یکسان share می‌کنند، زیرمجموعهٔ خالی یک verdict است نه خطا، و درصد
 thresholdها از جمعیت فیلترشده‌اند. جای دیگر **با نام رد می‌شود** نه بی‌صدا.
 
+**نمونهٔ ردیف‌های ناموفق (افزودهٔ 2026-12-14، parity 1.6b):**
+`params.sample_rows: true` — وقتی check ناموفق شود، تا پنج ردیف از
+زیرمجموعهٔ ناقض در `evidence["sample_rows"]` (یک read کران‌دار از
+`limited_select_sql` خود dialect) به store، خروجی JSON و گزارش می‌رود —
+بدون آنکه مصرف‌کننده‌ای بداند sample چیست. opt-in per rule (رشد evidence
+تصمیم نویسندهٔ rule است نه default)، کران‌دار (صفحهٔ دلخواه، بدون
+ترتیب)، و **matching** (predicate نمونه آینهٔ aggregate است: subset
+فیلترشده، و NULLهای RANGE هم exclude می‌شوند). v1: NOT NULL / RANGE /
+CONDITIONAL_NOT_NULL؛ بقیه با نام رد می‌شوند (1.6c). خطای sample query
+خود check را fail می‌کند — verdict دوم بی‌صدا وجود ندارد.
+
 | تصمیم | دلیل |
 |---|---|
 | مجموعه‌ی بسته به جای پذیرش SQL آزاد | **یعنی این field هیچ سطح SQL injection ندارد** — که یک property امنیتی *قوی‌تر* از پذیرش SQL آزاد است. یک rule file با privilegeهای دیتابیس اجرا می‌شود، پس باید مثل trusted code رفتار کرد |

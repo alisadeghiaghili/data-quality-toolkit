@@ -219,6 +219,9 @@ class _CompiledCheck:
         expressions: The aggregates this check contributes, in order.
         binds: Values for the placeholders in *expressions*.
         decode: Turns the values those expressions produced into issues.
+        sample_statement: A bounded row-read run when the check fails and
+            the rule asked for samples (``params.sample_rows``), or None.
+        sample_binds: Values for the placeholders in *sample_statement*.
 
     Example:
         check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
@@ -231,6 +234,8 @@ class _CompiledCheck:
     expressions: tuple[str, ...]
     binds: tuple[Any, ...]
     decode: _Decoder
+    sample_statement: str | None = None
+    sample_binds: tuple[Any, ...] = ()
 
 
 def _fragment_not_null(quoted_column: str) -> tuple[tuple[str, ...], tuple[Any, ...]]:
@@ -319,27 +324,60 @@ def _fragment_range(
     Example:
         expressions, binds = _fragment_range('"age"', dialect, 0, 120)
     """
-    if min_val is None and max_val is None:
-        raise RuleEvaluationError("range rule requires at least one of params.min or params.max.")
-
-    placeholder = dialect.parameter_placeholder
-    bind_params: tuple[Any, ...]
-    if min_val is not None and max_val is not None:
-        condition = (
-            f"{quoted_column} IS NOT NULL AND "
-            f"({quoted_column} < {placeholder} OR {quoted_column} > {placeholder})"
-        )
-        bind_params = (min_val, max_val)
-    elif min_val is not None:
-        condition = f"{quoted_column} IS NOT NULL AND {quoted_column} < {placeholder}"
-        bind_params = (min_val,)
-    else:
-        condition = f"{quoted_column} IS NOT NULL AND {quoted_column} > {placeholder}"
-        bind_params = (max_val,)
+    condition, bind_params = _range_condition(quoted_column, dialect, min_val, max_val)
 
     # SUM(CASE ...) is the portable filtered count: FILTER (WHERE ...) is
     # standard, and SQL Server does not have it.
     return (("COUNT(*)", f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"), bind_params)
+
+
+def _range_condition(
+    quoted_column: str,
+    dialect: Dialect,
+    min_val: float | None,
+    max_val: float | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """The predicate (and its binds) selecting rows outside the bounds.
+
+    Shared by the aggregate fragment and the sample read, so the sampled
+    rows and the counted rows are the same rows by construction: a NULL is
+    not a violation on either side (it is not applicable, not invalid —
+    the reading the reference rule takes too).
+
+    Args:
+        quoted_column: An already-quoted column reference.
+        dialect: Dialect supplying the bind placeholder.
+        min_val: Inclusive lower bound, or None.
+        max_val: Inclusive upper bound, or None.
+
+    Returns:
+        The predicate body (without WHERE) and its bind values.
+
+    Raises:
+        RuleEvaluationError: If both bounds are None.
+
+    Example:
+        condition, binds = _range_condition('"age"', dialect, 0, 120)
+    """
+    if min_val is None and max_val is None:
+        raise RuleEvaluationError("range rule requires at least one of params.min or params.max.")
+
+    placeholder = dialect.parameter_placeholder
+    if min_val is not None and max_val is not None:
+        return (
+            f"{quoted_column} IS NOT NULL AND "
+            f"({quoted_column} < {placeholder} OR {quoted_column} > {placeholder})",
+            (min_val, max_val),
+        )
+    if min_val is not None:
+        return (
+            f"{quoted_column} IS NOT NULL AND {quoted_column} < {placeholder}",
+            (min_val,),
+        )
+    return (
+        f"{quoted_column} IS NOT NULL AND {quoted_column} > {placeholder}",
+        (max_val,),
+    )
 
 
 def _fragment_regex(
@@ -590,6 +628,89 @@ _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
 #: per-fragment filter integration, and REFERENCE compares through qualified
 #: references a derived table does not carry; both are refused by name.
 _FILTERABLE_EXPRESSIONS = frozenset({"NOT NULL", "UNIQUE", "RANGE", "REGEX"})
+
+#: How many rows a failing check's sample carries. An arbitrary bounded
+#: page — no ordering is claimed, because the dialect's LIMIT/TOP returns
+#: "any rows" — capped because the evidence is storage and a reviewer's
+#: reading time.
+SAMPLE_ROW_LIMIT = 5
+
+#: The expressions whose violating rows are a single portable WHERE clause —
+#: the ones ``params.sample_rows`` can sample. The same set as the
+#: quarantine operation's v1 predicates, for the same reason: the row is
+#: identifiable by the violation itself. UNIQUE (duplicate groups),
+#: REFERENCE (a joined predicate) and REGEX (a dialect-dependent match)
+#: need row-extraction design of their own — parity 1.6c.
+_SAMPLEABLE_EXPRESSIONS = frozenset({"NOT NULL", "RANGE", "CONDITIONAL_NOT_NULL"})
+
+
+def _maybe_sample(
+    rule: RuleConfig,
+    dialect: Dialect,
+    from_clause: str,
+    condition: str,
+    binds: tuple[Any, ...],
+) -> tuple[str | None, tuple[Any, ...]]:
+    """The sample statement for a rule that asked for one, or nothing.
+
+    The bounded read goes through the dialect's own ``limited_select_sql``,
+    so LIMIT/TOP is the dialect's business, not ours. The condition mirrors
+    the aggregate's violating-row predicate exactly — the samples and the
+    count are the same rows, or the feature is a lie.
+
+    Args:
+        rule: The rule being compiled.
+        dialect: Dialect supplying the bounded-read syntax.
+        from_clause: The table reference (or derived table) the check reads.
+        condition: The violating-row predicate body, without WHERE.
+        binds: Values for the condition's placeholders.
+
+    Returns:
+        ``(statement, binds)`` when ``params.sample_rows`` is true,
+        ``(None, ())`` otherwise.
+
+    Example:
+        statement, binds = _maybe_sample(rule, dialect, '"t"', '"c" IS NULL', ())
+    """
+    if not rule.params.get("sample_rows"):
+        return None, ()
+    statement = dialect.limited_select_sql(
+        from_clause, ["*"], where_clause=condition, limit=SAMPLE_ROW_LIMIT
+    )
+    return statement, binds
+
+
+def _attach_sample_rows(
+    cursor: Any,
+    statement: str,
+    binds: tuple[Any, ...],
+    issues: list[DQIssue],
+) -> list[DQIssue]:
+    """Run a failing check's bounded sample read and attach the rows.
+
+    The rows ride the issue's evidence, so they flow into the run store,
+    the JSON export and the HTML report without any of them knowing what
+    a sample is. A failure here is not swallowed: it propagates like any
+    other query failure, and the group retry reports it — a diagnostic
+    extra must not become a silent second verdict.
+
+    Args:
+        cursor: Open DBAPI cursor, after the group query was consumed.
+        statement: The bounded sample read.
+        binds: Its bind values.
+        issues: The failing check's issues, one per target by design.
+
+    Returns:
+        The issues, each carrying ``sample_rows`` in its evidence.
+
+    Example:
+        attached = _attach_sample_rows(cursor, sql, (), issues)
+    """
+    cursor.execute(statement, binds)
+    columns = [str(description[0]) for description in cursor.description]
+    rows = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+    return [replace(issue, evidence={**issue.evidence, "sample_rows": rows}) for issue in issues]
+
 
 #: The SQL each filter operator produces. The closed set is the point: a
 #: rule file is trusted input, and "trusted" still does not mean "arbitrary
@@ -937,6 +1058,14 @@ def _compile_table_check(
     expressions, binds = _fragment_conditional_not_null(
         when_column[0], then_column[0], expected, dialect
     )
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        qualified_table,
+        f"{dialect.quote_identifier(when_column[0])} = {dialect.parameter_placeholder} "
+        f"AND {dialect.quote_identifier(then_column[0])} IS NULL",
+        (expected,),
+    )
 
     def decode_conditional(values: Sequence[Any]) -> list[DQIssue]:
         breaches = int(values[0] or 0)
@@ -966,7 +1095,15 @@ def _compile_table_check(
         )
 
     return _CompiledCheck(
-        rule_index, table, None, qualified_table, expressions, binds, decode_conditional
+        rule_index,
+        table,
+        None,
+        qualified_table,
+        expressions,
+        binds,
+        decode_conditional,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
     )
 
 
@@ -1835,6 +1972,26 @@ def _compile_check(
         alias = dialect.quote_identifier("dqt_filtered")
         effective_table = f"(SELECT * FROM {qualified_table} WHERE {predicate}) AS {alias}"
 
+    # params.sample_rows is a boolean, and only the expressions whose
+    # violating rows are a single portable WHERE clause carry one. Both are
+    # checked here, before the dispatch, so a table-level expression asking
+    # for samples is refused by name rather than misrouted.
+    wants_samples = rule.params.get("sample_rows")
+    if wants_samples is not None:
+        if not isinstance(wants_samples, bool):
+            raise RuleEvaluationError(
+                "params.sample_rows must be a boolean when given: the rule file "
+                f"says true or it says nothing (got {wants_samples!r})."
+            )
+        if wants_samples and expression not in _SAMPLEABLE_EXPRESSIONS:
+            raise RuleEvaluationError(
+                f"{expression} does not support params.sample_rows in v1: its "
+                "violating rows are not a single portable WHERE clause (UNIQUE's "
+                "are duplicate groups, REFERENCE's a joined predicate, REGEX's a "
+                "dialect-dependent match). Supported: NOT NULL, RANGE, "
+                "CONDITIONAL_NOT_NULL."
+            )
+
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
     if expression in TABLE_LEVEL_EXPRESSIONS:
@@ -1856,6 +2013,12 @@ def _compile_check(
 
     if expression == "NOT NULL":
         expressions, binds = _fragment_not_null(quoted_column)
+        # The sample's placeholder order mirrors the statement's: the
+        # derived table's filter binds come from the FROM clause, ahead of
+        # the condition's own binds.
+        sample_statement, sample_binds = _maybe_sample(
+            rule, dialect, effective_table, f"{quoted_column} IS NULL", filter_binds
+        )
 
         def decode_not_null(values: Sequence[Any]) -> list[DQIssue]:
             total, null_count = int(values[0]), int(values[1])
@@ -1888,6 +2051,8 @@ def _compile_check(
             expressions,
             filter_binds + binds,
             decode_not_null,
+            sample_statement=sample_statement,
+            sample_binds=sample_binds,
         )
 
     if expression == "UNIQUE":
@@ -1941,6 +2106,10 @@ def _compile_check(
         min_val = rule.params.get("min")
         max_val = rule.params.get("max")
         expressions, binds = _fragment_range(quoted_column, dialect, min_val, max_val)
+        range_condition, range_binds = _range_condition(quoted_column, dialect, min_val, max_val)
+        sample_statement, sample_binds = _maybe_sample(
+            rule, dialect, effective_table, range_condition, filter_binds + range_binds
+        )
 
         def decode_range(values: Sequence[Any]) -> list[DQIssue]:
             total, out_of_range = int(values[0]), int(values[1] or 0)
@@ -1979,6 +2148,8 @@ def _compile_check(
             expressions,
             filter_binds + binds,
             decode_range,
+            sample_statement=sample_statement,
+            sample_binds=sample_binds,
         )
 
     if expression == "REGEX":
@@ -2135,8 +2306,14 @@ def _decode_group(
     offset = 0
     for check in checks:
         width = len(check.expressions)
-        produced.append(check.decode(values[offset : offset + width]))
+        issues = check.decode(values[offset : offset + width])
         offset += width
+        # A non-empty decode output is the check's own "count > 0" signal —
+        # every decoder returns [] at zero violations — so the sample read
+        # runs exactly when the count says there is something to show.
+        if issues and check.sample_statement is not None:
+            issues = _attach_sample_rows(cursor, check.sample_statement, check.sample_binds, issues)
+        produced.append(issues)
     return produced
 
 

@@ -985,15 +985,42 @@ def _render(result: PipelineResult) -> str:
         ]
         for issue in result.issues
     ]
-    issue_section = (
-        element(
-            "section",
-            element("h2", "Issues"),
-            table(["Severity", "Schema", "Table", "Column", "Message"], issue_rows),
+
+    # Sample failing rows (Phase 1.6b): the evidence's sample_rows, rendered
+    # under the issues table. Only rules that opted in carry them, so a run
+    # without samples renders exactly the issues table it always did.
+    sample_blocks: list[object] = []
+    for issue in result.issues:
+        evidence = issue.evidence if isinstance(issue.evidence, dict) else {}
+        samples = evidence.get("sample_rows")
+        if not isinstance(samples, list) or not samples:
+            continue
+        columns = list(samples[0].keys())
+        label = issue.rule_name or issue.table_name or "issue"
+        where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
+        sample_blocks.append(
+            element(
+                "section",
+                element("h3", f"Sample rows — {label}{where}"),
+                table(
+                    ["#"] + columns,
+                    [
+                        [index + 1] + [row.get(column) for column in columns]
+                        for index, row in enumerate(samples)
+                    ],
+                ),
+            )
         )
-        if issue_rows
-        else element("section", element("h2", "Issues"), element("p", "No issues detected."))
-    )
+
+    issue_children: list[object] = [element("h2", "Issues")]
+    if issue_rows:
+        issue_children.append(
+            table(["Severity", "Schema", "Table", "Column", "Message"], issue_rows)
+        )
+    else:
+        issue_children.append(element("p", "No issues detected."))
+    issue_children.extend(sample_blocks)
+    issue_section = element("section", *issue_children)
 
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     body = element(
