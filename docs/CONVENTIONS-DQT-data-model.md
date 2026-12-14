@@ -17,7 +17,7 @@ file.
 | Family | Mechanism | Classes | Validation |
 |---|---|---|---|
 | **Result models** | plain `@dataclass` | `StageError`, `DQMetric`, `DQIssue`, `ColumnResult`, `TableResult`, `SchemaResult`, `RuleResult`, `RuleRunResult`, `PipelineResult`, `Rule`, `CleansingConfig`, `CleansingLog`, `CleansingResult`, `CleansingPlan` | Type hints only — except `DQMetric`, whose `__post_init__` enforces the `dimension`/`metric_name` split and the closed `DQDimension` set. |
-| **Config models** | Pydantic v2 `BaseModel` | `SamplingConfig`, `ClassificationConfig`, `TimelinessConfig`, `MissingnessConfig`, `MonitoringConfig`, `ProfilingConfig`, `RuleScope`, `ConnectionConfig`, `DQPipelineConfig`, `RuleConfig` | Full Pydantic validation, plus `field_validator` / `model_validator`. Every one sets `extra="forbid"`. |
+| **Config models** | Pydantic v2 `BaseModel` | `SamplingConfig`, `ClassificationConfig`, `TimelinessConfig`, `MissingnessConfig`, `MonitoringConfig`, `ProfilingConfig`, `RuleScope`, `RuleThresholds`, `ConnectionConfig`, `DQPipelineConfig`, `RuleConfig` | Full Pydantic validation, plus `field_validator` / `model_validator`. Every one sets `extra="forbid"`. |
 
 Consequences you must design around:
 
@@ -310,10 +310,35 @@ outside `[0.0, 1.0]`.
 
 ### 3.5 `RuleConfig`
 
-`name`, `dimension`, `severity`, `scope`, `expression`, `params`. The serialized
+`name`, `dimension`, `severity`, `scope`, `expression`, `params`,
+`thresholds: RuleThresholds | None = None`, `enabled: bool = True` (the last
+two added 2026-12-14, parity Phase 1.5a; both optional, both frozen with
+dated comments in `test_config_schema_frozen.py`). The serialized
 form of `Rule`; this is what a YAML rule file deserializes into. A name
 containing a space is refused, and non-numeric `params.min`/`params.max` are
 refused before the query builder ever sees them.
+
+`RuleThresholds` is the two-tier verdict ladder: `warn_at`/`fail_at`
+(counts) and `warn_percent_at`/`fail_percent_at` (percentages of the
+population the check evaluates). The engine applies it to the eight
+count-based expressions only — reaching the fail bound reports at the
+rule's severity, reaching only the warn bound reports at `"warning"`,
+zero violations always pass, bounds are inclusive. Percent bounds are
+refused for the table-level expressions (their aggregates compute no row
+count), and the whole key is refused for expressions with their own knob
+(FRESHNESS, ROW_COUNT, SCHEMA_MATCH, the reconciliation pair). The model
+refuses an empty ladder, two bounds on one tier, boolean or negative
+bounds, and an inverted same-kind ladder — at config-load time, so a
+malformed file exits 3 rather than discovering its problem one target at a
+time. `enabled: false` skips the rule before any compile; the run summary
+still names it with zero targets, because a disabled rule is a decision the
+rule file recorded and silence would repeat NEW-Q.
+
+One honest note while here: the `Rule` dataclass (§2.5) is **not** on the
+engine's path — `apply_rules` consumes `RuleConfig` directly, and the
+"converted to `Rule` instances by the rules engine" line in its docstring
+describes a conversion that does not exist. Pre-existing, out of scope for
+1.5a; recorded so the next reader is not misled.
 
 ### 3.6 Stage configs
 

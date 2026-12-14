@@ -1053,6 +1053,132 @@ class DQPipelineConfig(BaseModel):
         return v
 
 
+class RuleThresholds(BaseModel):
+    """Two-tier verdict thresholds for a count-based rule.
+
+    Added 2026-12-14 for competitive parity Phase 1.5a: a rule with
+    thresholds does not fire on its first violation. It compares its own
+    violation count against two bounds — reaching the fail bound produces an
+    issue at the rule's own severity, reaching only the warn bound produces
+    one at ``"warning"``, and reaching neither produces nothing. Zero
+    violations always pass whatever the bounds say, and bounds are
+    inclusive.
+
+    Bounds come in two kinds: ``warn_at``/``fail_at`` are counts;
+    ``warn_percent_at``/``fail_percent_at`` are percentages of the
+    population the check evaluates. The engine refuses percent bounds for
+    the table-level expressions (their aggregates do not compute a row
+    count) and refuses the whole key for expressions that produce no
+    violation count — each of those has its own knob.
+
+    Attributes:
+        warn_at: Violation count at which the warn tier is reached.
+        fail_at: Violation count at which the fail tier is reached.
+        warn_percent_at: Percentage at which the warn tier is reached.
+        fail_percent_at: Percentage at which the fail tier is reached.
+
+    Example:
+        thresholds = RuleThresholds(warn_at=1, fail_at=10)
+        assert thresholds.warn_at == 1
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    warn_at: float | None = None
+    fail_at: float | None = None
+    warn_percent_at: float | None = None
+    fail_percent_at: float | None = None
+
+    @field_validator("warn_at", "fail_at", "warn_percent_at", "fail_percent_at", mode="before")
+    @classmethod
+    def a_bound_is_a_number_not_a_boolean(cls, v: Any) -> Any:
+        """Refuse booleans before pydantic could coerce them.
+
+        ``True`` is not a quantity — the same refusal the params validator
+        makes for RANGE bounds, for the same reason.
+
+        Args:
+            v: The raw bound as written in the config.
+
+        Returns:
+            The value unchanged when it is not a boolean.
+
+        Raises:
+            ValueError: If the value is a boolean.
+
+        Example:
+            RuleThresholds(warn_at=True)  # raises
+        """
+        if isinstance(v, bool):
+            raise ValueError(
+                "a threshold bound must be a number, not a boolean: True is not a quantity"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def the_ladder_must_be_coherent(self) -> RuleThresholds:
+        """Refuse ladders that are empty, ambiguous, or inverted.
+
+        An empty ladder would mean "never fire", and that is what
+        ``enabled: false`` is for — a thresholds block that silently means
+        it is the silent-drop pattern this repo refuses. Two bounds on one
+        tier are ambiguous. An inverted same-kind ladder can never fire its
+        fail tier. Cross-kind inversion (a count fail bound below a percent
+        warn bound) depends on the row count, which the model cannot see —
+        the engine resolves it at runtime with fail taking precedence.
+
+        Returns:
+            The validated model.
+
+        Raises:
+            ValueError: On any of the shapes above.
+
+        Example:
+            with pytest.raises(ValidationError):
+                RuleThresholds()
+        """
+        bounds = {
+            "warn_at": self.warn_at,
+            "fail_at": self.fail_at,
+            "warn_percent_at": self.warn_percent_at,
+            "fail_percent_at": self.fail_percent_at,
+        }
+        if all(value is None for value in bounds.values()):
+            raise ValueError(
+                "A thresholds block needs at least one bound: warn_at, fail_at, "
+                "warn_percent_at or fail_percent_at. An empty ladder would mean "
+                "'never fire', and that is what enabled: false is for."
+            )
+        for name, value in bounds.items():
+            if value is not None and value < 0:
+                raise ValueError(f"thresholds.{name} cannot be negative (got {value}).")
+        if self.warn_at is not None and self.warn_percent_at is not None:
+            raise ValueError(
+                "The warn tier takes exactly one bound: warn_at (a count) or "
+                "warn_percent_at (a percent), not both."
+            )
+        if self.fail_at is not None and self.fail_percent_at is not None:
+            raise ValueError(
+                "The fail tier takes exactly one bound: fail_at (a count) or "
+                "fail_percent_at (a percent), not both."
+            )
+        if self.warn_at is not None and self.fail_at is not None and self.fail_at < self.warn_at:
+            raise ValueError(
+                f"The fail bound ({self.fail_at}) is below the warn bound "
+                f"({self.warn_at}): the ladder is inverted."
+            )
+        if (
+            self.warn_percent_at is not None
+            and self.fail_percent_at is not None
+            and self.fail_percent_at < self.warn_percent_at
+        ):
+            raise ValueError(
+                f"The fail percent bound ({self.fail_percent_at}) is below the "
+                f"warn percent bound ({self.warn_percent_at}): the ladder is inverted."
+            )
+        return self
+
+
 class RuleConfig(BaseModel):
     """Declarative configuration for a single data-quality rule.
 
@@ -1069,6 +1195,16 @@ class RuleConfig(BaseModel):
             dispatches over. Not a SQL fragment: an unknown value produces an
             error-severity issue rather than being executed.
         params: Additional parameters forwarded to the rule evaluator.
+        thresholds: Optional :class:`RuleThresholds` ladder (added
+            2026-12-14, parity Phase 1.5a). Without it the rule fires on its
+            first violation at ``severity``; with it, the violation count is
+            tiered and the warn tier reports at ``"warning"`` regardless.
+            Applies to the count-based expressions only; the engine refuses
+            it elsewhere, by name.
+        enabled: ``False`` skips the rule before any compile (added
+            2026-12-14). The run summary still names it, with zero targets —
+            a disabled rule is a decision the rule file recorded, and the
+            report is where that decision stays visible.
 
     Example::
 
@@ -1096,6 +1232,8 @@ class RuleConfig(BaseModel):
     scope: RuleScope
     expression: str = Field(..., min_length=1)
     params: dict[str, Any] = Field(default_factory=dict)
+    thresholds: RuleThresholds | None = None
+    enabled: bool = True
 
     @field_validator("name")
     @classmethod

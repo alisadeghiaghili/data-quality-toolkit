@@ -120,9 +120,13 @@ without one.
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
   reference table, with `tolerance` / `tolerance_percent`). `DATE_GAP` is
   deliberately absent pending dialect-level date functions (parity 1.3b).
-  Held by `test_rules.py`, `test_table_rules.py`, `test_knowledge.py`,
+  Count-based rules also carry an optional two-tier `thresholds` ladder
+  (`warn_at`/`fail_at` counts or percents — added 2026-12-14, parity Phase
+  1.5a) and an `enabled` switch; a `--fail-on error` gate ignores the warn
+  tier. Held by `test_rules.py`, `test_table_rules.py`, `test_knowledge.py`,
   `test_sql_injection.py`, `test_reconciliation_rules.py`,
-  `test_volume_freshness_schema_rules.py`.
+  `test_volume_freshness_schema_rules.py`, `test_threshold_rules.py`,
+  `test_rule_thresholds_models.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.
