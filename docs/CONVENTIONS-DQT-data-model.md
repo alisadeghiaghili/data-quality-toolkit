@@ -506,8 +506,14 @@ with `DQT-05`:
   which is what `revert` replays. The design note for the run reference —
   nullable with `ON DELETE SET NULL`, not `NOT NULL`, because an audit record
   must outlive the retention window of the run that triggered it — is
-  implemented exactly as specified, on `cleansing_plans.run_id`. Tests:
+  implemented exactly as specified, on `cleansing_plans.run_id`. The
+  quarantine operation (added 2026-12-14, parity Phase 1.7a) reuses the same
+  shapes with no storage change: `before_value` is the whole moved row (as
+  deduplicate's is), `after_value` is the evidence dict (destination, schema,
+  reason) — so a revert replays from the log and works even if the
+  destination table was altered since. Tests:
   `tests/unit/sql/test_deduplicate_plan_apply.py`,
+  `tests/unit/sql/test_quarantine_plan_apply.py`,
   `tests/integration/test_cleansing_roundtrip.py` (apply/undo checksum),
   `tests/integration/test_cleansing_revert.py`.
 

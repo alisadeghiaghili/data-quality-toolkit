@@ -804,6 +804,51 @@ The older `apply_cleansing()` is deprecated. It returns its audit log instead
 of persisting it, so dropping the return value loses the before-values
 permanently. Use the three-step cycle.
 
+### Quarantine — move invalid rows instead of deleting them
+
+The fourth operation (added 2026-12-14) is the middle path for "what do I do
+with the invalid rows?": instead of deleting them, **move** them to a
+quarantine table you own, each carrying its reason — reversibly, through the
+same plan/apply/revert cycle:
+
+```python
+from dqt.sql.cleansing import CleansingConfig, quarantine_ddl, cleanse_plan
+
+config = CleansingConfig(
+    table_name="orders",
+    column_name=None,
+    operation="quarantine",
+    params={
+        "rule": {"expression": "NOT NULL", "column": "email"},
+        "reason": "email must be present",   # required: evidence, not mystery
+    },
+)
+```
+
+Three things to know:
+
+- **DQT performs no DDL.** You create the destination — `quarantine_ddl()`
+  generates the exact statements (the engine's type-exact copy of the source
+  plus the three evidence columns: `dqt_quarantine_reason`,
+  `dqt_quarantined_at`, `dqt_plan_id`). Plan-time validation checks the
+  destination exists and carries the right columns, and a missing one fails
+  with the generated DDL in the error — one paste from fixed.
+- **The move is atomic** (INSERT + DELETE in the apply transaction), and
+  `revert()` puts every row back — NULLs included — and empties the
+  destination. The log is the source of truth, so a revert works even if the
+  destination was altered since.
+- **v1 covers `NOT NULL`, `RANGE` and `CONDITIONAL_NOT_NULL`** — the
+  expressions whose violating rows are a single portable WHERE clause. The
+  target table needs a primary key (the destination copy carries columns,
+  not a physical locator). UNIQUE/REFERENCE/REGEX and the table-level
+  expressions need row-extraction design of their own — parity 1.7b, by
+  decision.
+
+The timestamp on a quarantined row is an ISO-8601 *string* on every engine
+(it sorts, it is unambiguous across engines, and it binds without a
+driver-specific datetime adapter); the plan's `applied_at` in the store stays
+the authoritative moment.
+
 ---
 
 ## 9. Troubleshooting

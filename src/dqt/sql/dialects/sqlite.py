@@ -499,6 +499,39 @@ class SqliteDialect:
             return statement
         return f"{statement} LIMIT {limit}"
 
+    def quarantine_table_ddl(
+        self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
+    ) -> tuple[str, ...]:
+        """Create the destination as a type-exact copy, then add evidence.
+
+        SQLite's ``CREATE TABLE AS SELECT`` keeps the source's declared
+        types and affinitities (it does not copy constraints — which is
+        what a destination wants: no primary key of its own), and its
+        ``ALTER TABLE ADD COLUMN`` takes the ``COLUMN`` keyword like
+        PostgreSQL's. The evidence columns are TEXT: an ISO-8601 string
+        timestamp sorts, is unambiguous across engines, and binds without
+        a driver-specific datetime adapter.
+
+        Args:
+            source_ref: The already-qualified source table.
+            dest_ref: The already-qualified destination table.
+            evidence_columns: The evidence column names, in order.
+
+        Returns:
+            The CTAS statement, then one ALTER per evidence column.
+
+        Example:
+            statements = SqliteDialect().quarantine_table_ddl('"s"', '"d"', ["a"])
+            assert statements[0].startswith("CREATE TABLE")
+        """
+        return (
+            f"CREATE TABLE {dest_ref} AS SELECT * FROM {source_ref} WHERE 1=0",
+            *(
+                f"ALTER TABLE {dest_ref} ADD COLUMN {self.quote_identifier(name)} TEXT"
+                for name in evidence_columns
+            ),
+        )
+
     def sampled_table_expression(
         self,
         qualified_table: str,

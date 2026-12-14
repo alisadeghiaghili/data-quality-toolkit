@@ -29,8 +29,17 @@ from typing import Any
 import pytest
 
 from dqt.common.models import ConnectionConfig
-from dqt.sql._connect import get_connection
-from dqt.sql.cleansing import CleansingConfig, cleanse_apply, cleanse_plan, revert
+from dqt.sql._connect import get_connection, get_dialect_for
+from dqt.sql.cleansing import (
+    QUARANTINE_AT_COLUMN,
+    QUARANTINE_PLAN_COLUMN,
+    QUARANTINE_REASON_COLUMN,
+    CleansingConfig,
+    cleanse_apply,
+    cleanse_plan,
+    revert,
+)
+from dqt.sql.schema_discovery import discover_schema
 
 #: SQL Server leads, per the reordered ladder in the roadmap.
 ENGINES: tuple[tuple[str, str], ...] = (
@@ -411,3 +420,164 @@ class TestDeduplicateRoundTrips:
             (3, "e@f.com", "Shiraz"),
             (4, None, "Shiraz"),
         ]
+
+
+@pytest.fixture(params=[engine for engine, _ in ENGINES])
+def quarantine_tables(request: pytest.FixtureRequest) -> Iterator[tuple[str, str, str]]:
+    """Create a seeded source table and its generated quarantine destination.
+
+    The destination is created by the dialect's own ``quarantine_table_ddl``
+    — the type-exact copy plus the evidence ALTERs — so the live engines
+    exercise the generator in their own syntax: T-SQL's ``SELECT INTO``
+    (whose catalogue reports ``nvarchar`` without a length, which a
+    hand-written CREATE could not survive) and PostgreSQL's CTAS.
+
+    Four rows, two with a NULL email: the NOT NULL quarantine has exactly
+    two rows to move, hand-counted from the INSERTs below.
+
+    Args:
+        request: Supplies the engine name.
+
+    Yields:
+        ``(engine, source_table, destination_table)``.
+
+    Example:
+        def test_something(quarantine_tables):
+            engine, source, destination = quarantine_tables
+    """
+    engine = str(request.param)
+    _dsn(engine)
+
+    source = f"dqt_qt_{uuid.uuid4().hex[:8]}"
+    destination = f"{source}_quarantined"
+    text_type = "NVARCHAR(200)" if engine == "sqlserver" else "VARCHAR(200)"
+    _execute(
+        engine,
+        f"CREATE TABLE {source} (id INTEGER PRIMARY KEY, email {text_type}, city {text_type})",
+        f"INSERT INTO {source} (id, email, city) VALUES (1, 'a@b.com', 'Tehran')",
+        f"INSERT INTO {source} (id, email, city) VALUES (2, NULL, 'Tehran')",
+        f"INSERT INTO {source} (id, email, city) VALUES (3, 'c@d.com', 'Shiraz')",
+        f"INSERT INTO {source} (id, email, city) VALUES (4, NULL, 'Shiraz')",
+    )
+
+    config = _writable(engine)
+    dialect = get_dialect_for(config)
+    discovered = next(t for t in discover_schema(config) if t.table_name == source)
+    source_ref = dialect.qualified_identifier(discovered.schema_name, source)
+    dest_ref = dialect.qualified_identifier(discovered.schema_name, destination)
+    _execute(
+        engine,
+        *dialect.quarantine_table_ddl(
+            source_ref,
+            dest_ref,
+            (QUARANTINE_REASON_COLUMN, QUARANTINE_AT_COLUMN, QUARANTINE_PLAN_COLUMN),
+        ),
+    )
+
+    yield engine, source, destination
+
+    _execute(engine, f"DROP TABLE {destination}", f"DROP TABLE {source}")
+
+
+class TestQuarantineRoundTrip:
+    """The move and its undo, on the production engines (Phase 1.7a).
+
+    The Q3 middle path has to be reversible on the engines where the data
+    actually lives: a row moved to quarantine comes back with every column
+    (NULLs included), the destination empties, and planning touched nothing.
+    """
+
+    def _config(self, table: str) -> CleansingConfig:
+        """A NOT NULL quarantine over the source's email column.
+
+        Args:
+            table: The source table name.
+
+        Returns:
+            The cleansing config.
+
+        Example:
+            config = self._config("dqt_qt_ab12cd34")
+        """
+        return CleansingConfig(
+            table_name=table,
+            column_name=None,
+            operation="quarantine",
+            params={
+                "rule": {"expression": "NOT NULL", "column": "email"},
+                "reason": "email must be present",
+            },
+        )
+
+    def test_apply_moves_the_rows_with_their_evidence(
+        self, quarantine_tables: tuple[str, str, str]
+    ) -> None:
+        engine, source, destination = quarantine_tables
+        config = _writable(engine)
+        store = _MemoryStore()
+
+        plan = cleanse_plan(config, [self._config(source)], store=store)
+        assert sorted(entry.row_key["id"] for entry in plan.changes) == [2, 4]
+
+        cleanse_apply(plan.plan_id, config, store=store)
+
+        connection = get_connection(config)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(f"SELECT id FROM {source} ORDER BY id")
+            left = [int(row[0]) for row in cursor.fetchall()]
+            cursor.execute(
+                f"SELECT id, {QUARANTINE_REASON_COLUMN}, {QUARANTINE_AT_COLUMN}, "
+                f"{QUARANTINE_PLAN_COLUMN} FROM {destination} ORDER BY id"
+            )
+            moved = [tuple(row) for row in cursor.fetchall()]
+        finally:
+            connection.close()
+
+        assert left == [1, 3]
+        assert [row[0] for row in moved] == [2, 4]
+        for row in moved:
+            assert row[1] == "email must be present"
+            assert row[2], "the ISO-8601 timestamp, written at apply time"
+            assert row[3] == plan.plan_id
+
+    def test_revert_restores_every_row_and_empties_the_destination(
+        self, quarantine_tables: tuple[str, str, str]
+    ) -> None:
+        engine, source, destination = quarantine_tables
+        config = _writable(engine)
+        store = _MemoryStore()
+        before = _fingerprint(engine, source)
+
+        plan = cleanse_plan(config, [self._config(source)], store=store)
+        cleanse_apply(plan.plan_id, config, store=store)
+        revert(plan.plan_id, config, store=store)
+
+        assert _fingerprint(engine, source) == before, (
+            "the rows came back different — a moved row is a deleted row for "
+            "undo purposes, and the log must restore every column of it"
+        )
+        connection = get_connection(config)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(f"SELECT COUNT(*) FROM {destination}")
+            assert int(cursor.fetchone()[0]) == 0
+        finally:
+            connection.close()
+
+    def test_planning_writes_nothing(self, quarantine_tables: tuple[str, str, str]) -> None:
+        engine, source, destination = quarantine_tables
+        config = _writable(engine)
+        store = _MemoryStore()
+        before = _fingerprint(engine, source)
+
+        cleanse_plan(config, [self._config(source)], store=store)
+
+        assert _fingerprint(engine, source) == before
+        connection = get_connection(config)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(f"SELECT COUNT(*) FROM {destination}")
+            assert int(cursor.fetchone()[0]) == 0
+        finally:
+            connection.close()

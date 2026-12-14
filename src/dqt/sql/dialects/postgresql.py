@@ -422,6 +422,42 @@ class PostgresqlDialect:
             return statement
         return f"{statement} LIMIT {limit}"
 
+    def quarantine_table_ddl(
+        self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
+    ) -> tuple[str, ...]:
+        """Create the destination as a type-exact copy, then add evidence.
+
+        PostgreSQL's ``CREATE TABLE AS SELECT`` copies every column's type
+        with its modifiers (a ``varchar(200)`` stays one) but not its
+        constraints — which is what a destination wants: no primary key of
+        its own. ``ALTER TABLE ADD COLUMN`` is PostgreSQL's syntax, and the
+        evidence columns are TEXT: an ISO-8601 string timestamp sorts, is
+        unambiguous across engines, and binds through every driver without
+        a driver-specific datetime adapter — the log's ``applied_at`` stays
+        the authoritative moment.
+
+        Args:
+            source_ref: The already-qualified source table.
+            dest_ref: The already-qualified destination table.
+            evidence_columns: The evidence column names, in order.
+
+        Returns:
+            The CTAS statement, then one ALTER per evidence column.
+
+        Example:
+            statements = PostgresqlDialect().quarantine_table_ddl(
+                '"s"', '"d"', ["a"]
+            )
+            assert statements[0].startswith("CREATE TABLE")
+        """
+        return (
+            f"CREATE TABLE {dest_ref} AS SELECT * FROM {source_ref} WHERE 1=0",
+            *(
+                f"ALTER TABLE {dest_ref} ADD COLUMN {self.quote_identifier(name)} TEXT"
+                for name in evidence_columns
+            ),
+        )
+
     def sampled_table_expression(
         self,
         qualified_table: str,
