@@ -4,7 +4,7 @@ Entry point for the **`dqt` (SQL Data Quality Toolkit)** documentation. Read thi
 page before any other document in this set.
 
 **Repository:** `alisadeghiaghili/data-quality-toolkit` · **Package:** `dqt` ·
-**Version:** 1.11.0 (released; see `CHANGELOG.md`)
+**Version:** 1.12.0 (released; see `CHANGELOG.md`)
 
 DQT is one of four repositories in the Aghili data ecosystem (`missingly`,
 `py-distfit-pro`, `distfitr`, `data-quality-toolkit`). It is governed by that
@@ -95,7 +95,7 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 > of it. §3.4 records what the previous version of this section got wrong, and
 > why that direction of error is the dangerous one.
 
-**Version 1.11.0.** 1729 tests collected; 1665 passing, 64 skipped. Every skip
+**Version 1.12.0.** 1777 tests collected; 1713 passing, 64 skipped. Every skip
 is environment-conditional — no `DQT_POSTGRES_TEST_DSN` or
 `DQT_SQLSERVER_TEST_DSN`, or an optional extra that is not installed — and each
 carries its reason in the skip message.
