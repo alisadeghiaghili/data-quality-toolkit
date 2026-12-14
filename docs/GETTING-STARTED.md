@@ -526,8 +526,9 @@ seven?". Opt a rule in with `sample_rows`:
 When the check fails, the engine runs one more bounded read —
 `SELECT * … WHERE <the violation> LIMIT 5`, through the dialect's own
 limit syntax — and attaches the rows to the issue's evidence. They flow
-into the run store, the JSON export (`--json-out`), and the report's
-issues section without anything else knowing about them.
+into the run store, the JSON export (`--json-out`), the HTML report's
+issues section and the PDF report's sample blocks without anything else
+knowing about them.
 
 Three things to know. **Opt-in, per rule**: without the flag the evidence
 is exactly what it was — evidence growth is the rule author's decision, not
@@ -537,11 +538,19 @@ promised. **Matching**: the sample predicate mirrors the aggregate's — a
 filtered rule samples from its subset, and RANGE's samples exclude NULLs
 because its count does.
 
-v1 covers the expressions whose violating rows are a single portable WHERE
-clause (`NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL`); UNIQUE, REFERENCE and
-REGEX need row-extraction design of their own and are refused by name
-rather than silently skipping the samples. A failing sample read fails the
-check like any other query — a diagnostic extra is not a silent second
+Six expressions are covered: the three whose violating rows are a single
+portable WHERE clause (`NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL`), and
+the three that needed an extraction shape of their own (`UNIQUE`,
+`REFERENCE`, `REGEX`, added 2026-12-14, parity 1.6c). UNIQUE's sample is a
+window over the duplicate groups keeping rank > 1 — exactly the count's
+"extra" rows, one arbitrary member of each group staying behind.
+REFERENCE samples through the violation condition the fragment was built
+with, so sample and count cannot drift. REGEX samples through the
+dialect's own match predicate — the same function the aggregate's CASE
+wraps, asked twice with the same inputs. The table-level expressions are
+refused by name: their verdicts are about a table, not rows. A failing
+sample read fails the check like any other query — a diagnostic extra is
+not a silent second
 verdict.
 
 ### Let DQT draft the first pass

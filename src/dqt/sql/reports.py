@@ -331,6 +331,44 @@ def _pdf_font_path() -> Path:
     return target
 
 
+def _pdf_sample_sections(
+    result: PipelineResult,
+) -> list[tuple[str, list[str], list[dict[str, Any]]]]:
+    """The sample blocks a PDF report renders, decided once.
+
+    Which issues carry samples (the ones whose rule opted in and failed),
+    what each block is called (the rule, or the table when the rule is
+    unnamed, plus the issue's location), and which columns the block shows
+    (the sample rows' own keys — the evidence decides, the renderer does
+    not). Extracted from :func:`generate_pdf_report` so the decision is
+    testable without reading glyph ids back out of a compressed PDF stream:
+    an embedded Unicode font writes text as glyph indices, and a test that
+    greps the bytes would be testing the font, not the feature.
+
+    Args:
+        result: The completed run.
+
+    Returns:
+        One ``(heading, columns, rows)`` triple per issue carrying
+        ``sample_rows``; empty for a run whose rules never opted in.
+
+    Example:
+        sections = _pdf_sample_sections(result)
+        assert all(heading.startswith("Sample rows") for heading, _, _ in sections)
+    """
+    sections: list[tuple[str, list[str], list[dict[str, Any]]]] = []
+    for issue in result.issues:
+        evidence = issue.evidence if isinstance(issue.evidence, dict) else {}
+        samples = evidence.get("sample_rows")
+        if not isinstance(samples, list) or not samples:
+            continue
+        columns = [str(name) for name in samples[0]]
+        label = issue.rule_name or issue.table_name or "issue"
+        where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
+        sections.append((f"Sample rows — {label}{where}", columns, list(samples)))
+    return sections
+
+
 def generate_pdf_report(
     result: PipelineResult,
     output_path: Path | str | None = None,
@@ -429,6 +467,22 @@ def generate_pdf_report(
                 for issue in result.issues
             ],
             widths=(22, 34, 30, 38, 150),
+        )
+
+    # Sample failing rows (Phase 1.6c): the evidence's sample_rows, rendered
+    # under the issues table — the PDF companion to the HTML report's sample
+    # blocks. Which issues carry samples, and what each block says, is
+    # decided in _pdf_sample_sections so the decision is testable without
+    # reading glyph ids back out of a compressed stream.
+    for label, columns, rows in _pdf_sample_sections(result):
+        document.ln(3)
+        document.set_font_size(10)
+        document.cell(text=label, new_x="LMARGIN", new_y="NEXT")
+        document.set_font_size(9)
+        _pdf_table(
+            document,
+            ["#"] + columns,
+            [[index + 1] + [row.get(name) for name in columns] for index, row in enumerate(rows)],
         )
 
     destination.parent.mkdir(parents=True, exist_ok=True)

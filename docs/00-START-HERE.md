@@ -128,9 +128,13 @@ without one.
   rows, it does not write SQL; v1: the four column-level count-based
   expressions, refused by name elsewhere. `params.sample_rows` (added
   2026-12-14, parity Phase 1.6b) opts a rule into carrying up to five
-  failing rows in its evidence — flowing to the store, the JSON export
-  and the report; v1: NOT NULL / RANGE / CONDITIONAL_NOT_NULL, refused
-  by name elsewhere. Held by `test_rules.py`,
+  failing rows in its evidence — flowing to the store, the JSON export,
+  the HTML report's issues section and the PDF's sample blocks; covers
+  NOT NULL / RANGE / CONDITIONAL_NOT_NULL / UNIQUE / REFERENCE / REGEX
+  (1.6c, same day: UNIQUE's window keeps exactly the count's "extra"
+  rows; REFERENCE samples through the fragment's own condition; REGEX
+  through the dialect's predicate), table-level expressions refused by
+  name. Held by `test_rules.py`,
   `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`,
   `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
   `test_threshold_rules.py`, `test_rule_thresholds_models.py`,

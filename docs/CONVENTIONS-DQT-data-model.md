@@ -175,16 +175,22 @@ that is the discriminator between the two sources.
 on the issue without re-querying: counts, and sample values where they are not
 sensitive. Never put credentials, DSNs, or full row dumps in it.
 
-The one bounded exception, added 2026-12-14 (parity Phase 1.6b): a rule that
-opts in with `params.sample_rows: true` carries `evidence["sample_rows"]` —
-at most five rows of the failing subset, an arbitrary bounded page (no
-ordering claimed), from the expressions whose violating rows are a single
-portable WHERE clause (NOT NULL, RANGE, CONDITIONAL_NOT_NULL). It is a
-decision the rule author makes per rule, not a default: without the opt-in
-the evidence is exactly what it was, and the bound is five rows per issue —
-an issue is per target, so the growth is bounded by targets × five. The
-rows flow to the run store, the JSON export and the HTML report through the
-evidence itself; no consumer knows what a sample is.
+The one bounded exception, added 2026-12-14 (parity Phase 1.6b, extended
+the same day by 1.6c): a rule that opts in with `params.sample_rows: true`
+carries `evidence["sample_rows"]` — at most five rows of the failing
+subset, an arbitrary bounded page (no ordering claimed), from the six
+expressions whose violating rows the engine can name: NOT NULL, RANGE and
+CONDITIONAL_NOT_NULL via a single portable WHERE clause; UNIQUE,
+REFERENCE and REGEX via an extraction shape that mirrors their own count
+(a window rank keeping exactly the count's "extra" rows, the reference
+fragment's violation condition, the dialect's match predicate). The
+table-level expressions are refused by name — their verdicts are about a
+table, not rows. It is a decision the rule author makes per rule, not a
+default: without the opt-in the evidence is exactly what it was, and the
+bound is five rows per issue — an issue is per target, so the growth is
+bounded by targets × five. The rows flow to the run store, the JSON export
+and the HTML and PDF reports through the evidence itself; no consumer
+knows what a sample is.
 
 ### 2.4 `SchemaResult` / `TableResult` / `ColumnResult`
 

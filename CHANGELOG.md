@@ -13,8 +13,58 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A filtered `RANGE`/`REGEX` rule could report a false clean bill — the
+  filter's bind went to the expression's first placeholder.** Found
+  2026-12-14 while building the 1.6c sample extraction, when a filtered
+  REGEX rule reported zero violations on a subset with four. The engine
+  passed the filter's binds *ahead of* the expression's, but the statement
+  text places the SELECT list (the expression's placeholders) before the
+  FROM (the derived table's filter placeholder) — so the filter value was
+  bound to the range's first bound (or the regex pattern's slot), and the
+  subset predicate to a bound meant for a range edge: the filtered
+  population came out empty or wrong, and zero violations passed. The
+  retry path did not save it — a check run alone carries the same wrong
+  order. The fix: a compiled check's `binds` now carries the expression's
+  values only; the filter's value lives in a new `filter_binds` field that
+  is part of the grouping key (identical filter text with different values
+  is identical SQL with different populations — one placeholder holds one
+  value), appended after the expression binds in the group statement,
+  matching the text order. The same root cause also quietly broke the 1.5b
+  sharing promise: two rules with one filter produced a bind-count
+  mismatch in the group statement, the retry path ran them alone, and
+  "identical filters share the scan" was false in cost though the verdicts
+  stayed right — now measured true. Red→green: four new tests in
+  `test_rule_filter.py` (hand-counted filtered RANGE/REGEX verdicts, the
+  same-filter scan count via `CountingConnection`, the different-filter
+  guard) failed before the fix and pass after.
+
 ### Added
 
+- **Samples for `UNIQUE`, `REFERENCE` and `REGEX` — Phase 1.6c, and the
+  PDF report renders samples.** `params.sample_rows` now covers the six
+  expressions whose violating rows the engine can name. UNIQUE's sample is
+  a window over the duplicate groups keeping rank > 1 — exactly the
+  count's "extra" rows in size, one arbitrary member of each group staying
+  behind (no ordering is claimed anywhere in the sample contract); NULLs
+  are excluded because the count's `COUNT(col)` never saw them; with
+  `approximate` the count is an estimate and the sample is always real
+  rows. REFERENCE samples through `violation_condition` — a new field the
+  reference fragment carries, built next to the aggregate so sample and
+  count cannot drift — over the fragment's own join, projecting explicit
+  columns so the reference value column never rides into the evidence.
+  REGEX samples through the dialect's own `regex_not_matching_predicate`,
+  the same pure function the aggregate's CASE wraps. The table-level
+  expressions are refused by name: their verdicts are about a table, not
+  rows. The PDF report gains sample blocks under the issues table (the
+  decision extracted into `_pdf_sample_sections` — an embedded Unicode
+  font writes glyph ids, so a byte-grep test would test the font, not the
+  feature). Tests: `test_sample_rows.py` grows to 27 — the extraction
+  shapes hand-counted from a new seed (per-group counts that survive the
+  unordered page), the reference table's NULL row proving the membership
+  predicate stays defined, threshold suppression carrying no sample, the
+  PDF sections + size delta, and the CLI export end-to-end.
 - **Semantic rule-file validation — Phase 1.5d.** The engine refuses a rule
   whose parameters cannot describe a runnable check, and refuses an
   unsupported key by name; what no layer saw until now was the rule file
