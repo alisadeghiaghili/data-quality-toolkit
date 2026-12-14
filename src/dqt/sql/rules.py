@@ -84,7 +84,7 @@ import math
 import re
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -95,6 +95,7 @@ from dqt.common.models import (
     IssueSeverity,
     RuleConfig,
     RuleRunResult,
+    RuleThresholds,
 )
 from dqt.exceptions import RuleEvaluationError
 from dqt.sql._connect import get_connection, get_dialect_for
@@ -558,6 +559,155 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
     return float(value)
 
 
+#: The expressions whose verdict is a count of violations — the only ones a
+#: thresholds ladder applies to. The rest have their own knob (FRESHNESS:
+#: max_age; ROW_COUNT: min/max; the reconciliation pair: tolerance) or
+#: produce no count at all (SCHEMA_MATCH compares shapes).
+COUNT_BASED_EXPRESSIONS = frozenset(
+    {
+        "NOT NULL",
+        "UNIQUE",
+        "RANGE",
+        "REGEX",
+        "REFERENCE",
+        "UNIQUE_TOGETHER",
+        "FOREIGN_KEY",
+        "CONDITIONAL_NOT_NULL",
+    }
+)
+
+#: The table-level members of the set above. Their aggregates do not compute
+#: the table's row count, so percent thresholds have no denominator here.
+_TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
+    {"UNIQUE_TOGETHER", "FOREIGN_KEY", "CONDITIONAL_NOT_NULL"}
+)
+
+
+def _threshold_tier(count: int, total_rows: int, thresholds: RuleThresholds) -> str | None:
+    """Which tier a violation count reaches, or None.
+
+    ``"fail"`` when the fail bound is reached, ``"warn"`` when only the warn
+    bound is, ``None`` when neither — and always ``None`` at zero
+    violations, whatever the bounds say: a ladder cannot invent a finding
+    out of clean data. Bounds are inclusive. Percent bounds resolve against
+    *total_rows*, the population the check actually evaluates — the total
+    row count, or the non-NULL checked count for REFERENCE; a zero
+    population makes the count zero, which the zero rule already handles.
+
+    Args:
+        count: The rule's violation count.
+        total_rows: The population the percent bounds are of.
+        thresholds: The validated ladder.
+
+    Returns:
+        ``"fail"``, ``"warn"``, or ``None``.
+
+    Example:
+        assert _threshold_tier(5, 10, RuleThresholds(fail_at=3)) == "fail"
+    """
+    if count == 0:
+        return None
+
+    def effective(count_bound: float | None, percent_bound: float | None) -> float | None:
+        if count_bound is not None:
+            return float(count_bound)
+        if percent_bound is not None and total_rows > 0:
+            return percent_bound * total_rows / 100.0
+        return None
+
+    fail_bound = effective(thresholds.fail_at, thresholds.fail_percent_at)
+    warn_bound = effective(thresholds.warn_at, thresholds.warn_percent_at)
+    if fail_bound is not None and count >= fail_bound:
+        return "fail"
+    if warn_bound is not None and count >= warn_bound:
+        return "warn"
+    return None
+
+
+def _describe_bound(count_bound: float | None, percent_bound: float | None) -> str:
+    """Render one tier's bound for the issue message.
+
+    Args:
+        count_bound: The tier's count bound, or None.
+        percent_bound: The tier's percent bound, or None.
+
+    Returns:
+        The bound as written (``"10"``, ``"0.5%"``), or ``"-"`` when the
+        tier has no bound.
+
+    Example:
+        assert _describe_bound(10, None) == "10"
+        assert _describe_bound(None, 0.5) == "0.5%"
+    """
+    if count_bound is not None:
+        return f"{count_bound:g}"
+    if percent_bound is not None:
+        return f"{percent_bound:g}%"
+    return "-"
+
+
+def _apply_thresholds(
+    issues: list[DQIssue],
+    *,
+    count: int,
+    total_rows: int,
+    thresholds: RuleThresholds | None,
+    base_severity: IssueSeverity,
+) -> list[DQIssue]:
+    """Apply a rule's threshold ladder to its issues.
+
+    No thresholds (the default) returns the issues untouched — every rule
+    written before the ladder exists behaves exactly as before. With
+    thresholds, zero violations produce nothing, reaching the fail bound
+    keeps the rule's severity, and reaching only the warn bound reports at
+    ``"warning"`` — the warn tier's severity is warning by definition,
+    whatever the rule says. Each surviving issue gains a threshold
+    annotation in its message and a ``threshold_tier`` key in its evidence,
+    so a reader of the report can tell which rung of the ladder fired.
+
+    Args:
+        issues: The issues the decode produced (empty when the count is
+            zero).
+        count: The rule's violation count.
+        total_rows: The population the percent bounds are of.
+        thresholds: The validated ladder, or None.
+        base_severity: The rule's severity — the fail tier's severity.
+
+    Returns:
+        The final issues: possibly empty (below both bounds), possibly
+        re-tiered.
+
+    Example:
+        kept = _apply_thresholds(
+            [issue],
+            count=3,
+            total_rows=10,
+            thresholds=RuleThresholds(fail_at=10),
+            base_severity="error",
+        )
+    """
+    if not issues or thresholds is None:
+        return issues
+    tier = _threshold_tier(count, total_rows, thresholds)
+    if tier is None:
+        return []
+    severity: IssueSeverity = "warning" if tier == "warn" else base_severity
+    suffix = (
+        f" Thresholds: {tier} tier (count {count}; "
+        f"warn {_describe_bound(thresholds.warn_at, thresholds.warn_percent_at)}, "
+        f"fail {_describe_bound(thresholds.fail_at, thresholds.fail_percent_at)})."
+    )
+    return [
+        replace(
+            issue,
+            severity=severity,
+            message=issue.message + suffix,
+            evidence={**issue.evidence, "threshold_tier": tier},
+        )
+        for issue in issues
+    ]
+
+
 def _compile_table_check(
     run_id: str,
     rule: RuleConfig,
@@ -593,6 +743,24 @@ def _compile_table_check(
     """
     qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
 
+    # The table-level aggregates do not compute the table's row count, so a
+    # percent threshold has no denominator here. Count thresholds need no
+    # denominator and are fine.
+    if (
+        rule.thresholds is not None
+        and expression in _TABLE_LEVEL_COUNT_EXPRESSIONS
+        and (
+            rule.thresholds.warn_percent_at is not None
+            or rule.thresholds.fail_percent_at is not None
+        )
+    ):
+        raise RuleEvaluationError(
+            f"{expression} does not compute the table's row count, so a percent "
+            "threshold has no denominator here. Use count bounds (warn_at/fail_at), "
+            "or a column-level expression (NOT NULL, UNIQUE, RANGE, REGEX, "
+            "REFERENCE), whose aggregates include the row count."
+        )
+
     if expression == "UNIQUE_TOGETHER":
         columns = _require_columns(rule, "columns", table)
         expressions, binds = _fragment_unique_together(qualified_table, columns, dialect)
@@ -602,19 +770,27 @@ def _compile_table_check(
             duplicated = int(values[0])
             if duplicated == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    None,
-                    message=(
-                        f"({combination}) is not unique in '{table.table_name}': "
-                        f"{duplicated} combination(s) appear more than once."
-                    ),
-                    evidence={"columns": list(columns), "duplicated_combinations": duplicated},
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                None,
+                message=(
+                    f"({combination}) is not unique in '{table.table_name}': "
+                    f"{duplicated} combination(s) appear more than once."
+                ),
+                evidence={"columns": list(columns), "duplicated_combinations": duplicated},
+            )
+            return _apply_thresholds(
+                [issue],
+                # total_rows 0: this aggregate has no row count, and percent
+                # thresholds were refused at compile time — the 0 is the
+                # honest "no denominator", never used.
+                count=duplicated,
+                total_rows=0,
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         return _CompiledCheck(
             rule_index, table, None, qualified_table, expressions, binds, decode_unique_together
@@ -644,23 +820,28 @@ def _compile_table_check(
             orphans = int(values[0])
             if orphans == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    None,
-                    message=(
-                        f"{orphans} row(s) in '{table.table_name}' reference a "
-                        f"'{parent_name}' row that does not exist ({child} -> {parent})."
-                    ),
-                    evidence={
-                        "orphan_rows": orphans,
-                        "columns": list(columns),
-                        "references": parent,
-                    },
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                None,
+                message=(
+                    f"{orphans} row(s) in '{table.table_name}' reference a "
+                    f"'{parent_name}' row that does not exist ({child} -> {parent})."
+                ),
+                evidence={
+                    "orphan_rows": orphans,
+                    "columns": list(columns),
+                    "references": parent,
+                },
+            )
+            return _apply_thresholds(
+                [issue],
+                count=orphans,
+                total_rows=0,  # no row count in this aggregate; percents refused
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         return _CompiledCheck(
             rule_index, table, None, qualified_table, expressions, binds, decode_foreign_key
@@ -691,23 +872,28 @@ def _compile_table_check(
         breaches = int(values[0] or 0)
         if breaches == 0:
             return []
-        return [
-            _issue(
-                run_id,
-                rule,
-                table,
-                None,
-                message=(
-                    f"{breaches} row(s) in '{table.table_name}' have "
-                    f"{when_column[0]} = {expected!r} but no {then_column[0]}."
-                ),
-                evidence={
-                    "breach_count": breaches,
-                    "when_column": when_column[0],
-                    "then_column": then_column[0],
-                },
-            )
-        ]
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"{breaches} row(s) in '{table.table_name}' have "
+                f"{when_column[0]} = {expected!r} but no {then_column[0]}."
+            ),
+            evidence={
+                "breach_count": breaches,
+                "when_column": when_column[0],
+                "then_column": then_column[0],
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=breaches,
+            total_rows=0,  # no row count in this aggregate; percents refused
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
 
     return _CompiledCheck(
         rule_index, table, None, qualified_table, expressions, binds, decode_conditional
@@ -1545,6 +1731,18 @@ def _compile_check(
     qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
     expression = rule.expression.strip().upper()
 
+    # A thresholds ladder tiers a violation count; an expression that produces
+    # no count has nothing to ladder. Silently ignoring the key would repeat
+    # NEW-Q, so it is refused by name — and every non-count expression has
+    # its own knob, which the message points at.
+    if rule.thresholds is not None and expression not in COUNT_BASED_EXPRESSIONS:
+        raise RuleEvaluationError(
+            f"{expression} does not take thresholds: it produces no violation count "
+            "to ladder. Its own knob is the threshold — FRESHNESS takes max_age + "
+            "unit, ROW_COUNT takes min/max, SCHEMA_MATCH compares shapes, and "
+            "ROW_COUNT_MATCH/AGGREGATE_MATCH take tolerance/tolerance_percent."
+        )
+
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
     if expression in TABLE_LEVEL_EXPRESSIONS:
@@ -1571,19 +1769,24 @@ def _compile_check(
             total, null_count = int(values[0]), int(values[1])
             if null_count == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column_name,
-                    message=(
-                        f"Column '{column_name}' in '{table.table_name}' has "
-                        f"{null_count} NULL value(s) out of {total} total rows."
-                    ),
-                    evidence={"null_count": null_count, "total_rows": total},
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{null_count} NULL value(s) out of {total} total rows."
+                ),
+                evidence={"null_count": null_count, "total_rows": total},
+            )
+            return _apply_thresholds(
+                [issue],
+                count=null_count,
+                total_rows=total,
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         return _CompiledCheck(
             rule_index, table, column_name, qualified_table, expressions, binds, decode_not_null
@@ -1600,26 +1803,31 @@ def _compile_check(
             total, duplicate_extra = int(values[0]), int(values[1] or 0)
             if duplicate_extra == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column_name,
-                    message=(
-                        f"Column '{column_name}' in '{table.table_name}' has "
-                        f"{duplicate_extra} extra duplicate value(s) "
-                        "(violates uniqueness)."
-                    ),
-                    evidence={
-                        "duplicate_extra_rows": duplicate_extra,
-                        "total_rows": total,
-                        # Present whether or not the caller asked, so a reader
-                        # never has to guess which kind of number this is.
-                        "approximate": used_approximation,
-                    },
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{duplicate_extra} extra duplicate value(s) "
+                    "(violates uniqueness)."
+                ),
+                evidence={
+                    "duplicate_extra_rows": duplicate_extra,
+                    "total_rows": total,
+                    # Present whether or not the caller asked, so a reader
+                    # never has to guess which kind of number this is.
+                    "approximate": used_approximation,
+                },
+            )
+            return _apply_thresholds(
+                [issue],
+                count=duplicate_extra,
+                total_rows=total,
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         return _CompiledCheck(
             rule_index, table, column_name, qualified_table, expressions, binds, decode_unique
@@ -1634,25 +1842,30 @@ def _compile_check(
             total, out_of_range = int(values[0]), int(values[1] or 0)
             if out_of_range == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column_name,
-                    message=(
-                        f"Column '{column_name}' in '{table.table_name}' has "
-                        f"{out_of_range} value(s) outside range "
-                        f"[{min_val}, {max_val}] out of {total} total rows."
-                    ),
-                    evidence={
-                        "out_of_range_count": out_of_range,
-                        "total_rows": total,
-                        "min": min_val,
-                        "max": max_val,
-                    },
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{out_of_range} value(s) outside range "
+                    f"[{min_val}, {max_val}] out of {total} total rows."
+                ),
+                evidence={
+                    "out_of_range_count": out_of_range,
+                    "total_rows": total,
+                    "min": min_val,
+                    "max": max_val,
+                },
+            )
+            return _apply_thresholds(
+                [issue],
+                count=out_of_range,
+                total_rows=total,
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         return _CompiledCheck(
             rule_index, table, column_name, qualified_table, expressions, binds, decode_range
@@ -1668,24 +1881,29 @@ def _compile_check(
             total, non_matching = int(values[0]), int(values[1] or 0)
             if non_matching == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column_name,
-                    message=(
-                        f"Column '{column_name}' in '{table.table_name}' has "
-                        f"{non_matching} value(s) not matching pattern "
-                        f"'{pattern}' out of {total} total rows."
-                    ),
-                    evidence={
-                        "non_matching_count": non_matching,
-                        "total_rows": total,
-                        "pattern": pattern,
-                    },
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{non_matching} value(s) not matching pattern "
+                    f"'{pattern}' out of {total} total rows."
+                ),
+                evidence={
+                    "non_matching_count": non_matching,
+                    "total_rows": total,
+                    "pattern": pattern,
+                },
+            )
+            return _apply_thresholds(
+                [issue],
+                count=non_matching,
+                total_rows=total,
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         return _CompiledCheck(
             rule_index, table, column_name, qualified_table, expressions, binds, decode_regex
@@ -1707,27 +1925,35 @@ def _compile_check(
             checked_rows, unmatched = int(values[0]), int(values[1] or 0)
             if unmatched == 0:
                 return []
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column_name,
-                    message=(
-                        f"Column '{column_name}' in '{table.table_name}' has "
-                        f"{unmatched} value(s) absent from its reference set, "
-                        f"out of {checked_rows} non-NULL value(s) checked."
-                    ),
-                    evidence={
-                        "unmatched_count": unmatched,
-                        "checked_rows": checked_rows,
-                        # Present whether or not folding was asked for, so a
-                        # reader never has to guess whether two spellings of
-                        # one word were treated as one value.
-                        "normalized": normalized,
-                    },
-                )
-            ]
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{unmatched} value(s) absent from its reference set, "
+                    f"out of {checked_rows} non-NULL value(s) checked."
+                ),
+                evidence={
+                    "unmatched_count": unmatched,
+                    "checked_rows": checked_rows,
+                    # Present whether or not folding was asked for, so a
+                    # reader never has to guess whether two spellings of
+                    # one word were treated as one value.
+                    "normalized": normalized,
+                },
+            )
+            return _apply_thresholds(
+                [issue],
+                # REFERENCE's denominator is the non-NULL checked count, not
+                # the table's rows: NULLs are not checked, so they are not in
+                # the population a percent of means.
+                count=unmatched,
+                total_rows=checked_rows,
+                thresholds=rule.thresholds,
+                base_severity=rule.severity,
+            )
 
         # A joined check cannot share a query: the join changes which rows the
         # other aggregates would see. It pays its own scan, and says so.
@@ -1942,6 +2168,12 @@ def apply_rules(
     # Compile first, connect second. A rule whose parameters cannot describe a
     # check is a configuration mistake, and finding it costs no database work.
     for rule_index, rule in enumerate(rules):
+        if not rule.enabled:
+            # The summary below still names this rule, with zero targets: a
+            # disabled rule is a decision the rule file recorded, and the run
+            # report showing it did nothing is where that decision stays
+            # visible. Silence would repeat NEW-Q.
+            continue
         table_level = rule.expression.strip().upper() in TABLE_LEVEL_EXPRESSIONS
         for table in discovered_tables:
             # A table-scoped rule has one target per table, whatever the

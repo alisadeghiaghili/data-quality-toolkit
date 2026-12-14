@@ -15,6 +15,32 @@ Dates are the merge dates on `main`.
 
 ### Added
 
+- **Two-tier threshold ladders and rule suppression (`thresholds`,
+  `enabled`).** Phase 1.5a of the competitive parity roadmap: a rule no
+  longer has to fire on its first violation. `RuleConfig.thresholds`
+  (new `RuleThresholds` model) tiers a count-based rule's verdict —
+  reaching the fail bound reports at the rule's severity, reaching only
+  the warn bound reports at `"warning"`, zero violations always pass,
+  bounds are inclusive. Bounds are counts (`warn_at`/`fail_at`) or
+  percentages of the population the check evaluates
+  (`warn_percent_at`/`fail_percent_at`; for `REFERENCE` that population is
+  the non-NULL checked count). The ladder applies to the eight count-based
+  expressions, with count bounds only for the three table-level ones whose
+  aggregates compute no row count; expressions with their own knob
+  (FRESHNESS, ROW_COUNT, SCHEMA_MATCH, the reconciliation pair) refuse the
+  key by name instead of ignoring it. Malformed ladders — empty, two bounds
+  on one tier, boolean/negative bounds, inverted same-kind — are config
+  errors (exit 3) via pydantic, not runtime surprises. `RuleConfig.enabled`
+  skips a rule before any compile; the run summary still names it with
+  zero targets, because a disabled rule is a decision the rule file
+  recorded and silence would repeat NEW-Q. The CLI payoff, tested
+  end-to-end: a warn-tier finding passes a `--fail-on error` gate and
+  fails `--fail-on warning` (exit 2, the existing `WARNING_FINDINGS`
+  contract — the ladder feeds it, does not redefine it). Both keys are
+  frozen with dated comments in `test_config_schema_frozen.py`. Held by
+  `tests/unit/common/test_rule_thresholds_models.py` and
+  `tests/unit/sql/test_threshold_rules.py`.
+
 - **`dqt suggest-rules` — candidate rule generation from a profile.**
   Phase 1.4 of the competitive parity roadmap: the engine behind the new
   CLI subcommand reads what the single-pass profiler already measured and

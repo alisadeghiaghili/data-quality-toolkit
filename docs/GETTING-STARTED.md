@@ -429,6 +429,45 @@ different column.
 absent: it needs dialect-level date functions and settled gap semantics
 before it is worth writing — recorded as parity 1.3b, not as an oversight.
 
+### Two-tier thresholds: warn before you fail
+
+A rule fires on its first violation by default. On a ten-million-row table,
+three NULLs and thirty thousand are both "violations" — but they are not
+the same emergency. `thresholds` tiers a count-based rule's verdict:
+
+```yaml
+  - name: order_email_complete
+    dimension: completeness
+    severity: error            # the FAIL tier's severity
+    scope: {table_pattern: orders, column_pattern: email}
+    expression: NOT NULL
+    params: {}
+    thresholds:
+      warn_at: 1               # 1+ NULL  -> issue at "warning"
+      fail_at: 100             # 100+     -> issue at "error" (severity)
+```
+
+The semantics, exactly: **zero violations always pass**; bounds are
+**inclusive**; reaching the fail bound reports at the rule's `severity`;
+reaching only the warn bound reports at `"warning"`; reaching neither
+reports nothing. Percent bounds (`warn_percent_at` / `fail_percent_at`)
+are of the population the check evaluates — total rows, or the non-NULL
+checked count for `REFERENCE`. A `--fail-on error` CI gate ignores the
+warn tier and fails only on the fail tier: that split is the whole point.
+
+The ladder applies to the eight count-based expressions (`NOT NULL`,
+`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `UNIQUE_TOGETHER`,
+`FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`) — with count bounds only for the
+three table-level ones, whose aggregates compute no row count. The rest
+have their own knob (`FRESHNESS`: `max_age`; `ROW_COUNT`: `min`/`max`;
+reconciliation: `tolerance`), and a `thresholds` block on them is refused
+by name rather than ignored. A malformed ladder — empty, two bounds on one
+tier, inverted — is a config error (exit 3), not a runtime surprise.
+
+To switch a rule off entirely during a migration, set `enabled: false`.
+The rule is skipped before any scan, and the run summary still names it
+with zero targets — the decision stays visible.
+
 ### Let DQT draft the first pass
 
 Writing rules for a schema you have never seen is the slowest part of

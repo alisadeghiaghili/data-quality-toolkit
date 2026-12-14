@@ -34,6 +34,7 @@ from dqt.common.models import (
     ProfilingConfig,
     RuleConfig,
     RuleScope,
+    RuleThresholds,
     SamplingConfig,
     TimelinessConfig,
 )
@@ -88,8 +89,25 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
     "TimelinessConfig": {"max_age_days"},
     "MonitoringConfig": {"max_score_drop"},
     "MissingnessConfig": {"enabled", "top_patterns"},
-    "RuleConfig": {"name", "dimension", "severity", "scope", "expression", "params"},
+    "RuleConfig": {
+        "name",
+        "dimension",
+        "severity",
+        "scope",
+        "expression",
+        "params",
+        # Added 2026-12-14 for the threshold ladder (competitive parity
+        # Phase 1.5a). Both optional: a rule file written before them parses
+        # unchanged and behaves identically -- no ladder, rule runs -- which
+        # is what makes them a minor rather than a break.
+        "thresholds",
+        "enabled",
+    },
     "RuleScope": {"schema_pattern", "table_pattern", "column_pattern"},
+    # Added 2026-12-14 with the threshold ladder. All four bounds optional;
+    # the model refuses an empty ladder, two bounds on one tier, and an
+    # inverted same-kind ladder, so every accepted shape is a real ladder.
+    "RuleThresholds": {"warn_at", "fail_at", "warn_percent_at", "fail_percent_at"},
     # Added 2026-12-13 with the alerts layer. `type` is a discriminant for
     # delivery mechanisms; only "webhook" exists today.
     "ActionConfig": {"type", "name", "url", "on", "timeout_seconds"},
@@ -107,6 +125,7 @@ _MODELS = {
     "SamplingConfig": SamplingConfig,
     "RuleConfig": RuleConfig,
     "RuleScope": RuleScope,
+    "RuleThresholds": RuleThresholds,
 }
 
 
