@@ -155,7 +155,12 @@ without one.
   invalid rows are *moved* to a DBA-owned destination table with their
   reason, reversibly — DQT performs no DDL (`quarantine_ddl()` generates the
   destination; plan-time validation refuses a missing or incompatible one
-  with the DDL in the error). v1: NOT NULL / RANGE / CONDITIONAL_NOT_NULL.
+  with the DDL in the error). Covers NOT NULL / RANGE /
+  CONDITIONAL_NOT_NULL (1.7a) and UNIQUE / REFERENCE / REGEX (1.7b, same
+  day: UNIQUE moves every member of a duplicate group; REFERENCE through
+  the rule fragment's own condition, so the moved set is the counted set;
+  REGEX through the dialect's predicate); table-level expressions refused
+  by name.
   Held by `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
   `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`,
   `test_quarantine_plan_apply.py`.

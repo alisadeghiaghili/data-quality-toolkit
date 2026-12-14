@@ -21,16 +21,23 @@ All operations in this module are **data-quality cleansing only**:
   the first or last occurrence.
 * **Lookup-based correction** — replace column values using a mapping
   stored in a domain / knowledge table.
-* **Quarantine** (added 2026-12-14, parity Phase 1.7a) — *move* the rows a
-  rule marks invalid into a destination table the DBA owns, each carrying
-  its reason and plan reference, instead of deleting them. The Q3 middle
-  path: deletion leaves the default path, the data does not die, and the
-  audit trail stays complete. DQT performs no DDL — the destination is
-  created by the DBA from :func:`quarantine_ddl` output, and its existence
-  and shape are validated at plan time, before anything is written. v1
-  covers the expressions whose violating rows are a single portable WHERE
-  clause (NOT NULL, RANGE, CONDITIONAL_NOT_NULL); the rest are parity
-  1.7b, by decision.
+* **Quarantine** (added 2026-12-14, parity Phase 1.7a, extended the same
+  day by 1.7b) — *move* the rows a rule marks invalid into a destination
+  table the DBA owns, each carrying its reason and plan reference, instead
+  of deleting them. The Q3 middle path: deletion leaves the default path,
+  the data does not die, and the audit trail stays complete. DQT performs
+  no DDL — the destination is created by the DBA from
+  :func:`quarantine_ddl` output, and its existence and shape are validated
+  at plan time, before anything is written. 1.7a covered the expressions
+  whose violating rows are a single portable WHERE clause (NOT NULL,
+  RANGE, CONDITIONAL_NOT_NULL); 1.7b added the three that needed an
+  extraction shape of their own (UNIQUE — every member of a duplicate
+  group moves, because keeping "the first" would be an arbitrary,
+  non-reproducible choice about which row survives a destructive
+  operation; REFERENCE — the rule fragment's own violation condition, over
+  its own join, so the moved set is the counted set by construction;
+  REGEX — the dialect's own match predicate). The table-level expressions
+  remain out: their verdicts are about a table, not rows.
 
 Design invariants
 -----------------
@@ -118,6 +125,7 @@ from dqt.common.models import (
 from dqt.exceptions import CleansingError, ReadOnlyViolationError
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dialects.base import Dialect
+from dqt.sql.knowledge import reference_set_from_params, unmatched_count_fragment
 from dqt.sql.row_identity import RowIdentity, resolve_row_identity
 from dqt.sql.schema_discovery import DiscoveredTable, discover_schema
 
@@ -685,11 +693,22 @@ QUARANTINE_REASON_COLUMN = "dqt_quarantine_reason"
 QUARANTINE_AT_COLUMN = "dqt_quarantined_at"
 QUARANTINE_PLAN_COLUMN = "dqt_plan_id"
 
-#: The expressions quarantine can move rows for, in v1: the ones whose
-#: violating rows are a single portable WHERE clause. UNIQUE, REFERENCE,
-#: REGEX and the table-level expressions need row-extraction design of their
-#: own — parity 1.7b, by decision, recorded in the parity roadmap.
-_QUARANTINE_EXPRESSIONS = ("NOT NULL", "RANGE", "CONDITIONAL_NOT_NULL")
+#: The expressions quarantine can move rows for: the ones whose violating
+#: rows the engine can name. 1.7a's three are a single portable WHERE
+#: clause; 1.7b's three carry an extraction shape of their own — UNIQUE's
+#: is a duplicate-group membership test (every member of a group moves),
+#: REFERENCE's is the rule fragment's own violation condition (moved set =
+#: counted set, by construction), REGEX's is the dialect's match predicate.
+#: The table-level expressions stay out: their verdicts are about a table,
+#: not rows.
+_QUARANTINE_EXPRESSIONS = (
+    "NOT NULL",
+    "RANGE",
+    "CONDITIONAL_NOT_NULL",
+    "UNIQUE",
+    "REFERENCE",
+    "REGEX",
+)
 
 
 def _quarantine_destination(table_name: str, params: dict[str, Any]) -> str:
@@ -760,13 +779,33 @@ def _quarantine_predicate(
     source: DiscoveredTable,
     table_name: str,
     dialect: Dialect,
-) -> tuple[str, tuple[Any, ...]]:
-    """The WHERE clause (and its binds) selecting a rule's violating rows.
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The FROM-suffix, WHERE clause and binds selecting a rule's violating rows.
 
-    v1 covers the three expressions whose violating rows are a single
-    portable WHERE clause. Columns are checked against the discovered table
-    before any SQL is built: a typo'd column is a configuration mistake
-    named as one, not a driver error discovered mid-move.
+    1.7a's three expressions violate through a single portable WHERE clause
+    and carry no FROM suffix. 1.7b's three carry an extraction shape of
+    their own:
+
+    * **UNIQUE** — every member of a duplicate group moves, not just the
+      count's "extra" rows: keeping "the first" member would be an
+      arbitrary, non-reproducible choice about which row survives a
+      destructive operation, and the moved set is what the DBA can reason
+      about ("all rows whose email appears twice"). NULLs never move — the
+      rule engine's ``COUNT(col)`` never saw them either.
+    * **REFERENCE** — the rule fragment's own ``violation_condition``, over
+      the fragment's own join, built by the same function the rule engine
+      counts with: the moved set is the counted set *by construction*, not
+      by a second reading that could drift. A NULL in the reference side
+      cannot make the predicate UNKNOWN — the join form exists to avoid
+      exactly that.
+    * **REGEX** — the dialect's own match predicate: the same pure function
+      the rule engine's aggregate wraps, asked with the same inputs. On a
+      dialect with no regex support this raises here, at plan time, by
+      name — the rule engine refuses the same way.
+
+    Columns are checked against the discovered table before any SQL is
+    built: a typo'd column is a configuration mistake named as one, not a
+    driver error discovered mid-move.
 
     Args:
         rule: The rule sub-config (expression plus its parameters).
@@ -775,25 +814,29 @@ def _quarantine_predicate(
         dialect: Dialect supplying quoting and the placeholder.
 
     Returns:
-        The predicate body (without ``WHERE``) and its bind values, in
-        placeholder order.
+        The FROM suffix (a join, or empty), the predicate body (without
+        ``WHERE``), and the bind values in placeholder order. The suffix
+        comes before the predicate because the statement text places the
+        FROM clause ahead of the WHERE — the lesson the bind-order fix
+        taught the rule engine.
 
     Raises:
-        ValueError: On an unsupported expression, a missing or unknown
-            column, or RANGE bounds that are not numbers.
+        ValueError: On a table-level expression, a missing or unknown
+            column, RANGE bounds that are not numbers, or a REFERENCE/REGEX
+            parameter that does not describe a check.
 
     Example:
-        where, binds = _quarantine_predicate(
+        suffix, where, binds = _quarantine_predicate(
             {"expression": "NOT NULL", "column": "email"}, table, "orders", dialect
         )
     """
     expression = str(rule.get("expression", "")).strip().upper()
     if expression not in _QUARANTINE_EXPRESSIONS:
         raise ValueError(
-            f"quarantine supports {', '.join(_QUARANTINE_EXPRESSIONS)} in v1 — "
-            "the expressions whose violating rows are a single portable WHERE "
-            f"clause. {expression!r} needs row-extraction design of its own and "
-            "is parity 1.7b, by decision."
+            f"quarantine does not move rows for {expression!r}: "
+            f"supported — {', '.join(_QUARANTINE_EXPRESSIONS)}. The table-level "
+            "expressions' verdicts are about a table, not rows, so there is "
+            "no failing-row set to move."
         )
 
     known_columns = {c.column_name for c in source.columns}
@@ -811,7 +854,7 @@ def _quarantine_predicate(
 
     if expression == "NOT NULL":
         column = dialect.quote_identifier(checked_column("column"))
-        return f"{column} IS NULL", ()
+        return "", f"{column} IS NULL", ()
 
     if expression == "RANGE":
         quoted = dialect.quote_identifier(checked_column("column"))
@@ -833,21 +876,61 @@ def _quarantine_predicate(
             conditions.append(f"{quoted} > {dialect.parameter_placeholder}")
             binds.append(maximum)
         return (
+            "",
             f"{quoted} IS NOT NULL AND ({' OR '.join(conditions)})",
             tuple(binds),
         )
 
     # CONDITIONAL_NOT_NULL — the key-presence check mirrors the rule engine's.
-    column = checked_column("column")
-    when_column = checked_column("when_column")
-    if "when_equals" not in rule:
-        raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
-    quoted_column = dialect.quote_identifier(column)
-    quoted_when = dialect.quote_identifier(when_column)
-    return (
-        f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
-        (rule["when_equals"],),
-    )
+    if expression == "CONDITIONAL_NOT_NULL":
+        column = checked_column("column")
+        when_column = checked_column("when_column")
+        if "when_equals" not in rule:
+            raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
+        quoted_column = dialect.quote_identifier(column)
+        quoted_when = dialect.quote_identifier(when_column)
+        return (
+            "",
+            f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
+            (rule["when_equals"],),
+        )
+
+    if expression == "UNIQUE":
+        column = dialect.quote_identifier(checked_column("column"))
+        qualified = dialect.qualified_identifier(source.schema_name, table_name)
+        return (
+            "",
+            f"{column} IN (SELECT {column} FROM {qualified} "
+            f"GROUP BY {column} HAVING COUNT(*) > 1) AND {column} IS NOT NULL",
+            (),
+        )
+
+    if expression == "REFERENCE":
+        # The fragment the rule engine counts with — the moved set is the
+        # counted set by construction, NULL in the reference side included.
+        reference = reference_set_from_params(rule)
+        normalized = bool(rule.get("normalize_persian", False))
+        fragment = unmatched_count_fragment(
+            dialect,
+            source.schema_name,
+            table_name,
+            checked_column("column"),
+            reference,
+            normalize_persian=normalized,
+        )
+        return (
+            fragment.join_clause or "",
+            fragment.violation_condition,
+            fragment.binds,
+        )
+
+    # REGEX — the dialect's own predicate; a dialect with no regex support
+    # raises here, at plan time, exactly as the rule engine refuses.
+    pattern = rule.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("quarantine REGEX requires params.rule.pattern.")
+    column = dialect.quote_identifier(checked_column("column"))
+    return "", dialect.regex_not_matching_predicate(column, pattern), (pattern,)
 
 
 def _move_row_to_quarantine(
@@ -982,7 +1065,7 @@ def _quarantine(
     else:
         source = candidates[0]
 
-    where, binds = _quarantine_predicate(rule, source, table_name, dialect)
+    from_suffix, where, binds = _quarantine_predicate(rule, source, table_name, dialect)
 
     destination_name = _quarantine_destination(table_name, params)
     destination_schema = schema_name if schema_name is not None else source.schema_name
@@ -1013,7 +1096,15 @@ def _quarantine(
         )
 
     tbl = dialect.qualified_identifier(source.schema_name, table_name)
-    rows = _fetch_all_dicts(cursor, f"SELECT * FROM {tbl} WHERE {where}", binds)
+    # Explicit projection, for every expression and not only the joined one:
+    # a REFERENCE table check joins a derived reference value column, and
+    # ``SELECT *`` would carry it into the row dicts — and then into the
+    # move's INSERT — as if it were source data. The explicit list is the
+    # same row content ``*`` gave for the unjoined expressions.
+    projected = ", ".join(dialect.quote_identifier(c.column_name) for c in source.columns)
+    rows = _fetch_all_dicts(
+        cursor, f"SELECT {projected} FROM {tbl}{from_suffix} WHERE {where}", binds
+    )
 
     destination_ref = dialect.qualified_identifier(destination_schema, destination_name)
     moment = datetime.now(UTC)

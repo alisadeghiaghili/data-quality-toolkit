@@ -26,11 +26,14 @@ What is under test:
 - the DDL generator emits the source columns and the three evidence
   columns in this dialect's types.
 
-The predicate subset is NOT NULL, RANGE and CONDITIONAL_NOT_NULL — the
-expressions whose violating rows are a single portable WHERE clause.
-UNIQUE, REFERENCE, REGEX and the table-level expressions need row-extraction
-design of their own and are 1.7b, by decision, recorded in the parity
-roadmap.
+The predicate subset is NOT NULL, RANGE and CONDITIONAL_NOT_NULL (1.7a —
+the expressions whose violating rows are a single portable WHERE clause)
+plus, since 1.7b, UNIQUE, REFERENCE and REGEX (the extraction shapes:
+UNIQUE moves every member of a duplicate group; REFERENCE moves through
+the rule fragment's own violation condition, so the moved set is the
+counted set by construction; REGEX through the dialect's match predicate).
+The table-level expressions remain out: their verdicts are about a table,
+not rows.
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ from typing import Any
 
 import pytest
 
-from dqt.common.models import ConnectionConfig
+from dqt.common.models import ConnectionConfig, RuleConfig, RuleScope
 from dqt.common.storage import RunStore
 from dqt.exceptions import CleansingError
 from dqt.sql.cleansing import (
@@ -55,6 +58,7 @@ from dqt.sql.cleansing import (
 from dqt.sql.dialects.postgresql import PostgresqlDialect
 from dqt.sql.dialects.sqlite import SqliteDialect
 from dqt.sql.dialects.sqlserver import SqlServerDialect
+from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import DiscoveredColumn, DiscoveredTable, discover_schema
 
 SEED = """
@@ -74,6 +78,37 @@ SEED = """
 """
 
 EVIDENCE_COLUMNS = ("dqt_quarantine_reason", "dqt_quarantined_at", "dqt_plan_id")
+
+#: The 1.7b seed: rows 1 and 2 share 'a@x.com' (a duplicate group), row 4's
+#: email is NULL, and the reference table carries one NULL row — the NULL
+#: there must not make the membership predicate UNKNOWN (the trap the
+#: fragment's LEFT JOIN form exists to avoid). Hand-counted facts:
+#: - UNIQUE on email moves {1, 2} — every member of the duplicate group;
+#:   the NULL row 4 never moves (the engine's COUNT(col) never saw it).
+#: - REFERENCE (values a@x/b@x) moves {5} — 'c@x.com' is unmatched; the
+#:   NULL row is not checked, not moved.
+#: - REFERENCE (table ref_emails, one NULL row) moves the same {5}, and the
+#:   engine's own count on the same seed is unmatched=1, checked=4 — the
+#:   moved set equals the counted set by construction.
+#: - REGEX '^a@' on email moves {3, 5} — the non-matching non-NULL rows;
+#:   rows 1, 2 match, row 4 is excluded by the predicate's own NULL guard.
+SEED_DUP = """
+    CREATE TABLE orders (
+        id INTEGER PRIMARY KEY,
+        email TEXT,
+        amount REAL,
+        status TEXT,
+        shipped_at TEXT
+    );
+    INSERT INTO orders (id, email, amount, status, shipped_at) VALUES
+        (1, 'a@x.com', 10.0, 'paid', '2026-01-01'),
+        (2, 'a@x.com', 20.0, 'paid', '2026-01-02'),
+        (3, 'b@x.com', 30.0, 'ship', NULL),
+        (4, NULL,      40.0, 'ship', NULL),
+        (5, 'c@x.com', 50.0, 'paid', '2026-01-03');
+    CREATE TABLE ref_emails (email TEXT);
+    INSERT INTO ref_emails (email) VALUES ('a@x.com'), ('b@x.com'), (NULL);
+"""
 
 
 @pytest.fixture
@@ -105,6 +140,30 @@ def quarantine_env(
         # time by the drivers that require it — and as a batch here.
         connection.executescript(ddl)
     store = RunStore(db_path=tmp_path / "runs.db")
+    store.init_schema()
+    return config, store, database
+
+
+@pytest.fixture
+def quarantine_env_dup(
+    make_sqlite_db: Callable[[str, str], Path], tmp_path: Path
+) -> tuple[ConnectionConfig, RunStore, Path]:
+    """The 1.7b seed, destination and store — built the way the DBA builds
+    it: from the generated DDL.
+
+    Returns:
+        ``(connection_config, store, database_path)``.
+
+    Example:
+        config, store, path = quarantine_env_dup
+    """
+    database = make_sqlite_db("quarantine_dup.db", SEED_DUP)
+    config = ConnectionConfig(id="q", dsn=f"sqlite:///{database}", read_only=False)
+    source = next(t for t in discover_schema(config) if t.table_name == "orders")
+    ddl = quarantine_ddl(SqliteDialect(), source, "orders_quarantined")
+    with sqlite3.connect(database) as connection:
+        connection.executescript(ddl)
+    store = RunStore(db_path=tmp_path / "runs_dup.db")
     store.init_schema()
     return config, store, database
 
@@ -299,11 +358,13 @@ class TestPlanTimeValidation:
         with pytest.raises(ValueError, match="dqt_quarantine_reason"):
             cleanse_plan(config, [cfg], store=store)
 
-    def test_an_unsupported_expression_names_the_followup(
+    def test_a_table_level_expression_is_refused_by_name(
         self, quarantine_env: tuple[ConnectionConfig, RunStore, Path]
     ) -> None:
-        """UNIQUE's violating rows are duplicate groups, not a WHERE clause;
-        the refusal says so instead of failing at query time."""
+        """A table-level verdict is about a table, not rows — the refusal
+        names what is supported instead of failing at query time. (1.7a
+        refused UNIQUE/REFERENCE/REGEX this way too; 1.7b brought them in
+        and left this shape refused.)"""
         self._expect_refusal(
             quarantine_env,
             CleansingConfig(
@@ -311,11 +372,11 @@ class TestPlanTimeValidation:
                 column_name=None,
                 operation="quarantine",
                 params={
-                    "rule": {"expression": "UNIQUE", "column": "email"},
+                    "rule": {"expression": "ROW_COUNT", "min": 1},
                     "reason": "x",
                 },
             ),
-            match="1.7b|NOT NULL, RANGE",
+            match="table-level|NOT NULL",
         )
 
     def test_an_unknown_column_is_refused(
@@ -421,6 +482,170 @@ class TestThePredicateSubset:
         assert [entry.row_key["id"] for entry in plan.changes] == [3, 4]
         cleanse_apply(plan.plan_id, config, store=store)
         assert [row[0] for row in _rows(database, "orders")] == [1, 2, 5]
+
+
+class TestTheExtractionExpressions:
+    """1.7b: UNIQUE, REFERENCE and REGEX move their rows — each through the
+    extraction shape it was given, hand-counted from SEED_DUP."""
+
+    def test_unique_moves_every_member_of_a_duplicate_group(
+        self, quarantine_env_dup: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """Rows 1 and 2 share 'a@x.com' — both members move, because keeping
+        "the first" would be an arbitrary, non-reproducible choice about
+        which row survives a destructive operation. The NULL-email row 4
+        never moves: the rule engine's COUNT(col) never saw it either."""
+        config, store, database = quarantine_env_dup
+        plan = cleanse_plan(
+            config,
+            [
+                CleansingConfig(
+                    table_name="orders",
+                    column_name=None,
+                    operation="quarantine",
+                    params={
+                        "rule": {"expression": "UNIQUE", "column": "email"},
+                        "reason": "duplicate email",
+                    },
+                )
+            ],
+            store=store,
+        )
+        assert [entry.row_key["id"] for entry in plan.changes] == [1, 2]
+        for entry in plan.changes:
+            assert entry.before_value is not None
+            assert entry.before_value["email"] == "a@x.com"
+        cleanse_apply(plan.plan_id, config, store=store)
+        assert [row[0] for row in _rows(database, "orders")] == [3, 4, 5]
+        quarantined = _rows(database, "orders_quarantined")
+        assert [row[0] for row in quarantined] == [1, 2]
+        for row in quarantined:
+            assert row[5] == "duplicate email"
+
+    def test_unique_revert_restores_every_member(
+        self, quarantine_env_dup: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        config, store, database = quarantine_env_dup
+        plan = cleanse_plan(
+            config,
+            [
+                CleansingConfig(
+                    table_name="orders",
+                    column_name=None,
+                    operation="quarantine",
+                    params={
+                        "rule": {"expression": "UNIQUE", "column": "email"},
+                        "reason": "duplicate email",
+                    },
+                )
+            ],
+            store=store,
+        )
+        cleanse_apply(plan.plan_id, config, store=store)
+        revert(plan.plan_id, config, store=store)
+        assert [row[0] for row in _rows(database, "orders")] == [1, 2, 3, 4, 5]
+        assert _rows(database, "orders_quarantined") == []
+
+    def test_reference_list_moves_only_the_unmatched(
+        self, quarantine_env_dup: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """Values a@x/b@x: row 5 ('c@x.com') is the whole violating set.
+        Row 4's NULL email is not checked, not moved."""
+        config, store, database = quarantine_env_dup
+        plan = cleanse_plan(
+            config,
+            [
+                CleansingConfig(
+                    table_name="orders",
+                    column_name=None,
+                    operation="quarantine",
+                    params={
+                        "rule": {
+                            "expression": "REFERENCE",
+                            "column": "email",
+                            "values": ["a@x.com", "b@x.com"],
+                        },
+                        "reason": "unknown email",
+                    },
+                )
+            ],
+            store=store,
+        )
+        assert [entry.row_key["id"] for entry in plan.changes] == [5]
+        cleanse_apply(plan.plan_id, config, store=store)
+        assert [row[0] for row in _rows(database, "orders")] == [1, 2, 3, 4]
+
+    def test_reference_table_moves_the_rows_the_engine_counts(
+        self, quarantine_env_dup: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """The drift guard: the moved set is the counted set *by
+        construction* — the quarantine predicate is the rule fragment's own
+        violation condition, over the fragment's own join. The reference
+        table's NULL row must not make the predicate UNKNOWN (the trap the
+        join form exists to avoid), and the engine's own counts on the same
+        seed are unmatched=1, checked=4."""
+        config, store, _ = quarantine_env_dup
+        params = {
+            "expression": "REFERENCE",
+            "column": "email",
+            "reference_table": "ref_emails",
+            "reference_column": "email",
+        }
+        plan = cleanse_plan(
+            config,
+            [
+                CleansingConfig(
+                    table_name="orders",
+                    column_name=None,
+                    operation="quarantine",
+                    params={"rule": params, "reason": "unknown email"},
+                )
+            ],
+            store=store,
+        )
+        assert [entry.row_key["id"] for entry in plan.changes] == [5]
+
+        engine_rule = RuleConfig(
+            name="ref_check",
+            dimension="validity",
+            severity="error",
+            scope=RuleScope(table_pattern="orders", column_pattern="email"),
+            expression="REFERENCE",
+            params={
+                "reference_table": "ref_emails",
+                "reference_column": "email",
+            },
+        )
+        issues, _ = apply_rules("run-x", config, [engine_rule], discover_schema(config))
+        assert len(issues) == 1
+        assert issues[0].evidence["unmatched_count"] == len(plan.changes)
+        assert issues[0].evidence["checked_rows"] == 4
+
+    def test_regex_moves_the_non_matching_rows(
+        self, quarantine_env_dup: tuple[ConnectionConfig, RunStore, Path]
+    ) -> None:
+        """'^a@' matches rows 1 and 2; the non-matching non-NULL rows 3 and
+        5 move. Row 4's NULL is excluded by the dialect predicate's own
+        guard — the same one the rule engine's aggregate carries."""
+        config, store, database = quarantine_env_dup
+        plan = cleanse_plan(
+            config,
+            [
+                CleansingConfig(
+                    table_name="orders",
+                    column_name=None,
+                    operation="quarantine",
+                    params={
+                        "rule": {"expression": "REGEX", "column": "email", "pattern": "^a@"},
+                        "reason": "bad email format",
+                    },
+                )
+            ],
+            store=store,
+        )
+        assert [entry.row_key["id"] for entry in plan.changes] == [3, 5]
+        cleanse_apply(plan.plan_id, config, store=store)
+        assert [row[0] for row in _rows(database, "orders")] == [1, 2, 4]
 
 
 class TestTheDdlGenerator:

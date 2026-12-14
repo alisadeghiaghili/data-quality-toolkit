@@ -65,6 +65,26 @@ Dates are the merge dates on `main`.
   unordered page), the reference table's NULL row proving the membership
   predicate stays defined, threshold suppression carrying no sample, the
   PDF sections + size delta, and the CLI export end-to-end.
+- **Quarantine for `UNIQUE`, `REFERENCE` and `REGEX` — Phase 1.7b.** The
+  fourth cleansing operation now moves the rows of six expressions, not
+  three. UNIQUE moves **every member of a duplicate group** — keeping
+  "the first" would be an arbitrary, non-reproducible choice about which
+  row survives a destructive operation, and the moved set is what a DBA
+  can reason about ("all rows whose email appears twice"). REFERENCE
+  moves through `ReferenceFragment.violation_condition` over the
+  fragment's own join — the same construction the rule engine counts with,
+  so the moved set is the counted set *by construction* (and a NULL in the
+  reference side cannot make the predicate UNKNOWN; a test asserts the
+  quarantine set equals the engine's own `unmatched_count` on one seed).
+  REGEX moves through the dialect's own match predicate — on a dialect
+  with no regex support the plan fails by name, exactly as the rule engine
+  refuses. The fetch projects explicit columns so a joined reference value
+  never rides into the move's INSERT. The table-level expressions remain
+  out — their verdicts are about a table, not rows — and are refused by
+  name. Tests: `test_quarantine_plan_apply.py` grows to 22 (every
+  extraction shape hand-counted from a new seed, UNIQUE's revert
+  restoring every member, the engine-count drift guard, the table-level
+  refusal updated to the shape that stays refused).
 - **Semantic rule-file validation — Phase 1.5d.** The engine refuses a rule
   whose parameters cannot describe a runnable check, and refuses an
   unsupported key by name; what no layer saw until now was the rule file
