@@ -68,6 +68,7 @@ from dqt.exceptions import (
     RuleEvaluationError,
 )
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
+from dqt.semantic import SemanticFinding, validate_rules
 from dqt.sql.pipeline import DQTPipeline
 
 
@@ -183,4 +184,10 @@ __all__ = [
     "load_pipeline",
     "load_rules",
     "load_rules_from_files",
+    # Rule-file semantic validation
+    # Added 2026-12-14 for parity Phase 1.5d: a rule file can be individually
+    # valid and together wrong (duplicate names, duplicate checks, ranges no
+    # value satisfies). Additive — the promise's other names are unchanged.
+    "SemanticFinding",
+    "validate_rules",
 ]

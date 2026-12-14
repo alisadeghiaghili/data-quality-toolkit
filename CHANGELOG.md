@@ -13,6 +13,34 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **Semantic rule-file validation — Phase 1.5d.** The engine refuses a rule
+  whose parameters cannot describe a runnable check, and refuses an
+  unsupported key by name; what no layer saw until now was the rule file
+  that is *individually* fine but *together* wrong. `validate_rules` (new
+  `dqt.semantic` module, exported top-level) looks for exactly three shapes
+  and nothing else: **duplicate rule names** (run summaries and issue
+  attribution key on the name, so two rules sharing one merge their
+  verdicts — flagged across every rule, enabled or not, because the summary
+  names disabled rules too), **duplicate rules** (same expression, scope —
+  casing-insensitive, the way the engine matches it — and parameters: a
+  second verdict for the same evidence; a disabled duplicate is not flagged,
+  `enabled: false` being a recorded decision), and **conflicting ranges**
+  (two enabled `RANGE` rules over one scope whose intersection is empty —
+  no value satisfies both, so every row fails at least one; bounds inclusive,
+  one-sided ranges are half-infinite intervals, a filter on either side
+  opt-outs because the population differs, and a malformed range is left to
+  the engine's named compile-time refusal rather than re-judged). Findings
+  are **advisory**: `dqt check` names them on stderr before any database
+  work, the run proceeds, and the exit code stays the data's verdict —
+  overlap that looks like a mistake may be a decision. Pure: no database,
+  no dialect, no I/O. Held by
+  `tests/unit/test_semantic_validator.py` (22 tests: every detection with
+  its clean control, the disabled/case/malformed edges, detection order, and
+  the CLI end-to-end in both directions) plus the surface tests' parameter
+  cases for the two new exports.
+
 ## [1.11.0] — 2026-12-14
 
 ### Fixed

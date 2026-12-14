@@ -52,6 +52,7 @@ except ImportError:
 from pydantic import ValidationError
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
@@ -65,6 +66,7 @@ from dqt.common.models import (
 )
 from dqt.exceptions import ConfigurationError
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
+from dqt.semantic import validate_rules
 from dqt.sql.pipeline import DQTPipeline
 from dqt.sql.reports import export_run_json, generate_pdf_report
 from dqt.sql.rules import apply_rules
@@ -790,6 +792,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
             "it with none would report a clean bill of health for a check that "
             "never happened. Pass --rules PATH, or a --config naming rule_files."
         )
+
+    # Semantic validation (parity 1.5d): the rule file can be individually
+    # valid and together wrong — shared names, duplicate checks, ranges no
+    # value satisfies. Advisory: named on stderr before any database work,
+    # the run proceeds, and the exit code stays the data's verdict.
+    for finding in validate_rules(rules):
+        _err.print(f"[yellow]semantic[/yellow] {finding.kind}: {escape(finding.message)}")
 
     connection_config = ConnectionConfig(id=args.connection_id, dsn=args.dsn)
     tables = discover_schema(connection_config)
