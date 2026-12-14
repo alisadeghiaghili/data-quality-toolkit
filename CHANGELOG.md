@@ -15,6 +15,33 @@ Dates are the merge dates on `main`.
 
 ### Added
 
+- **Quarantine — the fourth cleansing operation (Phase 1.7a).** The Q3
+  middle path: rows a rule marks invalid are *moved* to a destination table
+  the DBA owns, each carrying its reason, instead of being deleted by a
+  tool. `CleansingConfig(operation="quarantine")` takes a `rule` (v1:
+  `NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL` — the expressions whose
+  violating rows are a single portable WHERE clause), a required `reason`
+  (evidence, not mystery), and an optional `quarantine_table` (default
+  `<table>_quarantined`). DQT performs no DDL — design invariant 3 stands:
+  `quarantine_ddl()` generates the destination (the dialect's type-exact
+  copy — `SELECT INTO` / CTAS, because a hand-written CREATE from a
+  catalogue type name would truncate or round — plus the three evidence
+  columns `dqt_quarantine_reason` / `dqt_quarantined_at` / `dqt_plan_id`),
+  and plan-time validation refuses a missing or incompatible destination
+  with the generated DDL in the error. The move is atomic (INSERT + DELETE
+  in the apply transaction); `revert()` restores every row — NULLs
+  included — and empties the destination, from the log, which stays the
+  source of truth. The NEW-N staleness check covers moved rows (a row that
+  exists again makes revert refuse). A new dialect capability,
+  `quarantine_table_ddl`, owns the copy and ALTER syntax per engine (T-SQL
+  takes no `COLUMN` keyword and its `TEXT` is deprecated; the evidence
+  timestamp is an ISO-8601 string on every engine — it sorts, it is
+  unambiguous, and it binds without a driver-specific datetime adapter).
+  Tables without a primary key are refused (the destination copy carries
+  columns, not a physical locator). Held by
+  `tests/unit/sql/test_quarantine_plan_apply.py` (17 tests) and the
+  `TestQuarantineRoundTrip` class in the live-server round-trip suite.
+
 - **Machine-readable run export (`--json-out`) and the report's Rule
   Verdicts section.** Phase 1.6a of the competitive parity roadmap.
   `export_run_json(result)` serialises the whole `PipelineResult` — identity,

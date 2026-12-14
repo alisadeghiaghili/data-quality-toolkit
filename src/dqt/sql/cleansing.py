@@ -21,6 +21,16 @@ All operations in this module are **data-quality cleansing only**:
   the first or last occurrence.
 * **Lookup-based correction** — replace column values using a mapping
   stored in a domain / knowledge table.
+* **Quarantine** (added 2026-12-14, parity Phase 1.7a) — *move* the rows a
+  rule marks invalid into a destination table the DBA owns, each carrying
+  its reason and plan reference, instead of deleting them. The Q3 middle
+  path: deletion leaves the default path, the data does not die, and the
+  audit trail stays complete. DQT performs no DDL — the destination is
+  created by the DBA from :func:`quarantine_ddl` output, and its existence
+  and shape are validated at plan time, before anything is written. v1
+  covers the expressions whose violating rows are a single portable WHERE
+  clause (NOT NULL, RANGE, CONDITIONAL_NOT_NULL); the rest are parity
+  1.7b, by decision.
 
 Design invariants
 -----------------
@@ -109,7 +119,7 @@ from dqt.exceptions import CleansingError, ReadOnlyViolationError
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.row_identity import RowIdentity, resolve_row_identity
-from dqt.sql.schema_discovery import discover_schema
+from dqt.sql.schema_discovery import DiscoveredTable, discover_schema
 
 #: How many rows a cleansing read pulls back at a time.
 #:
@@ -664,6 +674,383 @@ def _lookup_correct(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Quarantine (Phase 1.7a): move invalid rows instead of deleting them
+# ---------------------------------------------------------------------------
+
+#: The columns a quarantine destination carries besides the source's: why the
+#: row moved, when, and under which reference. Fixed names — the generated
+#: DDL and DQT's validation agree on them by definition.
+QUARANTINE_REASON_COLUMN = "dqt_quarantine_reason"
+QUARANTINE_AT_COLUMN = "dqt_quarantined_at"
+QUARANTINE_PLAN_COLUMN = "dqt_plan_id"
+
+#: The expressions quarantine can move rows for, in v1: the ones whose
+#: violating rows are a single portable WHERE clause. UNIQUE, REFERENCE,
+#: REGEX and the table-level expressions need row-extraction design of their
+#: own — parity 1.7b, by decision, recorded in the parity roadmap.
+_QUARANTINE_EXPRESSIONS = ("NOT NULL", "RANGE", "CONDITIONAL_NOT_NULL")
+
+
+def _quarantine_destination(table_name: str, params: dict[str, Any]) -> str:
+    """The destination table a quarantine config names, or its default.
+
+    Args:
+        table_name: The source table's name.
+        params: The operation's parameters.
+
+    Returns:
+        The destination table name — ``params.quarantine_table`` when given,
+        else ``<table>_quarantined``.
+
+    Raises:
+        ValueError: If ``params.quarantine_table`` is present and not a
+            non-empty string.
+
+    Example:
+        assert _quarantine_destination("orders", {}) == "orders_quarantined"
+    """
+    raw = params.get("quarantine_table")
+    if raw is None:
+        return f"{table_name}_quarantined"
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(
+            "quarantine params.quarantine_table must be a non-empty string when given."
+        )
+    return raw
+
+
+def quarantine_ddl(dialect: Dialect, source: DiscoveredTable, destination_name: str) -> str:
+    """Generate the DDL for a quarantine destination.
+
+    DQT performs no DDL — design invariant 3 — so the destination is the
+    DBA's to create, and this is the paste they need: the dialect's
+    type-exact copy of the source (``SELECT INTO`` / ``CREATE TABLE AS
+    SELECT ... WHERE 1=0`` — the engine copies lengths and precision, which
+    a hand-written CREATE from a catalogue type name could not), followed
+    by one ALTER per evidence column (reason, ISO-8601 timestamp, plan
+    reference). Plan-time validation checks a created table against the
+    shape this produces, and the error for a missing destination carries
+    these statements, so the fix is one paste away.
+
+    Args:
+        dialect: Dialect supplying quoting and the copy/ALTER syntax.
+        source: The discovered table whose rows would be quarantined.
+        destination_name: The destination table's name.
+
+    Returns:
+        The statements, in order, joined for a SQL tool's batch.
+
+    Example:
+        ddl = quarantine_ddl(SqliteDialect(), table, "orders_quarantined")
+        assert "CREATE TABLE" in ddl
+    """
+    source_ref = dialect.qualified_identifier(source.schema_name, source.table_name)
+    dest_ref = dialect.qualified_identifier(source.schema_name, destination_name)
+    statements = dialect.quarantine_table_ddl(
+        source_ref,
+        dest_ref,
+        (QUARANTINE_REASON_COLUMN, QUARANTINE_AT_COLUMN, QUARANTINE_PLAN_COLUMN),
+    )
+    return ";\n".join(statements) + ";"
+
+
+def _quarantine_predicate(
+    rule: dict[str, Any],
+    source: DiscoveredTable,
+    table_name: str,
+    dialect: Dialect,
+) -> tuple[str, tuple[Any, ...]]:
+    """The WHERE clause (and its binds) selecting a rule's violating rows.
+
+    v1 covers the three expressions whose violating rows are a single
+    portable WHERE clause. Columns are checked against the discovered table
+    before any SQL is built: a typo'd column is a configuration mistake
+    named as one, not a driver error discovered mid-move.
+
+    Args:
+        rule: The rule sub-config (expression plus its parameters).
+        source: The discovered source table.
+        table_name: The source table's name, for error messages.
+        dialect: Dialect supplying quoting and the placeholder.
+
+    Returns:
+        The predicate body (without ``WHERE``) and its bind values, in
+        placeholder order.
+
+    Raises:
+        ValueError: On an unsupported expression, a missing or unknown
+            column, or RANGE bounds that are not numbers.
+
+    Example:
+        where, binds = _quarantine_predicate(
+            {"expression": "NOT NULL", "column": "email"}, table, "orders", dialect
+        )
+    """
+    expression = str(rule.get("expression", "")).strip().upper()
+    if expression not in _QUARANTINE_EXPRESSIONS:
+        raise ValueError(
+            f"quarantine supports {', '.join(_QUARANTINE_EXPRESSIONS)} in v1 — "
+            "the expressions whose violating rows are a single portable WHERE "
+            f"clause. {expression!r} needs row-extraction design of its own and "
+            "is parity 1.7b, by decision."
+        )
+
+    known_columns = {c.column_name for c in source.columns}
+
+    def checked_column(key: str) -> str:
+        raw = rule.get(key)
+        if not isinstance(raw, str) or not raw:
+            raise ValueError(f"quarantine rule requires params.rule.{key}.")
+        if raw not in known_columns:
+            raise ValueError(
+                f"quarantine rule column {raw!r} is not a column of {table_name!r}. "
+                f"Known columns: {sorted(known_columns)}."
+            )
+        return raw
+
+    if expression == "NOT NULL":
+        column = dialect.quote_identifier(checked_column("column"))
+        return f"{column} IS NULL", ()
+
+    if expression == "RANGE":
+        quoted = dialect.quote_identifier(checked_column("column"))
+        minimum = rule.get("min")
+        maximum = rule.get("max")
+        for name, value in (("min", minimum), ("max", maximum)):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int | float)
+            ):
+                raise ValueError(f"quarantine RANGE {name} must be a number, got {value!r}.")
+        if minimum is None and maximum is None:
+            raise ValueError("quarantine RANGE requires at least one of min / max.")
+        conditions: list[str] = []
+        binds: list[Any] = []
+        if minimum is not None:
+            conditions.append(f"{quoted} < {dialect.parameter_placeholder}")
+            binds.append(minimum)
+        if maximum is not None:
+            conditions.append(f"{quoted} > {dialect.parameter_placeholder}")
+            binds.append(maximum)
+        return (
+            f"{quoted} IS NOT NULL AND ({' OR '.join(conditions)})",
+            tuple(binds),
+        )
+
+    # CONDITIONAL_NOT_NULL — the key-presence check mirrors the rule engine's.
+    column = checked_column("column")
+    when_column = checked_column("when_column")
+    if "when_equals" not in rule:
+        raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
+    quoted_column = dialect.quote_identifier(column)
+    quoted_when = dialect.quote_identifier(when_column)
+    return (
+        f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
+        (rule["when_equals"],),
+    )
+
+
+def _move_row_to_quarantine(
+    cursor: Any,
+    dialect: Dialect,
+    source_table: str,
+    identity: RowIdentity,
+    row: dict[str, Any],
+    destination_ref: str,
+    *,
+    reason: str,
+    plan_reference: str,
+    moment: datetime,
+) -> None:
+    """Move one row: INSERT it (plus evidence) into the destination, DELETE
+    it from the source.
+
+    The two statements run inside the caller's transaction — the move is
+    atomic or it did not happen. The timestamp is the moment of the move,
+    not of the plan: a plan can wait days before it is applied, and the
+    quarantine table should say when the row actually moved.
+
+    Args:
+        cursor: Open DBAPI cursor, inside the caller's transaction.
+        dialect: Dialect supplying quoting and the placeholder.
+        source_table: The already-qualified source table.
+        identity: How the row is addressed (a primary key — quarantine
+            refuses locator identities at plan time).
+        row: The full row, as read at plan time (or as the plan recorded it).
+        destination_ref: The already-qualified destination table.
+        reason: The evidence text recorded with the row.
+        plan_reference: The plan id, or the run id on the legacy path.
+        moment: The timestamp written to the evidence column.
+
+    Example:
+        _move_row_to_quarantine(
+            cursor, dialect, '"orders"', identity, row, '"orders_quarantined"',
+            reason="email must be present", plan_reference="plan-x",
+            moment=datetime.now(UTC),
+        )
+    """
+    excluded = set(identity.key_names()) if identity.locator is not None else set()
+    columns = [name for name in row if name not in excluded]
+    evidence = (QUARANTINE_REASON_COLUMN, QUARANTINE_AT_COLUMN, QUARANTINE_PLAN_COLUMN)
+    all_columns = columns + list(evidence)
+    placeholders = ", ".join([dialect.parameter_placeholder] * len(all_columns))
+    quoted = ", ".join(dialect.quote_identifier(name) for name in all_columns)
+    cursor.execute(
+        f"INSERT INTO {destination_ref} ({quoted}) VALUES ({placeholders})",
+        tuple(row[name] for name in columns) + (reason, moment.isoformat(sep=" "), plan_reference),
+    )
+    row_key = {name: row[name] for name in identity.key_names()}
+    cursor.execute(
+        f"DELETE FROM {source_table} WHERE {identity.where_clause(dialect)}",
+        identity.bind_values(row_key),
+    )
+
+
+def _quarantine(
+    cursor: Any,
+    run_id: str,
+    identity: RowIdentity,
+    dialect: Dialect,
+    schema_name: str | None,
+    table_name: str,
+    params: dict[str, Any],
+    dry_run: bool,
+    tables: dict[str, list[DiscoveredTable]],
+) -> list[CleansingLog]:
+    """Identify — and, when not dry, move — the rows a rule marks invalid.
+
+    This is the Q3 middle path: a row that fails a rule is *moved* to a
+    quarantine table the DBA owns, with its reason, instead of being deleted
+    by a tool. DQT performs no DDL (invariant 3): the destination is created
+    by the DBA from :func:`quarantine_ddl` output, and its existence and
+    shape are validated here — at plan time, before anything is written, so
+    a missing or incompatible destination fails with the exact CREATE
+    statement in the error.
+
+    Args:
+        cursor: Open DBAPI cursor.
+        run_id: Pipeline run identifier (the legacy path's plan reference).
+        identity: How the source table's rows are addressed.
+        dialect: Resolved dialect.
+        schema_name: The config's schema qualifier, or None.
+        table_name: The source table.
+        params: The operation's parameters (rule, reason, quarantine_table).
+        dry_run: When True, identify the rows without moving them.
+        tables: The run's discovered tables, keyed by name — the one
+            discovery this plan pays for.
+
+    Returns:
+        One :class:`CleansingLog` per violating row: the whole row as
+        ``before_value``, the evidence (destination, reason) as
+        ``after_value``.
+
+    Raises:
+        ValueError: On a locator identity (no primary key), a missing
+            reason, an unsupported expression, unknown columns, or a missing
+            or incompatible destination.
+
+    Example:
+        logs = _quarantine(cursor, "run-1", identity, dialect, None,
+                           "orders", params, True, tables)
+    """
+    if identity.locator is not None:
+        raise ValueError(
+            f"quarantine requires {table_name!r} to have a primary key: the "
+            "destination copy carries columns, not a physical locator, so rows "
+            "are addressed by key only."
+        )
+
+    reason = params.get("reason")
+    if not isinstance(reason, str) or not reason:
+        raise ValueError(
+            "quarantine requires params.reason: a non-empty string saying why "
+            "the rows move. Evidence without a reason is a mystery with extra steps."
+        )
+
+    rule = params.get("rule")
+    if not isinstance(rule, dict):
+        raise ValueError("quarantine requires params.rule: the rule whose violating rows move.")
+
+    candidates = tables.get(table_name, [])
+    if schema_name is not None:
+        scoped = [t for t in candidates if t.schema_name == schema_name]
+        if not scoped:
+            raise ValueError(
+                f"quarantine target {schema_name!r}.{table_name!r} was not discovered."
+            )
+        source = scoped[0]
+    else:
+        source = candidates[0]
+
+    where, binds = _quarantine_predicate(rule, source, table_name, dialect)
+
+    destination_name = _quarantine_destination(table_name, params)
+    destination_schema = schema_name if schema_name is not None else source.schema_name
+    destination = next(
+        (t for t in tables.get(destination_name, []) if t.schema_name == destination_schema),
+        None,
+    )
+    if destination is None:
+        ddl = quarantine_ddl(dialect, source, destination_name)
+        raise ValueError(
+            f"quarantine destination {destination_schema!r}.{destination_name!r} "
+            "does not exist. DQT performs no DDL — create it with:\n\n"
+            f"{ddl}"
+        )
+    required = {c.column_name for c in source.columns} | {
+        QUARANTINE_REASON_COLUMN,
+        QUARANTINE_AT_COLUMN,
+        QUARANTINE_PLAN_COLUMN,
+    }
+    have = {c.column_name for c in destination.columns}
+    missing = sorted(required - have)
+    if missing:
+        raise ValueError(
+            f"quarantine destination {destination_schema!r}.{destination_name!r} "
+            f"is missing columns the move needs: {missing}. It must carry the "
+            "source table's columns plus the three evidence columns "
+            "(dqt_quarantine_reason, dqt_quarantined_at, dqt_plan_id)."
+        )
+
+    tbl = dialect.qualified_identifier(source.schema_name, table_name)
+    rows = _fetch_all_dicts(cursor, f"SELECT * FROM {tbl} WHERE {where}", binds)
+
+    destination_ref = dialect.qualified_identifier(destination_schema, destination_name)
+    moment = datetime.now(UTC)
+    logs: list[CleansingLog] = []
+    for row in rows:
+        row_key = {name: row[name] for name in identity.key_names()}
+        if not dry_run:
+            _move_row_to_quarantine(
+                cursor,
+                dialect,
+                tbl,
+                identity,
+                row,
+                destination_ref,
+                reason=reason,
+                plan_reference=run_id,
+                moment=moment,
+            )
+        logs.append(
+            CleansingLog(
+                run_id=run_id,
+                operation="quarantine",
+                schema_name=source.schema_name,
+                table_name=table_name,
+                column_name=None,
+                row_key=row_key,
+                before_value=dict(row),
+                after_value={
+                    "quarantine_table": destination_name,
+                    "quarantine_schema": destination_schema,
+                    "reason": reason,
+                },
+            )
+        )
+    return logs
+
+
 def apply_cleansing(
     run_id: str,
     connection_config: ConnectionConfig,
@@ -767,7 +1154,7 @@ def apply_cleansing(
     tables_modified: set[str] = set()
 
     dialect = get_dialect_for(connection_config)
-    identities = _resolve_identities(connection_config, configs, dialect)
+    identities, tables = _resolve_identities(connection_config, configs, dialect)
 
     db_conn = get_connection(connection_config)
     try:
@@ -816,6 +1203,18 @@ def apply_cleansing(
                         cfg.params,
                         dry_run,
                     )
+                elif cfg.operation == "quarantine":
+                    logs = _quarantine(
+                        cursor,
+                        run_id,
+                        identities[cfg.table_name],
+                        dialect,
+                        cfg.schema_name,
+                        cfg.table_name,
+                        cfg.params,
+                        dry_run,
+                        tables,
+                    )
                 else:
                     cleansing_result.errors.append(
                         f"Unknown cleansing operation '{cfg.operation}' "
@@ -852,11 +1251,14 @@ def _resolve_identities(
     connection_config: ConnectionConfig,
     configs: list[CleansingConfig],
     dialect: Dialect,
-) -> dict[str, RowIdentity]:
-    """Work out how to address rows of every table the configs touch.
+) -> tuple[dict[str, RowIdentity], dict[str, list[DiscoveredTable]]]:
+    """Work out how to address rows, and hand back the one catalogue.
 
     Discovery runs once per plan rather than once per operation, so several
-    configs against one table cost one introspection between them.
+    configs against one table cost one introspection between them. Quarantine
+    destinations join the same discovery: the operation validates its
+    destination against the discovered metadata instead of paying for a
+    second catalogue read.
 
     A config that names a schema is matched on schema *and* table. Matching on
     table name alone let a same-named table in a different schema supply the
@@ -871,19 +1273,29 @@ def _resolve_identities(
         dialect: Dialect that may offer a physical locator.
 
     Returns:
-        A RowIdentity per table name named by *configs*.
+        ``(identities, tables)`` — a RowIdentity per table name named by
+        *configs*, and every discovered table keyed by name (a list, because
+        a name can exist in several schemas).
 
     Raises:
-        ValueError: If a named table does not exist, or has no primary key on
-            a dialect with no stable locator.
+        ValueError: If a named table does not exist, has no primary key on
+            a dialect with no stable locator, or a quarantine config names an
+            unusable destination.
 
     Example:
-        identities = _resolve_identities(config, configs, dialect)
+        identities, tables = _resolve_identities(config, configs, dialect)
     """
     enabled = [cfg for cfg in configs if cfg.enabled]
     wanted = {cfg.table_name for cfg in enabled}
+    # Quarantine destinations join the *discovery*, not the *required* set:
+    # a missing destination is the operation's finding to report (with the
+    # DDL that fixes it), not a missing-config-table error raised here.
+    discover_names = set(wanted)
+    for cfg in enabled:
+        if cfg.operation == "quarantine":
+            discover_names.add(_quarantine_destination(cfg.table_name, cfg.params))
     discovered = [
-        table for table in discover_schema(connection_config) if table.table_name in wanted
+        table for table in discover_schema(connection_config) if table.table_name in discover_names
     ]
     found_names = {table.table_name for table in discovered}
     missing = wanted - found_names
@@ -908,7 +1320,11 @@ def _resolve_identities(
                 )
             candidates = scoped
         identities[cfg.table_name] = resolve_row_identity(candidates[0], dialect)
-    return identities
+
+    tables: dict[str, list[DiscoveredTable]] = {}
+    for table in discovered:
+        tables.setdefault(table.table_name, []).append(table)
+    return identities, tables
 
 
 def _compute_changes(
@@ -918,6 +1334,7 @@ def _compute_changes(
     dry_run: bool,
     dialect: Dialect,
     identities: dict[str, RowIdentity],
+    tables: dict[str, list[DiscoveredTable]],
 ) -> list[CleansingLog]:
     """Run every enabled config and collect the rows it would change.
 
@@ -928,6 +1345,8 @@ def _compute_changes(
         dry_run: When True, compute without issuing any mutation.
         dialect: Dialect owning quoting, placeholders and row identity.
         identities: How to address rows, keyed by table name.
+        tables: The discovered tables, keyed by name — quarantine validates
+            its destination against them.
 
     Returns:
         One :class:`CleansingLog` per row that changed or would change.
@@ -936,7 +1355,9 @@ def _compute_changes(
         ValueError: If a config omits a column the operation requires.
 
     Example:
-        logs = _compute_changes(cursor, "run-1", configs, dry_run=True)
+        logs = _compute_changes(cursor, "run-1", configs, dry_run=True,
+                                dialect=dialect, identities=identities,
+                                tables=tables)
     """
     collected: list[CleansingLog] = []
     for cfg in configs:
@@ -981,6 +1402,18 @@ def _compute_changes(
                 cfg.column_name,
                 cfg.params,
                 dry_run,
+            )
+        elif cfg.operation == "quarantine":
+            collected += _quarantine(
+                cursor,
+                run_id,
+                identity,
+                dialect,
+                cfg.schema_name,
+                cfg.table_name,
+                cfg.params,
+                dry_run,
+                tables,
             )
         else:
             raise ValueError(f"Unknown cleansing operation: {cfg.operation!r}")
@@ -1036,7 +1469,7 @@ def cleanse_plan(
         plan = cleanse_plan(config, configs, store=store)
     """
     dialect = get_dialect_for(connection_config)
-    identities = _resolve_identities(connection_config, configs, dialect)
+    identities, tables = _resolve_identities(connection_config, configs, dialect)
 
     connection = get_connection(connection_config)
     try:
@@ -1044,7 +1477,7 @@ def cleanse_plan(
         # dry_run=True: planning is a read, which is why it works against a
         # read-only connection and why producing a plan from production needs
         # no write authority.
-        changes = _compute_changes(cursor, run_id or "", configs, True, dialect, identities)
+        changes = _compute_changes(cursor, run_id or "", configs, True, dialect, identities, tables)
     finally:
         connection.close()
 
@@ -1107,13 +1540,15 @@ def cleanse_apply(
     result = CleansingResult(run_id=plan.run_id or "", dry_run=False)
     try:
         cursor = connection.cursor()
+        identities, tables = _resolve_identities(connection_config, plan.configs, dialect)
         current = _compute_changes(
             cursor,
             plan.run_id or "",
             plan.configs,
             True,
             dialect,
-            _resolve_identities(connection_config, plan.configs, dialect),
+            identities,
+            tables,
         )
         if _fingerprint(current) != plan.fingerprint:
             raise CleansingError(
@@ -1137,6 +1572,36 @@ def cleanse_apply(
                 # table-level operation, so the statement read SET "None" = ?
                 # and no deduplicate plan could ever be applied.
                 cursor.execute(f"DELETE FROM {table} WHERE {where}", binds)
+                continue
+
+            if change.operation == "quarantine":
+                # A move, not a value change: the row is INSERTed into the
+                # destination (with its evidence) and DELETEd from the source,
+                # inside this transaction. The destination was validated at
+                # plan time; if it vanished since, the INSERT fails and the
+                # rollback below leaves the database as it found it.
+                evidence = change.after_value
+                if not isinstance(evidence, dict):
+                    raise CleansingError(
+                        f"Quarantine plan entry for {change.table_name!r} row "
+                        f"{change.row_key!r} carries no evidence record; the plan "
+                        "was not written by a DQT that could store one."
+                    )
+                destination_ref = dialect.qualified_identifier(
+                    str(evidence["quarantine_schema"]),
+                    str(evidence["quarantine_table"]),
+                )
+                _move_row_to_quarantine(
+                    cursor,
+                    dialect,
+                    table,
+                    identity,
+                    change.before_value,
+                    destination_ref,
+                    reason=str(evidence["reason"]),
+                    plan_reference=plan_id,
+                    moment=datetime.now(UTC),
+                )
                 continue
 
             column = dialect.quote_identifier(str(change.column_name))
@@ -1262,12 +1727,16 @@ def _assert_untouched_since_apply(
         where = identity.where_clause(dialect)
         binds = identity.bind_values(entry["row_key"])
 
-        if entry["operation"] == "deduplicate":
+        if entry["operation"] in ("deduplicate", "quarantine"):
+            # A moved or deleted row that exists again would be inserted a
+            # second time by the undo — the same exposure, whichever operation
+            # emptied the row.
+            verb = "moved" if entry["operation"] == "quarantine" else "deleted"
             cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
             if cursor.fetchone() is not None:
                 problems.append(
                     f"{entry['table_name']} row {entry['row_key']!r}: the plan "
-                    "deleted this row and it exists again; reverting would "
+                    f"{verb} this row and it exists again; reverting would "
                     "insert a second copy"
                 )
             continue
@@ -1373,6 +1842,24 @@ def revert(
                 _reinsert_deleted_row(cursor, dialect, table, identity, entry)
                 continue
 
+            if entry["operation"] == "quarantine":
+                # The row goes back from the log (the audit trail is the
+                # source of truth, so a revert works even if the destination
+                # table was altered or dropped since), and the destination
+                # copy is removed by the same key. A missing destination row
+                # deletes zero rows — the log already restored the data.
+                _reinsert_deleted_row(cursor, dialect, table, identity, entry)
+                evidence = entry["after_value"]
+                destination = dialect.qualified_identifier(
+                    str(evidence["quarantine_schema"]),
+                    str(evidence["quarantine_table"]),
+                )
+                cursor.execute(
+                    f"DELETE FROM {destination} WHERE {identity.where_clause(dialect)}",
+                    identity.bind_values(entry["row_key"]),
+                )
+                continue
+
             column = dialect.quote_identifier(str(entry["column_name"]))
             cursor.execute(
                 f"UPDATE {table} SET {column} = {dialect.parameter_placeholder} "
@@ -1399,5 +1886,6 @@ __all__ = [
     "apply_cleansing",
     "cleanse_apply",
     "cleanse_plan",
+    "quarantine_ddl",
     "revert",
 ]

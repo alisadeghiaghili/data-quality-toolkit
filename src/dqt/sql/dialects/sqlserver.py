@@ -631,6 +631,46 @@ class SqlServerDialect:
             statement = f"{statement} ORDER BY {', '.join(order_by)}"
         return statement
 
+    def quarantine_table_ddl(
+        self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
+    ) -> tuple[str, ...]:
+        """Create the destination as a type-exact copy, then add evidence.
+
+        T-SQL's ``SELECT * INTO`` copies every column definition exactly —
+        lengths, precision, nullability — without copying constraints,
+        which is what a destination wants. A hand-written CREATE from the
+        discovered type name would not work: the catalogue reports
+        ``nvarchar`` without a length, and a guessed length truncates.
+        ``ALTER TABLE ADD`` takes no ``COLUMN`` keyword in T-SQL, and the
+        evidence columns are ``NVARCHAR(MAX)``: T-SQL's ``TEXT`` is
+        deprecated, and an ISO-8601 string timestamp sorts, is
+        unambiguous across engines, and binds without a driver-specific
+        datetime adapter. (``TIMESTAMP`` in T-SQL is a *rowversion*, not a
+        date — naming the evidence column that would have been a row
+        version counter, not a moment.)
+
+        Args:
+            source_ref: The already-qualified source table.
+            dest_ref: The already-qualified destination table.
+            evidence_columns: The evidence column names, in order.
+
+        Returns:
+            The SELECT INTO statement, then one ALTER per evidence column.
+
+        Example:
+            statements = SqlServerDialect().quarantine_table_ddl(
+                "[s]", "[d]", ["a"]
+            )
+            assert statements[0].startswith("SELECT")
+        """
+        return (
+            f"SELECT * INTO {dest_ref} FROM {source_ref} WHERE 1=0",
+            *(
+                f"ALTER TABLE {dest_ref} ADD {self.quote_identifier(name)} NVARCHAR(MAX)"
+                for name in evidence_columns
+            ),
+        )
+
     def sampled_table_expression(
         self,
         qualified_table: str,

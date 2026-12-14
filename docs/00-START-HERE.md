@@ -137,9 +137,15 @@ without one.
 - **Cleansing** (DQT-05) — the `cleanse_plan` / `cleanse_apply` / `revert`
   triple, with a persisted log, an apply-time fingerprint check, and a
   revert-time staleness check that refuses to overwrite post-apply edits
-  (NEW-N). The legacy `apply_cleansing` is deprecated and warns. Held by
-  `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
-  `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`.
+  (NEW-N). The legacy `apply_cleansing` is deprecated and warns. The fourth
+  operation (added 2026-12-14, parity Phase 1.7a) is **quarantine**: rule-
+  invalid rows are *moved* to a DBA-owned destination table with their
+  reason, reversibly — DQT performs no DDL (`quarantine_ddl()` generates the
+  destination; plan-time validation refuses a missing or incompatible one
+  with the DDL in the error). v1: NOT NULL / RANGE / CONDITIONAL_NOT_NULL.
+  Held by `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
+  `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`,
+  `test_quarantine_plan_apply.py`.
 - **Read-only enforcement** (DQT-03) — SQLite opens `mode=ro`; PostgreSQL sets
   a read-only transaction; SQL Server is advisory and *probes the login's real
   write permissions* — a verified read-only login opens silently, a writable

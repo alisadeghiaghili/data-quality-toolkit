@@ -101,6 +101,10 @@ SUBMODULE_API = {
         "apply_cleansing",
         "cleanse_apply",
         "cleanse_plan",
+        # Added 2026-12-14 for the quarantine operation (parity Phase 1.7a):
+        # the DDL generator the DBA runs to create the destination table.
+        # Additive — the promise's other names are unchanged.
+        "quarantine_ddl",
         "revert",
     },
     "dqt.bridges": {"ColumnMissingness", "MissingnessBridge", "MissingnessReport"},

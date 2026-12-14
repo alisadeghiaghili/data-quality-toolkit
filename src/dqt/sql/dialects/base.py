@@ -435,6 +435,39 @@ class Dialect(Protocol):
         """
         ...
 
+    def quarantine_table_ddl(
+        self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
+    ) -> tuple[str, ...]:
+        """The statements that create a type-exact quarantine destination.
+
+        Added 2026-12-14 for parity Phase 1.7a. The destination must hold
+        every source column with a type that accepts the source's values —
+        a guessed length truncates, a guessed precision rounds money — so
+        the engine copies the definition itself: ``SELECT INTO`` /
+        ``CREATE TABLE AS SELECT ... WHERE 1=0``, then one ``ALTER ADD``
+        per evidence column. The evidence values are strings on every
+        dialect by decision: an ISO-8601 timestamp sorts, is unambiguous
+        across engines, and binds without a driver-specific datetime
+        adapter. The column *names* come from the caller (the quarantine
+        contract's fixed names); the syntax and types are the dialect's.
+
+        The statements run in order and are returned as a tuple so a caller
+        can execute them one per statement where the driver requires it.
+
+        Args:
+            source_ref: The already-qualified source table.
+            dest_ref: The already-qualified destination table.
+            evidence_columns: The evidence column names, in order.
+
+        Returns:
+            The copy statement first, then one ALTER per evidence column.
+
+        Example:
+            statements = dialect.quarantine_table_ddl('"src"', '"dst"', ["a"])
+            assert len(statements) == 2
+        """
+        ...
+
     def sampled_table_expression(
         self,
         qualified_table: str,

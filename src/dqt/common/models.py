@@ -1366,7 +1366,9 @@ class CleansingConfig:
         column_name: Target column name, or ``None`` for table-level operations
             (e.g. deduplication).
         operation: One of ``"standardize"``, ``"deduplicate"``,
-            ``"lookup_correct"``.
+            ``"lookup_correct"``, ``"quarantine"`` (added 2026-12-14,
+            parity Phase 1.7a: move rule-invalid rows to a DBA-owned
+            destination table with evidence, reversibly).
         params: Operation-specific parameters (see each operation's docstring).
         schema_name: Optional schema qualifier.  Defaults to ``None``.
         enabled: Set to ``False`` to skip this config without removing it.
@@ -1383,7 +1385,7 @@ class CleansingConfig:
 
     table_name: str
     column_name: str | None
-    operation: Literal["standardize", "deduplicate", "lookup_correct"]
+    operation: Literal["standardize", "deduplicate", "lookup_correct", "quarantine"]
     params: dict[str, Any] = field(default_factory=dict)
     schema_name: str | None = None
     enabled: bool = True

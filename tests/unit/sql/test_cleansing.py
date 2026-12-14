@@ -494,7 +494,7 @@ class TestSchemaScopedIdentity:
             )
         ]
 
-        identities = _resolve_identities(cfg, configs, get_dialect_for(cfg))
+        identities, _tables = _resolve_identities(cfg, configs, get_dialect_for(cfg))
 
         assert "t" in identities
 
@@ -544,6 +544,6 @@ class TestSchemaScopedIdentity:
             )
         ]
 
-        identities = _resolve_identities(cfg, configs, get_dialect_for(cfg))
+        identities, _tables = _resolve_identities(cfg, configs, get_dialect_for(cfg))
 
         assert "t" in identities
