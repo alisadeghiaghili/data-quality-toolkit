@@ -28,7 +28,10 @@ Profiling opens the connection read-only and cannot be made to write —
 `run()`'s call graph contains no path that mutates. Cleansing does write, and
 is reached only by calling it deliberately: `cleanse_plan()` computes and
 stores a change set without touching anything, `cleanse_apply(plan_id)`
-executes that stored plan, and `revert(plan_id)` undoes it. The legacy
+executes that stored plan, and `revert(plan_id)` undoes it. The fourth
+operation, **quarantine**, moves rule-invalid rows to a destination table you
+own instead of deleting them — with their reason, reversibly, and with no DDL
+from DQT (it generates the destination; you create it). The legacy
 `apply_cleansing()` remains reversible only by hand, and only while you still
 hold the log it returns — prefer the triple.
 
@@ -45,11 +48,17 @@ implying they are the same:
 | PostgreSQL | a read-only session | the server |
 | SQL Server | an ODBC access-mode hint | **nobody** |
 
-On SQL Server the hint is advisory. DQT emits a `RuntimeWarning` saying so and
-still refuses to build a mutating statement itself, but a write that reaches
-the server will land. **Connect with a read-only login there.** There is a
-test asserting the write lands, so the limitation cannot quietly stop being
-true without someone noticing.
+On SQL Server the hint is advisory — but DQT no longer warns you blindly.
+Opening a `read_only=True` connection **probes the login's real permissions**
+(`fn_my_permissions`): a verified read-only login opens **silently**, because
+silence is what a guarantee should sound like; a login that can write gets a
+`RuntimeWarning` **naming the permissions it holds**; and a probe that cannot
+run falls back to the plain advisory warning. DQT still refuses to build a
+mutating statement itself, but a write that reaches the server will land.
+**Connect with a read-only login there** — the recipe is in
+`examples/mssql_read_only_login.sql`, and a live-server test asserts both
+directions, so the limitation cannot quietly stop being true without someone
+noticing.
 
 Full audit: `DQT-critical-review.md`.
 
@@ -88,17 +97,29 @@ computed with SQL, against the live database, without extracting the data.
   column reports no mean rather than a misleading zero.
 - **Diagnostics** — turn statistics into structured, evidence-carrying issues.
   All six dimensions.
-- **Rules** — declarative checks from YAML or JSON, five column-scoped and three
-  table-scoped.
+- **Rules** — declarative checks from YAML or JSON: thirteen expressions over
+  a closed set (five column-scoped, eight table-scoped — composite keys,
+  undeclared foreign keys, conditional requirements, cross-table
+  reconciliation, freshness, volume ranges, schema shape), with optional
+  two-tier thresholds, row filters, sample failing rows, and per-rule
+  enable/disable.
+- **Alerts** — outbound webhook actions on a completed run, with a trigger
+  ladder (`all` / `on_failure` / `on_critical_failure` / `warning`), a
+  bounded payload, and the URL masked as a credential would be.
+- **Candidate rules** — `dqt suggest-rules` reads what a profile measured
+  and proposes the rules that would keep it measured: a file for a human to
+  review, never applied.
 - **Metrics and storage** — per-run metrics and issues persisted to a local
   SQLite store, scored per column, per table and per run.
 - **Monitoring** — every metric records how far it moved since the previous
   run. A **fall** past a configured tolerance is reported; an improvement never
   is, and a metric seen for the first time has no drift rather than zero drift.
-- **Reporting** — a self-contained HTML report with score bars and severity
-  badges, and optionally a printable **PDF** (`pip install "dqt[pdf]"`, then
-  `dqt profile --pdf`). Persian renders correctly in both. The PDF is behind an
-  extra because every PDF library is heavy and a lean install is worth more.
+- **Reporting** — a self-contained HTML report with score bars, severity
+  badges, per-rule verdicts and sample failing rows, a machine-readable JSON
+  export (`--json-out`) for CI and dashboards, and optionally a printable
+  **PDF** (`pip install "dqt[pdf]"`, then `dqt profile --pdf`). Persian
+  renders correctly in both. The PDF is behind an extra because every PDF
+  library is heavy and a lean install is worth more.
 - **Read-only HTTP API and dashboard** — an optional FastAPI surface over the
   stored results, with server-rendered screens: overview, run, **columns**
   (every statistic profiling computed), issues, and rules with a pass-rate
@@ -197,13 +218,24 @@ without a stable row locator. The refusal names the fix: give the table a key.
 ## Rules
 
 Rules are declarative, defined in YAML or JSON, and compile to set-based SQL —
-never a row-by-row loop. Eight expressions — five column-scoped (`NOT NULL`,
-`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`) and three **table-scoped**, compiled
-once per table: `UNIQUE_TOGETHER` (a composite key the schema does not
-declare), `FOREIGN_KEY` (referential integrity for relationships the database
-does *not* enforce, which is where orphans accumulate), and
-`CONDITIONAL_NOT_NULL` ("when `status` is `shipped`, `shipped_at` must be
-set").
+never a row-by-row loop. **Thirteen expressions**, over a closed set: five
+column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`) and eight
+**table-scoped**, compiled once per table. The table-scoped family:
+`UNIQUE_TOGETHER` (a composite key the schema does not declare),
+`FOREIGN_KEY` (referential integrity for relationships the database does
+*not* enforce, which is where orphans accumulate), `CONDITIONAL_NOT_NULL`
+("when `status` is `shipped`, `shipped_at` must be set"), the reconciliation
+pair `ROW_COUNT_MATCH` / `AGGREGATE_MATCH` (this table against a reference
+table, with an explicit tolerance), and the monitoring trio `FRESHNESS` (is
+data still arriving?), `ROW_COUNT` (did the load land a plausible number?)
+and `SCHEMA_MATCH` (did the migration keep the shape?). Unknown expressions
+are rejected rather than executed — the closed set is what keeps a rule file
+from becoming an arbitrary-SQL escape hatch.
+
+Count-based rules carry optional rule-level knobs: a two-tier `thresholds`
+ladder (`warn` before `fail`, counts or percents), a `filter` row subset,
+`sample_rows` (up to five failing rows in the evidence), and `enabled`.
+`docs/GETTING-STARTED.md` §5 covers each with its YAML.
 
 No rule takes SQL from you: identifiers are quoted and checked against the
 table, values are bound parameters.
@@ -211,9 +243,13 @@ table, values are bound parameters.
 **Rules on the same table share one scan.** Each check compiles to aggregate
 expressions rather than to a statement, and the checks over a table are run as
 a single `SELECT`. Twenty rules on your busiest table cost one pass, not
-twenty. The one exception is a `REFERENCE` rule pointing at a reference
-*table*: it needs a join, and a join changes which rows the other aggregates
-would see, so it pays its own scan.
+twenty. The exceptions pay their own scan, and say so: a `REFERENCE` rule
+pointing at a reference *table* (a join changes which rows the other
+aggregates would see), the reconciliation pair (one-row derived tables — the
+shape that answers even on empty tables), and filtered rules (a WHERE that
+narrows rows is never shareable with an unfiltered check; two rules sharing
+one filter share its scan). `SCHEMA_MATCH` pays none — it compares the
+discovered column metadata, and no query runs for it at all.
 
 If the database rejects a batched statement, DQT retries its checks one at a
 time — so a mistake in one rule costs you that rule's verdict, not the whole
@@ -334,6 +370,7 @@ echo "exit=$?"
 | Document | What it covers |
 |---|---|
 | [`docs/00-START-HERE.md`](docs/00-START-HERE.md) | Entry point: source-of-truth hierarchy and verified state of the code. |
+| [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) | The tour: connections, rules (every expression and knob), the dashboard, cleansing and quarantine, alerts, CI gating. |
 | [`docs/CONVENTIONS-DQT.md`](docs/CONVENTIONS-DQT.md) | Scope, vocabulary, safety model, supported dialects. |
 | [`docs/CONVENTIONS-DQT-data-model.md`](docs/CONVENTIONS-DQT-data-model.md) | Classes, aggregation contract, storage schema. |
 | [`docs/API-STABILITY.md`](docs/API-STABILITY.md) | What the public API promises, and how a name leaves it. |

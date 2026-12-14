@@ -241,7 +241,10 @@ execution, and it should not be relaxed into a raw-SQL escape hatch without the
 allowlist and privilege model described in `CONVENTIONS-DQT.md` §1 (S6). Tests:
 `tests/unit/sql/test_rules.py` (including
 `test_unknown_expression_produces_error_issue`),
-`tests/unit/sql/test_table_rules.py` (the three table-level expressions),
+`tests/unit/sql/test_table_rules.py` (the three original table-level
+expressions; the reconciliation and volume/freshness ones have their own
+files — `test_reconciliation_rules.py`,
+`test_volume_freshness_schema_rules.py`),
 `tests/unit/sql/test_rules_grouped.py` (`REFERENCE`),
 `tests/unit/sql/test_reconciliation_rules.py` (the two reconciliation
 expressions, including the empty-table verdicts and the live-localhost CLI

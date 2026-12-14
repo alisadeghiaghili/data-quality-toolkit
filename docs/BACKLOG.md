@@ -793,6 +793,30 @@ Either alone narrows the silent-loss surface; both together close it.
 Until one lands, rule authors must pick dimensions from the closed set —
 the reconciliation docs say so explicitly.
 
+### `NEW-R` · The `Rule` dataclass is documented as converted by the rules engine — the conversion does not exist — **open**
+
+**Severity:** low — an inaccurate docstring claim, no behavioural impact ·
+**Found:** 2026-12-14, during the quarantine work (parity Phase 1.7a):
+`common/models.py::Rule` says rules "are loaded from YAML/JSON via
+`RuleConfig` and converted to `Rule` instances by the rules engine", but
+`apply_rules` consumes `RuleConfig` directly and no such conversion exists
+anywhere in `src/`. `CONVENTIONS-DQT-data-model.md` §2.5 repeats the claim.
+
+This is the defect class this file exists to record: a docstring describing
+behaviour no test covers — and `AGENTS.md` forbids exactly that ("a docstring
+may only describe behaviour a passing test covers").
+
+Two candidate fixes, both owner-shaped:
+
+1. **Fix the documents** — say what is true: `Rule` is the domain shape the
+   data model describes; the engine consumes `RuleConfig`. Small, honest,
+   and it leaves `Rule` as a documented-but-unwired name.
+2. **Wire the conversion** — make the engine actually consume `Rule`. That
+   changes `apply_rules`' public surface (frozen by contract) for a
+   conversion that would be field-for-field identical today.
+
+Recorded, not fixed: out of scope for the work that found it.
+
 ## 3. Open design questions — owner decisions, not agent decisions
 
 Each of these is a place where the conventions in this doc set propose something
