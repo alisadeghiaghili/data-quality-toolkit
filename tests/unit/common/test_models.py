@@ -468,6 +468,73 @@ class TestRuleConfig:
                 expression="NOT NULL",
             )
 
+    def test_an_out_of_set_dimension_is_refused_at_construction(self) -> None:
+        """NEW-Q: a dimension outside the closed six is refused before it can run.
+
+        Before this guard, a rule file carrying e.g. ``dimension: accuracy``
+        ran normally and its findings were then silently dropped at
+        persistence by the store's CHECK constraint — the run reported
+        success and the findings were gone. The refusal must happen before
+        any issue exists: an error issue stamped with an out-of-set
+        dimension would itself be refused by the store.
+        """
+        with pytest.raises(ValidationError, match="accuracy"):
+            RuleConfig(
+                name="rule1",
+                dimension="accuracy",
+                severity="error",
+                scope=RuleScope(),
+                expression="NOT NULL",
+            )
+
+    @pytest.mark.parametrize("dimension", sorted(get_args_of_dq_dimension()))
+    def test_every_dimension_of_the_closed_set_is_accepted(self, dimension: str) -> None:
+        """The guard refuses exactly the complement of the closed set — no member of it."""
+        cfg = RuleConfig(
+            name="rule1",
+            dimension=dimension,
+            severity="error",
+            scope=RuleScope(),
+            expression="NOT NULL",
+        )
+        assert cfg.dimension == dimension
+
+    def test_dimension_matching_is_exact_not_case_insensitive(self) -> None:
+        """``Completeness`` is as out-of-set as ``banana``.
+
+        The storage CHECK — and the ``DQDimension`` Literal mypy enforces —
+        are exact lowercase membership, and a guard more lenient than the
+        store would only move the failure from load time to persistence
+        time, which is the hole this closes.
+        """
+        with pytest.raises(ValidationError, match="Completeness"):
+            RuleConfig(
+                name="rule1",
+                dimension="Completeness",
+                severity="error",
+                scope=RuleScope(),
+                expression="NOT NULL",
+            )
+
+    def test_a_persian_spelling_of_a_dimension_is_refused(self) -> None:
+        """The guard is membership in the closed set — not an encoding guess.
+
+        ``صحت`` is the Persian word for the very dimension the stale
+        document used to name (``accuracy``). `AGENTS.md` makes non-ASCII
+        input a first-class test target: a Persian dimension must be
+        refused by the closed set exactly like its English counterpart,
+        and the refusal must name it so the round trip through the error
+        message survives the script unchanged.
+        """
+        with pytest.raises(ValidationError, match="صحت"):
+            RuleConfig(
+                name="rule1",
+                dimension="صحت",
+                severity="error",
+                scope=RuleScope(),
+                expression="NOT NULL",
+            )
+
     def test_params_passed_through(self) -> None:
         cfg = RuleConfig(
             name="email_regex",

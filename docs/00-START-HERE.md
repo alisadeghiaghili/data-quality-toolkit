@@ -185,8 +185,12 @@ without one.
   `common/models.py::DQDimension` and the storage `CHECK` have always said
   `referential_integrity` — the document was the stale side, and a rule
   file written from it would have had its issues silently dropped at
-  persistence. See BACKLOG NEW-Q.) Held by
-  `test_validity_and_timeliness.py`, `test_uniqueness_and_consistency.py`.
+  persistence. BACKLOG NEW-Q and NEW-Y were fixed 2026-12-15: `RuleConfig`
+  refuses an out-of-set dimension at construction, and `save_run` raises on
+  a constraint violation and rolls back instead of dropping the row.) Held
+  by `test_validity_and_timeliness.py`,
+  `test_uniqueness_and_consistency.py`, `test_models.py` (dimension guard),
+  `test_storage.py` (save strictness).
 - **Reporting** — HTML always; PDF behind the `pdf` extra, with a packaged font
   and Persian shaping. Held by `test_pdf_report.py`, `test_report_charts.py`,
   `test_report_contract.py`.

@@ -290,7 +290,7 @@ No CLI-level rule-file flag exists; this fix only closes the config-file path.
 
 ---
 
-### `NEW-Y` · `save_run` uses `OR IGNORE`, which swallows CHECK violations
+### `NEW-Y` · `save_run` uses `OR IGNORE`, which swallows CHECK violations — **fixed**
 
 `save_run` inserts with `INSERT OR IGNORE` so that re-saving a run is
 idempotent — a deliberate and correct choice for the `runs` row.
@@ -313,6 +313,57 @@ second changes what `save_run` raises. Both are more than a drive-by.
 Reachable in practice only through a hand-built `DQMetric`, since
 `DQDimension` is a `Literal` that `mypy --strict` enforces at every call site
 inside DQT.
+
+**Fixed 2026-12-15**, on branch `fix-new-q-new-y-dimension-integrity`,
+together with NEW-Q — the owner chose both of the entry's candidate homes,
+in measured form:
+
+- **Idempotency moved to keyed `ON CONFLICT ... DO NOTHING`** on all four
+  inserts: `ON CONFLICT(run_id)` for `runs`, `ON CONFLICT(issue_id)` for
+  `run_issues`, `ON CONFLICT(run_id, rule_name)` for `run_rule_results`,
+  and targetless `ON CONFLICT DO NOTHING` for `run_metrics` — its
+  idempotency key is the expression-based UNIQUE index (the COALESCEd
+  natural key), which a conflict target cannot express. The entry called
+  this "a schema change"; it is not — every key already existed and the DDL
+  is untouched. That assessment is corrected here rather than quietly.
+- **Constraint violations now raise.** Measured, not remembered: SQLite
+  resolves key conflicts under `DO NOTHING` but raises `IntegrityError`
+  for CHECK and NOT NULL violations, and the failing save rolls back — a
+  refused save persists nothing, not even the `runs` row inserted before
+  the bad issue.
+- **The pipeline contains the failure** (the entry's second option): a save
+  that raises becomes `StageError(stage="persist")` with `status="failed"`,
+  and the HTML report still renders — `run()` keeps its contract of
+  reporting rather than raising.
+
+The "reachable only through a hand-built `DQMetric`" caveat above was
+already too narrow when written: NEW-Q's found case was the rules path, and
+`DQIssue.dimension` is a free-form `str`. Both ends are now closed — at load
+time (NEW-Q's `RuleConfig` guard) and at save time (this fix).
+
+Held by
+`tests/unit/common/test_storage.py::TestSaveRunIsStrictAboutConstraints` (an
+out-of-set issue dimension raises; a refused save persists nothing —
+rollback, not a half-written run; a negative target count raises, proving
+the fix is the statement family, not one column) and
+`tests/unit/sql/test_pipeline.py::TestPersistenceIsStrictAndContained`. The
+idempotency the old `OR IGNORE` provided is pinned by the pre-existing
+re-save tests, which stayed green through the rewrite.
+
+Transcript (red → fix → green), `storage.py` + `pipeline.py` stashed:
+
+```
+$ python -m pytest tests/unit/common/test_storage.py tests/unit/sql/test_pipeline.py \
+    -k "StrictAboutConstraints or StrictAndContained"          # pre-fix
+FAILED ...::test_an_issue_with_an_out_of_set_dimension_raises       (DID NOT RAISE)
+FAILED ...::test_a_refused_save_persists_nothing                    (DID NOT RAISE; runs row survived)
+FAILED ...::test_a_negative_target_count_raises                     (DID NOT RAISE)
+FAILED ...::test_a_persistence_failure_is_reported_as_a_failed_run  (IntegrityError escaped run())
+4 failed
+
+$ python -m pytest ...                                          # post-fix
+4 passed
+```
 
 ---
 
@@ -782,7 +833,7 @@ $ python -m pytest tests/unit/sql/test_table_rules.py -k EmptyTables   # post-fi
 2 passed
 ```
 
-### `NEW-Q` · A rule dimension outside the closed set is silently dropped at persistence — **open**
+### `NEW-Q` · A rule dimension outside the closed set is silently dropped at persistence — **fixed**
 
 **Severity:** high — silent loss of findings, the repo's founding failure
 mode · **Found:** 2026-12-13, a reconciliation test written against a
@@ -817,6 +868,61 @@ What remains open, for the owner:
 Either alone narrows the silent-loss surface; both together close it.
 Until one lands, rule authors must pick dimensions from the closed set —
 the reconciliation docs say so explicitly.
+
+**Fixed 2026-12-15**, on branch `fix-new-q-new-y-dimension-integrity`. The
+owner chose **both** homes; the first landed in a form the entry did not
+anticipate, and the reason is worth recording:
+
+1. **The guard is a construction-time validator on `RuleConfig.dimension`,
+   not a compile-time error issue.** Option 1's "error-severity issue before
+   any query runs" cannot work as written: `_evaluation_error_issue` stamps
+   `dimension=rule.dimension` onto the issue it produces, so a refusal for
+   a bad dimension would emit an issue carrying the bad dimension — an
+   issue the store's own CHECK refuses. Before NEW-Y that issue was
+   silently dropped (the refusal invisible); after NEW-Y the save would
+   raise on it (the run crashing on its own error report). A
+   construction-time validator fires before any issue exists — the same
+   pattern as the `name_must_be_slug` validator beside it, and the runtime
+   twin of `DQMetric.__post_init__`. Membership is exact, matching the
+   storage CHECK: `Completeness`, `صحت` and `accuracy` are all refused.
+2. **NEW-Y landed with it** (see that entry): the persistence half —
+   `ON CONFLICT` strictness, rollback, and the contained `persist` stage
+   error. "Both together close it," as this entry predicted.
+3. **The CLI exit path came with it, because the guard made it wrong.**
+   `load_rules` wraps a rule's `ValidationError` in a `ValueError`, and
+   `dqt check` did not catch it: a refused file surfaced as a traceback and
+   exit 1 — telling a CI job the data has problems when the run never
+   happened (the NEW-V misclassification, for this input class; measured
+   before the fix with a space-in-name rule file). `dqt check` now converts
+   it to `ConfigurationError` → exit 3, naming the file and the offending
+   value. The `profile` path needed no change: its `_settle` containment
+   already turns the load failure into `StageError` + `status="partial"`.
+
+Behaviour change, stated plainly: a rule file carrying an out-of-set
+dimension now fails at load instead of running — for `check`, exit 3 naming
+the file; for `profile`, the rules stage degrades the run to `partial` with
+the dimension named in `stage_errors`. Files that were already correct see
+no change; a parametrized test pins that all six closed-set values construct
+cleanly.
+
+Held by `test_models.py::TestRuleConfig` (refusal, six-value acceptance,
+exact case matching, a Persian spelling refused by membership),
+`test_config_loader.py::test_invalid_rule_dimension`,
+`test_cli_serve_and_check.py::test_a_rule_file_with_an_out_of_set_dimension_exits_three`,
+and `test_pipeline.py::TestPersistenceIsStrictAndContained::test_a_rule_file_with_a_bad_dimension_degrades_the_run_to_partial`
+— the end-to-end reproduction: before the fix that run reported `success`
+while losing its findings.
+
+Transcript (red → fix → green), `models.py` + `cli.py` stashed:
+
+```
+$ python -m pytest ... -k "out_of_set_dimension or closed_set or case_insensitive \
+    or persian_spelling or invalid_rule_dimension or bad_dimension"   # pre-fix
+F......FFFFF    →  6 failed (the 6 passers are the closed-set acceptance guards)
+
+[restore]
+............   →  12 passed
+```
 
 ### `NEW-R` · The `Rule` dataclass is documented as converted by the rules engine — the conversion does not exist — **open**
 

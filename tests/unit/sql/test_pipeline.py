@@ -8,6 +8,7 @@ stage isolation, and RunStore persistence.
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -392,3 +393,110 @@ class _BrokenFacet:
     def __exit__(self, *_exc_info: object) -> None:
         if self._original is not None:
             setattr(DQTPipeline, self._name, self._original)
+
+
+class TestPersistenceIsStrictAndContained:
+    """NEW-Y end to end: the store refuses, the run reports, nothing is silent.
+
+    Two halves of one contract. ``save_run`` raises on a constraint violation
+    instead of dropping the row (the storage-level tests live in
+    ``test_storage.py``); the pipeline must not turn that into a crash —
+    ``run()`` reports rather than raises (the CLI contract), so the failure
+    is contained as a named stage error, the status reads ``failed``, and the
+    HTML report still renders so the DBA can see what happened.
+    """
+
+    def _pipeline(
+        self, tmp_path: Path, db_file: str, rule_files: list[str] | None = None
+    ) -> DQTPipeline:
+        """Build a DQTPipeline over *db_file* with a temp store and report dir.
+
+        Args:
+            tmp_path: Base directory for the store and report outputs.
+            db_file: SQLite file DSN path.
+            rule_files: Optional rule-file paths for the pipeline config.
+
+        Returns:
+            The configured pipeline.
+
+        Example:
+            pipe = self._pipeline(tmp_path, db_file)
+        """
+        return DQTPipeline(
+            ConnectionConfig(id="t", dsn=f"sqlite:///{db_file}"),
+            DQPipelineConfig(connection_id="t", rule_files=rule_files or []),
+            store_path=tmp_path / "runs.db",
+            report_dir=tmp_path,
+        )
+
+    def test_a_persistence_failure_is_reported_as_a_failed_run(
+        self, tmp_path: Path, make_sqlite_db, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A save the store refuses ends the run as failed — with a report.
+
+        Hand-built failure, hand-built expectation: the save raises
+        ``IntegrityError`` naming the CHECK it violated; ``run()`` must not
+        propagate it, must name the stage, must read ``failed`` (a stage that
+        could not run at all fails the run), and must still write the report.
+        """
+        db_file = make_sqlite_db(
+            "persist-fail.db",
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT);",
+        )
+
+        def refuse(_store: RunStore, _result: object) -> None:
+            raise sqlite3.IntegrityError(
+                "CHECK constraint failed: dimension IN ('completeness', ...)"
+            )
+
+        monkeypatch.setattr(RunStore, "save_run", refuse)
+
+        result, report_path = self._pipeline(tmp_path, db_file).run()
+
+        assert result.status == "failed"
+        persist_errors = [e for e in result.stage_errors if e.stage == "persist"]
+        assert persist_errors, f"no persist stage error: {result.stage_errors}"
+        assert "CHECK constraint failed" in persist_errors[0].message
+        assert report_path.exists()
+
+    def test_a_rule_file_with_a_bad_dimension_degrades_the_run_to_partial(
+        self, tmp_path: Path, make_sqlite_db
+    ) -> None:
+        """NEW-Q through the pipeline: refused at load, named in the report.
+
+        Before the guard, this file loaded, the rule ran, and its findings
+        were silently dropped at persistence while the run reported success —
+        the founding failure mode of the repository. With the guard, the load
+        fails, the rules stage is contained as a stage error naming the
+        dimension, the run continues without those rules and reads
+        ``partial``, and no out-of-set issue can exist to lose.
+        """
+        db_file = make_sqlite_db(
+            "bad-dimension.db",
+            """
+            CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT);
+            INSERT INTO customers VALUES (1, NULL);
+            """,
+        )
+        bad_rules = tmp_path / "bad-dimension-rules.yaml"
+        bad_rules.write_text(
+            """
+rules:
+  - name: email_present
+    dimension: accuracy
+    severity: error
+    scope: {table_pattern: "customers", column_pattern: "email"}
+    expression: NOT NULL
+    params: {}
+""",
+            encoding="utf-8",
+        )
+
+        result, report_path = self._pipeline(tmp_path, db_file, rule_files=[str(bad_rules)]).run()
+
+        assert result.status == "partial"
+        rule_errors = [e for e in result.stage_errors if e.stage == "apply_rules"]
+        assert rule_errors, f"no apply_rules stage error: {result.stage_errors}"
+        assert "accuracy" in rule_errors[0].message
+        assert not [i for i in result.issues if i.dimension == "accuracy"]
+        assert report_path.exists()

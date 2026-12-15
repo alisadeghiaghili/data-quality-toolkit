@@ -376,9 +376,12 @@ exactly why these rules answer even on empty tables.
 **Use `consistency` as the dimension.** The closed set is completeness,
 validity, uniqueness, consistency, referential_integrity and timeliness —
 there is no `accuracy` dimension (`00-START-HERE` said so until 2026-12-13;
-it was the stale side). Until BACKLOG NEW-Q is fixed, a rule whose dimension
-is outside the closed set runs normally and its findings are then **silently
-dropped at persistence** — so spell the dimension exactly as above.
+it was the stale side). A rule whose dimension is outside the closed set is
+now **refused at load time** (BACKLOG NEW-Q, fixed 2026-12-15): `dqt check`
+exits 3 naming the file and the offending value, and a `profile` run
+continues without those rules, reporting the refusal as a stage error.
+Spelling is exact — `Completeness` with a capital letter is as invalid as
+`accuracy`.
 
 ### Volume, freshness and schema verdicts
 

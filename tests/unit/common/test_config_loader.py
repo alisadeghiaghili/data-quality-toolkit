@@ -258,6 +258,28 @@ class TestLoadRules:
         with pytest.raises(ValueError, match="Validation failed"):
             load_rules(p)
 
+    def test_invalid_rule_dimension(self, tmp_yaml):
+        """NEW-Q: the stale ``accuracy`` spelling is refused at load, by name.
+
+        This is the exact value the old ``00-START-HERE`` documented: the
+        file used to load, the rule used to run, and its findings used to
+        vanish at persistence. The load failure names both the file and the
+        offending dimension, so the fix is one word.
+        """
+        p = tmp_yaml(
+            "bad_dim.yaml",
+            """
+            rules:
+              - name: some_rule
+                dimension: accuracy
+                severity: error
+                scope: {}
+                expression: NOT NULL
+        """,
+        )
+        with pytest.raises(ValueError, match="accuracy"):
+            load_rules(p)
+
 
 class TestLoadRulesFromFiles:
     def test_merge_override(self, tmp_yaml):

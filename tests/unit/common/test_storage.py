@@ -7,6 +7,8 @@ isolated, and leave no files on disk.
 
 from __future__ import annotations
 
+import sqlite3
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +19,7 @@ from dqt.common.models import (
     DQIssue,
     DQMetric,
     PipelineResult,
+    RuleRunResult,
 )
 from dqt.common.storage import RunStore
 
@@ -221,6 +224,97 @@ class TestSaveRun:
         assert "dsn" not in runs[0]
         for v in runs[0].values():
             assert "://" not in str(v), "DSN-like string found in runs row"
+
+
+# ---------------------------------------------------------------------------
+# save_run constraint strictness (NEW-Y)
+# ---------------------------------------------------------------------------
+
+
+class TestSaveRunIsStrictAboutConstraints:
+    """NEW-Y: a save the schema refuses raises — it never silently drops rows.
+
+    ``save_run`` used to insert with ``INSERT OR IGNORE`` so re-saving a run
+    stayed idempotent; the side effect was that constraint violations were
+    ignored too — a ``DQIssue`` carrying an out-of-set dimension was dropped
+    without a word and the run saved without it (BACKLOG NEW-Y, and the
+    persistence half of NEW-Q). Measured SQLite semantics, not remembered
+    ones: ``ON CONFLICT ... DO NOTHING`` resolves key conflicts — the
+    idempotency the re-save tests pin — while CHECK and NOT NULL violations
+    raise ``IntegrityError``. The failing save rolls back its transaction:
+    a refused save persists nothing, not even the runs row inserted before
+    the bad issue.
+    """
+
+    def _result_with_bad_issue(self, simple_result: PipelineResult) -> PipelineResult:
+        """Return *simple_result* with one hand-built out-of-set-dimension issue.
+
+        Args:
+            simple_result: The valid fixture result to extend.
+
+        Returns:
+            A result whose issues carry one ``dimension="accuracy"`` entry —
+            the exact value the stale 00-START-HERE documented, hand-built
+            because the rules path now refuses it at load time.
+
+        Example:
+            result = self._result_with_bad_issue(simple_result)
+        """
+        bad = DQIssue(
+            issue_id="iss-bad",
+            run_id="run-001",
+            dimension="accuracy",
+            severity="error",
+            message="Hand-built issue with an out-of-set dimension.",
+            evidence={},
+            table_name="customers",
+            column_name="email",
+            rule_name="never_persists",
+        )
+        return replace(simple_result, issues=[*simple_result.issues, bad])
+
+    def test_an_issue_with_an_out_of_set_dimension_raises(
+        self, store: RunStore, simple_result: PipelineResult
+    ) -> None:
+        """The row the CHECK refuses must surface, not disappear."""
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            store.save_run(self._result_with_bad_issue(simple_result))
+
+    def test_a_refused_save_persists_nothing(
+        self, store: RunStore, simple_result: PipelineResult
+    ) -> None:
+        """Rollback, not a half-written run.
+
+        The runs row is inserted before the issues; when the bad issue raises
+        the transaction rolls back and even that row must be gone — a store
+        holding a run with no issues, when the run had issues, is the silent
+        corruption NEW-Y exists to end.
+        """
+        with pytest.raises(sqlite3.IntegrityError):
+            store.save_run(self._result_with_bad_issue(simple_result))
+
+        assert store.load_runs() == []
+        assert store.load_issues("run-001") == []
+
+    def test_a_negative_target_count_raises(
+        self, store: RunStore, simple_result: PipelineResult
+    ) -> None:
+        """The strictness is not about dimensions specifically.
+
+        Every CHECK in the schema now raises through ``save_run`` — a
+        negative target count is the second shape, proving the fix is the
+        statement family, not one column's constraint.
+        """
+        bad_summary = RuleRunResult(
+            run_id="run-001",
+            rule_name="impossible",
+            targets_checked=-1,
+            targets_failed=0,
+            targets_error=0,
+        )
+        result = replace(simple_result, rules_run=[bad_summary])
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            store.save_run(result)
 
 
 # ---------------------------------------------------------------------------

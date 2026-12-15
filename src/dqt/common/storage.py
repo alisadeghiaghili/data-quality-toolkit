@@ -403,14 +403,33 @@ class RunStore:
 
         Writes one row to ``runs``, N rows to ``run_metrics`` (one per
         :class:`~dqt.common.models.DQMetric` in *result*), and M rows to
-        ``run_issues`` (one per :class:`~dqt.common.models.DQIssue`).
+        ``run_issues`` (one per :class:`~dqt.common.models.DQIssue`), and one
+        row per summary to ``run_rule_results``.
 
-        If a run with the same ``run_id`` already exists, the entire save is
-        skipped (idempotent insert via ``INSERT OR IGNORE``).
+        Re-saving a run whose ``run_id`` is already stored is idempotent: each
+        insert names its own key (``ON CONFLICT ... DO NOTHING``), so a
+        duplicate row is skipped while every *constraint* violation still
+        raises. This used to be ``INSERT OR IGNORE``, which ignored constraint
+        violations too — a ``DQIssue`` whose dimension was outside the closed
+        set was dropped without a word and the run saved without it (BACKLOG
+        NEW-Y). The semantics are measured, not remembered: SQLite resolves
+        key conflicts under ``DO NOTHING`` but raises ``IntegrityError`` for
+        CHECK and NOT NULL violations. A failing save rolls back its
+        transaction — a refused save persists nothing, not a partial run.
+
+        ``run_metrics``' idempotency key is the expression-based UNIQUE index
+        (the COALESCEd natural key), which a conflict target cannot express,
+        so that one insert carries no target.
 
         Args:
             result: A fully populated :class:`~dqt.common.models.PipelineResult`
                 produced by ``DQTPipeline.run()``.
+
+        Raises:
+            sqlite3.IntegrityError: If any row violates a table constraint —
+                for example a dimension outside the closed set, or a negative
+                target count. The transaction rolls back; nothing from this
+                save is persisted.
 
         Example::
 
@@ -419,9 +438,10 @@ class RunStore:
         with self._transaction() as conn:
             conn.execute(
                 """
-                INSERT OR IGNORE INTO runs
+                INSERT INTO runs
                     (run_id, connection_id, started_at, ended_at, status, dqt_version)
                 VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO NOTHING
                 """,
                 (
                     result.run_id,
@@ -434,27 +454,30 @@ class RunStore:
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO run_metrics
+                INSERT INTO run_metrics
                     (run_id, schema_name, table_name, column_name,
                      dimension, metric_name, score, value, metadata)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO NOTHING
                 """,
                 [self._metric_row(result.run_id, m) for m in result.metrics],
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO run_issues
+                INSERT INTO run_issues
                     (issue_id, run_id, schema_name, table_name, column_name,
                      dimension, severity, message, evidence, rule_name)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(issue_id) DO NOTHING
                 """,
                 [self._issue_row(i) for i in result.issues],
             )
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO run_rule_results
+                INSERT INTO run_rule_results
                     (run_id, rule_name, targets_checked, targets_failed, targets_error)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, rule_name) DO NOTHING
                 """,
                 [
                     (

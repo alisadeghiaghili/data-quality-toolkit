@@ -390,7 +390,17 @@ class DQTPipeline:
             result.status = "success"
 
         # Stage 8: persist
-        self._persist(result)
+        # NEW-Y made persistence strict: a row the schema refuses now raises
+        # instead of being silently dropped. A save that fails is still a
+        # reported failure, not a crash -- run() reports rather than raises
+        # (the CLI contract), the stage is named in stage_errors, the status
+        # reads failed (a stage that could not run at all fails the run), and
+        # the report is still written so the DBA can see what happened.
+        try:
+            self._persist(result)
+        except Exception as exc:  # noqa: BLE001 - the failure is the report
+            _record("persist", exc)
+            result.status = "failed"
 
         # Stage 9: HTML report
         self._report_dir.mkdir(parents=True, exist_ok=True)

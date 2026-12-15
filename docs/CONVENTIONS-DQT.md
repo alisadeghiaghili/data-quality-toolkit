@@ -62,16 +62,20 @@ Rules:
   emitted. It MUST NOT be scored 1.0 by default. A dimension nobody measured is
   not a dimension everybody passed.
 
-> **⚠ Honoured for `DQMetric` since `NEW-A` (2026-09-05); `DQIssue` only at
-> storage time.** `DQMetric.dimension` is now `DQDimension | None` — the
+> **⚠ Honoured for `DQMetric` since `NEW-A` (2026-09-05); for `DQIssue` at
+> load time and storage time since 2026-12-15 (`NEW-Q`, `NEW-Y`) — not yet
+> at the type level.** `DQMetric.dimension` is `DQDimension | None` — the
 > closed six-value `Literal`, exported from `dqt` — with raw measurements
 > moved to a separate `metric_name` field; `__post_init__` enforces exactly
 > one of the two, and the storage DDL carries `CHECK` constraints on
 > `run_metrics.dimension`, `run_issues.dimension`, `run_issues.severity` and
-> `runs.status` (`tests/unit/common/test_storage_constraints.py`). The
-> remaining gap: `DQIssue.dimension` is still a free-form `str` in
-> `common/models.py`, so the closed set binds it only once it reaches the
-> store, not at the type level.
+> `runs.status` (`tests/unit/common/test_storage_constraints.py`). A
+> `RuleConfig` with an out-of-set `dimension` is refused at construction
+> (exact match, like the CHECK), and `save_run` raises on a constraint
+> violation and rolls the save back — the silent-drop path is closed at
+> both ends. The remaining gap is the type annotation: `DQIssue.dimension`
+> is still a free-form `str` in `common/models.py`, so mypy cannot catch a
+> hand-built bad value before `save_run` does.
 
 ### 0.2 Severity (closed set)
 
@@ -87,7 +91,8 @@ Rules:
 > Tested in `tests/unit/sql/test_pipeline.py`
 > (`test_a_failed_run_is_still_persisted`,
 > `test_a_missing_rule_file_downgrades_to_partial`,
-> `test_a_broken_facet_is_persisted_as_partial`).
+> `test_a_broken_facet_is_persisted_as_partial`,
+> `test_a_persistence_failure_is_reported_as_a_failed_run`).
 
 ---
 
