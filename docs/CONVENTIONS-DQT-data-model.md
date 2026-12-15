@@ -227,23 +227,27 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly thirteen values, normalised to upper
+The `expression` field accepts exactly fourteen values, normalised to upper
 case and dispatched in `sql/rules.py`: five column-level — `NOT NULL`,
-`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE` — six table-level
+`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE` — seven table-level
 (`TABLE_LEVEL_EXPRESSIONS`) — `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
-`CONDITIONAL_NOT_NULL`, and the three added 2026-12-13 (parity Phase 1.3a):
+`CONDITIONAL_NOT_NULL`, the three added 2026-12-13 (parity Phase 1.3a):
 `FRESHNESS` (newest timestamp vs `max_age` + `unit`, minute/hour/day; naive
 values read as UTC; an empty table is a finding), `ROW_COUNT` (absolute
 `min`/`max` range; neither bound refused) and `SCHEMA_MATCH` (compares the
-two tables' discovered column metadata — no query runs) — and two
-cross-table reconciliation expressions (added 2026-12-13, parity Phase 1.2)
-— `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` — which compare a table against
-`params.reference_table` with an explicit `tolerance` / `tolerance_percent`
-and, for the latter, `column` and `aggregate` from the closed set
-SUM/AVG/MIN/MAX/COUNT. `DATE_GAP` is deliberately absent pending
-dialect-level date functions and settled gap semantics (parity 1.3b). The
-same thirteen are documented for users in `docs/GETTING-STARTED.md`. Unknown expressions are
-rejected with an `error` issue rather than executed. **Preserve this.** It is
+two tables' discovered column metadata — no query runs) — and `DATE_GAP`
+(added 2026-12-15, parity Phase 1.3b: the business days missing from the
+span between a date column's MIN and MAX; `params.column`,
+`exclude_weekends`, `exclude_dates`; the one check whose verdict comes from
+a bounded rows fetch — the day *set*, not a count — and the one table-level
+count expression whose percent thresholds have a denominator, the business
+days in the span) — and two cross-table reconciliation expressions (added
+2026-12-13, parity Phase 1.2) — `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` —
+which compare a table against `params.reference_table` with an explicit
+`tolerance` / `tolerance_percent` and, for the latter, `column` and
+`aggregate` from the closed set SUM/AVG/MIN/MAX/COUNT. The same fourteen
+are documented for users in `docs/GETTING-STARTED.md`. Unknown expressions
+are rejected with an `error` issue rather than executed. **Preserve this.** It is
 the single design decision keeping rule files from being arbitrary code
 execution, and it should not be relaxed into a raw-SQL escape hatch without the
 allowlist and privilege model described in `CONVENTIONS-DQT.md` §1 (S6). Tests:
@@ -257,6 +261,11 @@ files — `test_reconciliation_rules.py`,
 `tests/unit/sql/test_reconciliation_rules.py` (the two reconciliation
 expressions, including the empty-table verdicts and the live-localhost CLI
 runs).
+`tests/unit/sql/test_date_gap_rules.py` (the coverage walk: settled
+semantics hand-derived from the seed, caps, refusals, driver-shape parsing,
+CLI end-to-end), with the live engines in
+`tests/integration/test_postgresql.py::TestDateGapOnPostgresql` and
+`tests/integration/test_sqlserver.py::TestDateGapOnSqlServer`.
 
 ---
 

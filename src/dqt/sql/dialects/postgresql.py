@@ -422,6 +422,61 @@ class PostgresqlDialect:
             return statement
         return f"{statement} LIMIT {limit}"
 
+    def bounded_distinct_select_sql(
+        self,
+        qualified_table: str,
+        quoted_column: str,
+        where_clause: str | None,
+        limit: int,
+    ) -> str:
+        """Build a ``SELECT DISTINCT`` bounded by PostgreSQL's trailing ``LIMIT``.
+
+        ``DISTINCT`` rides in the expression slot here because PostgreSQL's
+        limit is a suffix: ``SELECT DISTINCT "d" FROM "t" LIMIT 5`` is
+        valid, and the limit applies to the distinct rows. SQL Server
+        composes the same statement differently — see its own method.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            quoted_column: The already-quoted column to distinct over.
+            where_clause: Optional predicate body, without ``WHERE``.
+            limit: Maximum distinct rows to return.
+
+        Returns:
+            The assembled statement with ``LIMIT <n>`` appended.
+
+        Raises:
+            ValueError: If *limit* is not positive.
+
+        Example:
+            sql = PostgresqlDialect().bounded_distinct_select_sql('"t"', '"d"', None, 5)
+            assert sql == 'SELECT DISTINCT "d" FROM "t" LIMIT 5'
+        """
+        return self.limited_select_sql(
+            qualified_table, [f"DISTINCT {quoted_column}"], where_clause, limit
+        )
+
+    def supports_date_gap(self, data_type: str) -> bool:
+        """Whether the coverage walk can fetch and walk this type's dates.
+
+        PostgreSQL has a true ``date`` type, and v1's settled semantics
+        walk date columns only: every other type is refused by name,
+        ``timestamp`` included — day-truncating a timestamp is a settled
+        semantics decision (which day boundary, which timezone frame),
+        not a v1 guess.
+
+        Args:
+            data_type: The column's declared type.
+
+        Returns:
+            ``True`` only for the ``date`` type.
+
+        Example:
+            assert PostgresqlDialect().supports_date_gap("date") is True
+            assert PostgresqlDialect().supports_date_gap("timestamp") is False
+        """
+        return normalized_type_name(data_type) == "date"
+
     def quarantine_table_ddl(
         self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
     ) -> tuple[str, ...]:

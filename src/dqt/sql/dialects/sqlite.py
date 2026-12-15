@@ -499,6 +499,62 @@ class SqliteDialect:
             return statement
         return f"{statement} LIMIT {limit}"
 
+    def bounded_distinct_select_sql(
+        self,
+        qualified_table: str,
+        quoted_column: str,
+        where_clause: str | None,
+        limit: int,
+    ) -> str:
+        """Build a ``SELECT DISTINCT`` bounded by SQLite's trailing ``LIMIT``.
+
+        ``DISTINCT`` rides in the expression slot here because SQLite's
+        limit is a suffix: ``SELECT DISTINCT "d" FROM "t" LIMIT 5`` is
+        valid, and the limit applies to the distinct rows. SQL Server
+        composes the same statement differently — see its own method.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            quoted_column: The already-quoted column to distinct over.
+            where_clause: Optional predicate body, without ``WHERE``.
+            limit: Maximum distinct rows to return.
+
+        Returns:
+            The assembled statement with ``LIMIT <n>`` appended.
+
+        Raises:
+            ValueError: If *limit* is not positive.
+
+        Example:
+            sql = SqliteDialect().bounded_distinct_select_sql('"t"', '"d"', None, 5)
+            assert sql == 'SELECT DISTINCT "d" FROM "t" LIMIT 5'
+        """
+        return self.limited_select_sql(
+            qualified_table, [f"DISTINCT {quoted_column}"], where_clause, limit
+        )
+
+    def supports_date_gap(self, data_type: str) -> bool:
+        """Whether the coverage walk can fetch and walk this type's dates.
+
+        SQLite has no true date type: its date convention is ISO-8601
+        text (this repo's own seed convention), and any orderable type
+        can carry it. The gate is therefore the FRESHNESS one —
+        everything except the unorderable ``BLOB`` qualifies — and a
+        value that is not a date fails loudly at verdict time instead of
+        being silently skipped.
+
+        Args:
+            data_type: The column's declared type.
+
+        Returns:
+            ``True`` unless the type is one this engine cannot order.
+
+        Example:
+            assert SqliteDialect().supports_date_gap("TEXT") is True
+            assert SqliteDialect().supports_date_gap("BLOB") is False
+        """
+        return normalized_type_name(data_type) not in _UNORDERED_TYPES
+
     def quarantine_table_ddl(
         self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
     ) -> tuple[str, ...]:

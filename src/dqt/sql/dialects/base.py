@@ -435,6 +435,42 @@ class Dialect(Protocol):
         """
         ...
 
+    def bounded_distinct_select_sql(
+        self,
+        qualified_table: str,
+        quoted_column: str,
+        where_clause: str | None,
+        limit: int,
+    ) -> str:
+        """Build a ``SELECT DISTINCT`` bounded by this dialect's limit syntax.
+
+        Added 2026-12-15 for parity 1.3b (``DATE_GAP``): the walk needs the
+        *set* of distinct values, bounded, and the two limit syntaxes cannot
+        carry ``DISTINCT`` through :meth:`limited_select_sql`'s expression
+        slot — SQL Server requires ``SELECT DISTINCT TOP (n) col``, with
+        ``TOP`` *after* ``DISTINCT``, while PostgreSQL and SQLite append
+        ``LIMIT n``. One dialect method keeps each engine's composition
+        correct where a shared string could not.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            quoted_column: The already-quoted column to distinct over.
+            where_clause: Optional predicate body, without ``WHERE``.
+            limit: Maximum distinct rows to return. Must be positive.
+
+        Returns:
+            A ``SELECT DISTINCT`` statement carrying this dialect's row
+            limit.
+
+        Raises:
+            ValueError: If *limit* is not positive.
+
+        Example:
+            sql = dialect.bounded_distinct_select_sql('"t"', '"d"', None, 5)
+            assert "DISTINCT" in sql
+        """
+        ...
+
     def quarantine_table_ddl(
         self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
     ) -> tuple[str, ...]:
@@ -606,6 +642,31 @@ class Dialect(Protocol):
 
         Example:
             assert dialect.supports_distinct("integer") is True
+        """
+        ...
+
+    def supports_date_gap(self, data_type: str) -> bool:
+        """Whether the DATE_GAP coverage walk (parity 1.3b) is meaningful here.
+
+        Asked per engine because the answer is per-engine truth. PostgreSQL
+        and SQL Server have a true ``date`` type, and v1's settled semantics
+        walk date columns only: every other type is refused by name,
+        ``timestamp`` included, because day-truncating a timestamp is a
+        settled semantics decision, not a v1 guess. SQLite has no true date
+        type — its date convention is ISO-8601 text (this repo's own seed
+        convention) — so its gate is the FRESHNESS one: orderable types
+        qualify, and a value that is not a date fails loudly at verdict
+        time instead of being silently skipped.
+
+        Args:
+            data_type: The column's declared type, as schema discovery
+                reported it. Matched case-insensitively.
+
+        Returns:
+            ``True`` when the engine may fetch and walk this type's dates.
+
+        Example:
+            assert dialect.supports_date_gap("date") is True
         """
         ...
 

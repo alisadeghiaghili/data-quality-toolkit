@@ -97,10 +97,10 @@ computed with SQL, against the live database, without extracting the data.
   column reports no mean rather than a misleading zero.
 - **Diagnostics** — turn statistics into structured, evidence-carrying issues.
   All six dimensions.
-- **Rules** — declarative checks from YAML or JSON: thirteen expressions over
-  a closed set (five column-scoped, eight table-scoped — composite keys,
+- **Rules** — declarative checks from YAML or JSON: fourteen expressions over
+  a closed set (five column-scoped, nine table-scoped — composite keys,
   undeclared foreign keys, conditional requirements, cross-table
-  reconciliation, freshness, volume ranges, schema shape), with optional
+  reconciliation, freshness, volume ranges, schema shape, date coverage), with optional
   two-tier thresholds, row filters, sample failing rows, and per-rule
   enable/disable.
 - **Alerts** — outbound webhook actions on a completed run, with a trigger
@@ -218,8 +218,8 @@ without a stable row locator. The refusal names the fix: give the table a key.
 ## Rules
 
 Rules are declarative, defined in YAML or JSON, and compile to set-based SQL —
-never a row-by-row loop. **Thirteen expressions**, over a closed set: five
-column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`) and eight
+never a row-by-row loop. **Fourteen expressions**, over a closed set: five
+column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`) and nine
 **table-scoped**, compiled once per table. The table-scoped family:
 `UNIQUE_TOGETHER` (a composite key the schema does not declare),
 `FOREIGN_KEY` (referential integrity for relationships the database does
@@ -228,9 +228,11 @@ column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`) and eight
 pair `ROW_COUNT_MATCH` / `AGGREGATE_MATCH` (this table against a reference
 table, with an explicit tolerance), and the monitoring trio `FRESHNESS` (is
 data still arriving?), `ROW_COUNT` (did the load land a plausible number?)
-and `SCHEMA_MATCH` (did the migration keep the shape?). Unknown expressions
-are rejected rather than executed — the closed set is what keeps a rule file
-from becoming an arbitrary-SQL escape hatch.
+and `SCHEMA_MATCH` (did the migration keep the shape?), plus `DATE_GAP`
+(are business days missing between the first and last date a column holds?
+— the coverage walk, added 2026-12-15). Unknown expressions are rejected
+rather than executed — the closed set is what keeps a rule file from
+becoming an arbitrary-SQL escape hatch.
 
 Count-based rules carry optional rule-level knobs: a two-tier `thresholds`
 ladder (`warn` before `fail`, counts or percents), a `filter` row subset,
