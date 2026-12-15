@@ -13,6 +13,8 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-15
+
 ### Added
 
 - **SQL Server `regex` follows the server, not the version — a capability
