@@ -804,3 +804,104 @@ class TestReconciliationAcrossSqlServer:
         issues, runs = self._run_rule("ROW_COUNT_MATCH", {"reference_table": empty}, empty)
         assert runs[0].targets_error == 0
         assert issues == []
+
+
+class TestEmptyTableVerdictsAcrossSqlServer:
+    """The NEW-P fix must hold on live SQL Server, not just in SQLite unit tests.
+
+    The mirror of ``TestEmptyTableVerdictsAcrossPostgresql``: ``UNIQUE_TOGETHER``
+    and ``FOREIGN_KEY`` compile to a one-row derived table since 2026-12-15,
+    and T-SQL is the dialect where the old scalar-subquery shape was most
+    likely to break silently — bracket quoting, ``TOP``-less aggregates and
+    the anti-join all had to survive the move into the FROM clause. An empty
+    table answers its verdict, and a row inserted afterwards is still found.
+    """
+
+    @pytest.fixture
+    def parent_and_empty(self) -> Iterator[tuple[str, str]]:
+        """Create a two-row parent and an empty child, drop both afterwards.
+
+        Yields:
+            ``(parent, empty)`` table names.
+
+        Example:
+            def test_something(parent_and_empty):
+                parent, empty = parent_and_empty
+        """
+        parent = f"dqt_parent_{uuid.uuid4().hex[:8]}"
+        empty = f"{parent}_empty"
+        _execute(
+            f"CREATE TABLE {parent} (id INT NOT NULL PRIMARY KEY)",
+            f"INSERT INTO {parent} (id) VALUES (1), (2)",
+            f"CREATE TABLE {empty} (id INT NOT NULL PRIMARY KEY, parent_id INT NULL)",
+        )
+        yield parent, empty
+        _execute(f"DROP TABLE IF EXISTS {empty}", f"DROP TABLE IF EXISTS {parent}")
+
+    def _run_rule(
+        self, expression: str, params: dict[str, object], table: str
+    ) -> tuple[list[DQIssue], list[Any]]:
+        """Evaluate one table-level rule against the live server.
+
+        Args:
+            expression: UNIQUE_TOGETHER or FOREIGN_KEY.
+            params: The rule's parameters.
+            table: The target table name.
+
+        Returns:
+            The issues and per-rule summaries.
+
+        Example:
+            issues, runs = self._run_rule("FOREIGN_KEY", {...}, "t")
+        """
+        rule = RuleConfig(
+            name=f"tbl_{expression.lower()}",
+            dimension=(
+                "uniqueness" if expression == "UNIQUE_TOGETHER" else "referential_integrity"
+            ),
+            severity="error",
+            scope=RuleScope(table_pattern=table),
+            expression=expression,
+            params=params,
+        )
+        config = ConnectionConfig(id="mssql", dsn=str(SQLSERVER_DSN))
+        return apply_rules("run-empty-mssql", config, [rule], discover_schema(config))
+
+    def test_unique_together_on_an_empty_table_is_a_verdict(
+        self, parent_and_empty: tuple[str, str]
+    ) -> None:
+        """Zero rows, zero duplicated combinations: a pass, not an error."""
+        _, empty = parent_and_empty
+        issues, runs = self._run_rule("UNIQUE_TOGETHER", {"columns": ["id", "parent_id"]}, empty)
+        assert runs[0].targets_error == 0
+        assert issues == []
+
+    def test_foreign_key_on_an_empty_table_is_a_verdict(
+        self, parent_and_empty: tuple[str, str]
+    ) -> None:
+        """Zero child rows, zero orphans: a pass — the populated parent is
+        the point, the emptiness that matters is the checked table's."""
+        parent, empty = parent_and_empty
+        issues, runs = self._run_rule(
+            "FOREIGN_KEY",
+            {"columns": ["parent_id"], "references_table": parent, "references_columns": ["id"]},
+            empty,
+        )
+        assert runs[0].targets_error == 0
+        assert issues == []
+
+    def test_the_shape_still_detects_an_orphan_inserted_afterwards(
+        self, parent_and_empty: tuple[str, str]
+    ) -> None:
+        """The fix must not pass by computing nothing: one orphan row
+        inserted into the empty table is found, with its hand-derived count."""
+        parent, empty = parent_and_empty
+        _execute(f"INSERT INTO {empty} (id, parent_id) VALUES (1, 99)")
+        issues, runs = self._run_rule(
+            "FOREIGN_KEY",
+            {"columns": ["parent_id"], "references_table": parent, "references_columns": ["id"]},
+            empty,
+        )
+        assert runs[0].targets_error == 0
+        assert len(issues) == 1
+        assert issues[0].evidence["orphan_rows"] == 1

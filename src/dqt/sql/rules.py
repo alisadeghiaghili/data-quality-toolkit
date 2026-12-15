@@ -194,9 +194,14 @@ def _matches_scope(
 # read back from one row. `AGENTS.md` "Performance rules" asks for exactly that: a table
 # is scanned once, not once per rule.
 #
-# The invariant that makes it safe: a fragment never carries a WHERE. A
-# predicate belonging to one rule would silently filter the rows every other
-# rule in the batch counted, so every per-rule condition lives inside a CASE.
+# The invariant that makes it safe: a fragment riding a *shared* statement
+# never carries a WHERE. A predicate belonging to one rule would silently
+# filter the rows every other rule in the batch counted, so every per-rule
+# condition in a shared batch lives inside a CASE. Checks that own their
+# statement -- the reconciliation pair and, since the NEW-P fix (2026-12-15),
+# ``UNIQUE_TOGETHER`` and ``FOREIGN_KEY`` -- compile to a one-row derived
+# table in the FROM clause and may carry their own WHERE there: it filters
+# only their own aggregates, never a neighbour's.
 
 
 #: Turns one check's slice of a result row into the issues it implies.
@@ -635,7 +640,7 @@ _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
 #: The expressions a row filter may narrow, in v1: the column-level
 #: count-based ones, whose aggregates are ordinary aggregates over
 #: unqualified columns — they run inside a filtered derived table unchanged.
-#: The table-level expressions carry subquery/CASE shapes that need
+#: The table-level expressions carry derived-table/CASE shapes that need
 #: per-fragment filter integration, and REFERENCE compares through qualified
 #: references a derived table does not carry; both are refused by name.
 _FILTERABLE_EXPRESSIONS = frozenset({"NOT NULL", "UNIQUE", "RANGE", "REGEX"})
@@ -985,7 +990,9 @@ def _compile_table_check(
 
     if expression == "UNIQUE_TOGETHER":
         columns = _require_columns(rule, "columns", table)
-        expressions, binds = _fragment_unique_together(qualified_table, columns, dialect)
+        from_clause, expressions, binds = _fragment_unique_together(
+            qualified_table, columns, dialect
+        )
         combination = ", ".join(columns)
 
         def decode_unique_together(values: Sequence[Any]) -> list[DQIssue]:
@@ -1015,7 +1022,7 @@ def _compile_table_check(
             )
 
         return _CompiledCheck(
-            rule_index, table, None, qualified_table, expressions, binds, decode_unique_together
+            rule_index, table, None, from_clause, expressions, binds, decode_unique_together
         )
 
     if expression == "FOREIGN_KEY":
@@ -1032,7 +1039,7 @@ def _compile_table_check(
         parent_table = dialect.qualified_identifier(
             rule.params.get("references_schema") or table.schema_name, parent_name
         )
-        expressions, binds = _fragment_foreign_key(
+        from_clause, expressions, binds = _fragment_foreign_key(
             qualified_table, columns, parent_table, parent_columns, dialect
         )
         child = ", ".join(columns)
@@ -1066,7 +1073,7 @@ def _compile_table_check(
             )
 
         return _CompiledCheck(
-            rule_index, table, None, qualified_table, expressions, binds, decode_foreign_key
+            rule_index, table, None, from_clause, expressions, binds, decode_foreign_key
         )
 
     if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
@@ -1158,16 +1165,16 @@ def _compile_reconciliation(
     Soda's reconciliation block: one aggregate of the target table against
     the same aggregate of a reference table, with an explicit tolerance.
 
-    The statement's shape avoids a trap the existing scalar-subquery checks
-    fall into (recorded as NEW-P): a scalar subquery in the SELECT list of
-    ``SELECT ... FROM <table>`` returns **zero rows** when the table is
-    empty — and an empty staging table is precisely when a reconciliation
-    must speak. Each side here is therefore a one-row derived table (an
-    aggregate query always returns exactly one row), and the two are CROSS
-    JOINed, so the statement answers even when both tables are empty. The
-    check pays for its own statement — the REFERENCE rule's join set the
-    precedent — because sharing one would change which rows the other
-    aggregates see.
+    The statement's shape avoids the trap that ``UNIQUE_TOGETHER`` and
+    ``FOREIGN_KEY`` used to fall into (NEW-P, fixed 2026-12-15): a scalar
+    subquery in the SELECT list of ``SELECT ... FROM <table>`` returns
+    **zero rows** when the table is empty — and an empty staging table is
+    precisely when a reconciliation must speak. Each side here is therefore
+    a one-row derived table (an aggregate query always returns exactly one
+    row), and the two are CROSS JOINed, so the statement answers even when
+    both tables are empty. The check pays for its own statement — the
+    REFERENCE rule's join set the precedent — because sharing one would
+    change which rows the other aggregates see.
 
     Args:
         run_id: The current run.
@@ -1811,16 +1818,20 @@ def _require_columns(rule: RuleConfig, key: str, table: DiscoveredTable) -> tupl
 
 def _fragment_unique_together(
     qualified_table: str, columns: tuple[str, ...], dialect: Dialect
-) -> tuple[tuple[str, ...], tuple[Any, ...]]:
-    """Return a scalar subquery counting duplicated column combinations.
+) -> tuple[str, tuple[str, ...], tuple[Any, ...]]:
+    """Return a one-row derived table counting duplicated column combinations.
 
     ``COUNT(DISTINCT a, b)`` is not portable -- PostgreSQL accepts a row
     constructor, SQLite and SQL Server do not -- so the combination is
     grouped instead and the groups with more than one row are counted.
 
-    It rides in the same ``SELECT`` as every other check on this table, as a
-    scalar subquery. The engine reads more than a single pass because of the
-    grouping, but no rule gets a statement of its own.
+    The count lives in a derived table in the ``FROM`` clause rather than in
+    a scalar subquery in the ``SELECT`` list: a scalar subquery over
+    ``SELECT ... FROM <table>`` returns **zero rows** when the table is
+    empty (NEW-P), while an aggregate query always answers exactly one row.
+    The check therefore pays for its own statement -- the shape
+    ``_compile_reconciliation`` already uses -- and no longer rides in the
+    column-level batch of the same table.
 
     Args:
         qualified_table: An already-quoted table reference.
@@ -1828,19 +1839,21 @@ def _fragment_unique_together(
         dialect: Dialect used for quoting.
 
     Returns:
-        The expression and its binds.
+        The from clause, the expression reading its single value, and the
+        binds (none: the grouping carries no literals).
 
     Example:
-        expressions, binds = _fragment_unique_together('"t"', ("a", "b"), dialect)
+        from_clause, expressions, binds = _fragment_unique_together(
+            '"t"', ("a", "b"), dialect
+        )
     """
     quoted = ", ".join(dialect.quote_identifier(name) for name in columns)
-    return (
-        (
-            f"(SELECT COUNT(*) FROM (SELECT {quoted} FROM {qualified_table} "
-            f"GROUP BY {quoted} HAVING COUNT(*) > 1) AS dqt_duplicated)",
-        ),
-        (),
+    from_clause = (
+        f"(SELECT COUNT(*) AS dqt_value FROM (SELECT {quoted} FROM {qualified_table} "
+        f"GROUP BY {quoted} HAVING COUNT(*) > 1) AS dqt_duplicated) "
+        f"AS dqt_unique_together"
     )
+    return from_clause, ("dqt_unique_together.dqt_value",), ()
 
 
 def _fragment_foreign_key(
@@ -1849,14 +1862,20 @@ def _fragment_foreign_key(
     parent_table: str,
     parent_columns: tuple[str, ...],
     dialect: Dialect,
-) -> tuple[tuple[str, ...], tuple[Any, ...]]:
-    """Return a scalar subquery counting rows whose reference is unmatched.
+) -> tuple[str, tuple[str, ...], tuple[Any, ...]]:
+    """Return a one-row derived table counting rows whose reference is unmatched.
 
     The same anti-join :mod:`dqt.sql.referential` uses for declared
     constraints, and it must get the same two things right: every column of
     the key joins at once, and a row whose own key is NULL is excluded
     before the parent side is examined. Nothing joins to NULL, so leaving
     them in counts every unset reference as broken.
+
+    The count lives in a derived table in the ``FROM`` clause rather than in
+    a scalar subquery in the ``SELECT`` list, for the reason
+    :func:`_fragment_unique_together` documents: an empty child table must
+    still answer one row (NEW-P), and only an aggregate query guarantees
+    that. The check pays for its own statement.
 
     Args:
         qualified_table: An already-quoted child table reference.
@@ -1866,10 +1885,11 @@ def _fragment_foreign_key(
         dialect: Dialect used for quoting.
 
     Returns:
-        The expression and its binds.
+        The from clause, the expression reading its single value, and the
+        binds (none: the join carries no literals).
 
     Example:
-        expressions, binds = _fragment_foreign_key(
+        from_clause, expressions, binds = _fragment_foreign_key(
             '"orders"', ("customer_id",), '"customers"', ("id",), dialect
         )
     """
@@ -1885,14 +1905,12 @@ def _fragment_foreign_key(
     )
     present = " AND ".join(f"c.{dialect.quote_identifier(name)} IS NOT NULL" for name in columns)
     probe = f"p.{dialect.quote_identifier(parent_columns[0])}"
-    return (
-        (
-            f"(SELECT COUNT(*) FROM {qualified_table} AS c "
-            f"LEFT JOIN {parent_table} AS p ON {on_terms} "
-            f"WHERE {present} AND {probe} IS NULL)",
-        ),
-        (),
+    from_clause = (
+        f"(SELECT COUNT(*) AS dqt_value FROM {qualified_table} AS c "
+        f"LEFT JOIN {parent_table} AS p ON {on_terms} "
+        f"WHERE {present} AND {probe} IS NULL) AS dqt_foreign_key"
     )
+    return from_clause, ("dqt_foreign_key.dqt_value",), ()
 
 
 def _fragment_conditional_not_null(
