@@ -27,6 +27,34 @@ Dates are the merge dates on `main`.
   the same work they always were. `CONDITIONAL_NOT_NULL` and all
   column-level rules are unchanged and still batch. Honesty-gate transcript
   in `docs/BACKLOG.md` (NEW-P).
+- **A rule file with a dimension outside the closed six no longer runs and
+  loses its findings silently (BACKLOG NEW-Q).** `RuleConfig` now refuses an
+  out-of-set `dimension` at construction — exact membership in the closed
+  set, the runtime twin of `DQMetric.__post_init__` and the same pattern as
+  the name-slug validator beside it. The stale `accuracy` spelling was the
+  found case: such a file used to load, run, and have its issues dropped at
+  persistence while the run reported success. `dqt check` refuses the file
+  at load with exit 3; a `profile` run degrades the rules stage to
+  `partial` with the dimension named in `stage_errors`. Honesty-gate
+  transcript in `docs/BACKLOG.md` (NEW-Q).
+- **`RunStore.save_run` no longer swallows constraint violations (BACKLOG
+  NEW-Y).** The four inserts moved from `INSERT OR IGNORE` to keyed
+  `ON CONFLICT ... DO NOTHING` (targetless for `run_metrics`, whose
+  idempotency key is an expression-based UNIQUE index): re-saving a run
+  stays idempotent, but a CHECK or NOT NULL violation now raises
+  `sqlite3.IntegrityError` and rolls the whole save back — a refused save
+  persists nothing. The pipeline contains a persistence failure as
+  `StageError(stage="persist")` with `status="failed"`, and the report
+  still renders. Honesty-gate transcript in `docs/BACKLOG.md` (NEW-Y).
+
+### Changed
+
+- **`dqt check` exits 3, not 1-with-a-traceback, on an invalid rule file.**
+  `load_rules` wraps a rule's pydantic `ValidationError` in a `ValueError`;
+  the check handler now converts it to `ConfigurationError` per the NEW-V
+  contract — a configuration problem never exits as a data verdict. This
+  covers every rule-config validation error (dimension, name, params,
+  severity), not just the new dimension guard.
 
 ## [1.12.0] — 2026-12-14
 

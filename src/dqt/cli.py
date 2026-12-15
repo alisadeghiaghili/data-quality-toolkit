@@ -784,7 +784,15 @@ def _cmd_check(args: argparse.Namespace) -> int:
         if resolved in seen:
             continue
         seen.add(resolved)
-        rules.extend(load_rules(path))
+        try:
+            rules.extend(load_rules(path))
+        except ValueError as exc:
+            # load_rules wraps a rule's pydantic ValidationError (an invalid
+            # dimension, name, params, ...) in a ValueError. NEW-V's contract:
+            # a configuration problem exits 3, never 1 -- exit 1 with a
+            # traceback tells a CI job the data has problems when the run
+            # never happened. Rule files are configuration.
+            raise ConfigurationError(f"rule file {path} is invalid: {exc}") from exc
 
     if not rules:
         raise ConfigurationError(

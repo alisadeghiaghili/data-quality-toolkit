@@ -1268,7 +1268,10 @@ class RuleConfig(BaseModel):
 
     Attributes:
         name: Unique rule name.  Must be a non-empty slug (no spaces).
-        dimension: Data-quality dimension this rule tests.
+        dimension: Data-quality dimension this rule tests.  Must be one of
+            the six closed-set values; anything else is refused at
+            construction (BACKLOG NEW-Q), because the store's CHECK
+            constraint would refuse its findings at persistence.
         severity: Default issue severity when this rule fails.
         scope: :class:`RuleScope` specifying target schemas/tables/columns.
         expression: A DSL keyword from the closed set the rules engine
@@ -1346,6 +1349,47 @@ class RuleConfig(BaseModel):
         if " " in v:
             raise ValueError(
                 f"Rule name '{v}' must not contain spaces. Use underscores or hyphens instead."
+            )
+        return v
+
+    @field_validator("dimension")
+    @classmethod
+    def dimension_must_be_in_the_closed_set(cls, v: str) -> str:
+        """Refuse a rule dimension outside the six-value closed set (NEW-Q).
+
+        The store's CHECK constraint refuses out-of-set dimensions at
+        persistence. Before this guard, a rule carrying one — the stale
+        ``accuracy`` spelling was the found case — ran normally and its
+        findings were then silently dropped: the run reported success and
+        the findings were gone. Refusing at construction is the earliest
+        point that sees the rule, before any query runs and before any
+        issue exists; an error issue stamped with an out-of-set dimension
+        would itself be refused by the store.
+
+        Membership is exact, matching the storage CHECK and the
+        :data:`DQDimension` literal: a guard more lenient than the store
+        would only move the failure from load time to persistence time.
+
+        Args:
+            v: The rule dimension as written in the config.
+
+        Returns:
+            The dimension unchanged.
+
+        Raises:
+            ValueError: If *v* is not one of the six closed-set values.
+
+        Example:
+            RuleConfig(name="not-null-email", dimension="completeness", ...)
+        """
+        if v not in get_args_of_dq_dimension():
+            allowed = ", ".join(sorted(get_args_of_dq_dimension()))
+            raise ValueError(
+                f"Rule dimension '{v}' is not one of the six in the closed set "
+                f"({allowed}). The store refuses out-of-set dimensions at "
+                "persistence, so a rule carrying one would run and then lose "
+                "its findings (BACKLOG NEW-Q). Spelling is exact — see "
+                "docs/CONVENTIONS-DQT.md section 0.1."
             )
         return v
 

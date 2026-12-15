@@ -213,6 +213,37 @@ class TestCheckRunsRulesWithoutProfiling:
 
         assert raised.value.code == 3
 
+    def test_a_rule_file_with_an_out_of_set_dimension_exits_three(
+        self,
+        make_sqlite_db: Callable[[str, str], Path],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """NEW-Q + NEW-V: a typo'd dimension is a configuration error, not a data verdict.
+
+        Before the guard, such a file loaded, the rule ran, and its findings
+        vanished at persistence. With the guard the file is refused at load
+        time -- and the refusal must exit 3 with the clean ConfigurationError
+        message: the uncaught ValueError it used to surface as exits 1 with a
+        traceback, which tells a CI job the data has problems when the run
+        never happened.
+        """
+        db_file = make_sqlite_db("check-bad-dimension.db", SEEDED)
+        bad = tmp_path / "bad-dimension.yaml"
+        bad.write_text(
+            RULES.replace("dimension: completeness", "dimension: accuracy"),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "sys.argv",
+            ["dqt", "check", "--dsn", f"sqlite:///{db_file}", "--rules", str(bad)],
+        )
+
+        with pytest.raises(SystemExit) as raised:
+            main()
+
+        assert raised.value.code == 3
+
     def test_it_computes_no_column_statistics(
         self,
         make_sqlite_db: Callable[[str, str], Path],
