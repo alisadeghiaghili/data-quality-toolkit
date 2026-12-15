@@ -13,6 +13,21 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`UNIQUE_TOGETHER` and `FOREIGN_KEY` on an empty table now answer a
+  verdict instead of an evaluation error (BACKLOG NEW-P).** The two checks
+  rode the column-level batch as scalar subqueries; `SELECT <subquery> FROM
+  <empty table>` returns zero rows, so the engine reported
+  `'NoneType' object is not iterable` for a table that is simply empty. Both
+  now compile to a one-row derived table in the FROM clause — the shape the
+  reconciliation rules have used since 1.9.0 — so an aggregate always answers
+  exactly one row and an empty table yields its verdict (0 duplicates / 0
+  orphans). The two checks pay for a statement of their own; the reads are
+  the same work they always were. `CONDITIONAL_NOT_NULL` and all
+  column-level rules are unchanged and still batch. Honesty-gate transcript
+  in `docs/BACKLOG.md` (NEW-P).
+
 ## [1.12.0] — 2026-12-14
 
 ### Fixed

@@ -727,7 +727,7 @@ and
 `tests/integration/test_sqlserver.py::TestProfilingAcrossSqlServerTypes` —
 the last run live against a local SQL Server 2022 instance.
 
-### `NEW-P` · Table-level rules error out on empty tables — **open**
+### `NEW-P` · Table-level rules error out on empty tables — **fixed**
 
 **Severity:** medium — a wrong answer in a plausible-looking report ·
 **Found:** 2026-12-13, while building the reconciliation rules (reproduced
@@ -748,14 +748,39 @@ An empty staging table is a normal state, not an edge case, so this fires
 exactly when a DBA most wants the verdict ("nothing duplicated — there is
 nothing there").
 
-**Proposed fix (not settled):** give table-level checks a one-row `FROM` —
-the reconciliation compiler (`_compile_reconciliation`) demonstrates the
-shape: each side as a derived table that always answers one row, CROSS
-JOINed. Whether existing checks should adopt that shape, or `_run_aggregate`
-should learn to read zero rows as "the subqueries' values, which were
-never fetched", is a design call: the first changes the statement shape,
-the second cannot recover values the query never returned, so the first is
-the only real option — it just needs the honesty gate's transcript.
+**Fixed 2026-12-15**, on branch `fix-new-p-empty-table-verdicts`. The design
+call the entry above deferred is settled as the BACKLOG itself predicted:
+`_run_aggregate` cannot recover values a zero-row statement never returned,
+so the statement shape changed. `UNIQUE_TOGETHER` and `FOREIGN_KEY` now
+compile to a **one-row derived table in the FROM clause** — the shape
+`_compile_reconciliation` has used since parity Phase 1.2 — instead of
+riding the column-level batch as scalar subqueries. An aggregate query
+always answers exactly one row, so an empty table yields the verdict
+(0 duplicates / 0 orphans), not an error. The two checks pay for a
+statement of their own; the grouping/anti-join work is the same reads it
+always was, no longer glued to a neighbour's statement. `CONDITIONAL_NOT_NULL`
+(a plain `SUM(CASE ...)`) and every column-level rule are untouched and
+still batch.
+
+Held by `tests/unit/sql/test_table_rules.py::TestEmptyTablesGetVerdicts`
+(two verdict tests, hand-derived: zero rows means zero violations), with
+`TestPersianFixturesOnTheTableLevelShapes` proving the new shape on Persian
+text keys per `AGENTS.md`'s Unicode rule, and
+`TestTableLevelAndColumnLevelVerdictsCoexist` proving verdict attribution
+survives the regrouping.
+
+Transcript (red → fix → green), per `docs/HONESTY-GATE.md` §2 — the fix in
+`src/dqt/sql/rules.py` stashed for the red run:
+
+```
+$ python -m pytest tests/unit/sql/test_table_rules.py -k EmptyTables   # pre-fix
+FAILED ...::test_unique_together_on_an_empty_table_is_a_verdict   (assert 1 == 0: targets_error)
+FAILED ...::test_foreign_key_on_an_empty_table_is_a_verdict       (assert 1 == 0: targets_error)
+2 failed
+
+$ python -m pytest tests/unit/sql/test_table_rules.py -k EmptyTables   # post-fix
+2 passed
+```
 
 ### `NEW-Q` · A rule dimension outside the closed set is silently dropped at persistence — **open**
 
