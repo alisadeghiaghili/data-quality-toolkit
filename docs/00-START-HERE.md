@@ -109,17 +109,19 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — thirteen expressions over a closed set; an unknown one
+- **Rules engine** — fourteen expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`. Table-level:
   `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `FRESHNESS`
   (newest timestamp vs `max_age` + `unit`; an empty table is a finding, not
   a crash), `ROW_COUNT` (absolute `min`/`max` range; neither bound is
   refused), `SCHEMA_MATCH` (compares the two tables' discovered column
-  metadata — no query runs). Cross-table reconciliation:
+  metadata — no query runs), and `DATE_GAP` (added 2026-12-15, parity 1.3b:
+  business days missing from a date column's coverage between its MIN and
+  MAX — `exclude_weekends` / `exclude_dates` remove days from the count; an
+  empty table is a finding, like FRESHNESS). Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
-  reference table, with `tolerance` / `tolerance_percent`). `DATE_GAP` is
-  deliberately absent pending dialect-level date functions (parity 1.3b).
+  reference table, with `tolerance` / `tolerance_percent`).
   Count-based rules also carry an optional two-tier `thresholds` ladder
   (`warn_at`/`fail_at` counts or percents — added 2026-12-14, parity Phase
   1.5a) and an `enabled` switch; a `--fail-on error` gate ignores the warn

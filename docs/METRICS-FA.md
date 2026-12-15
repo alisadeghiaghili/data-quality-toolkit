@@ -173,20 +173,35 @@ emit نمی‌شود** (`pipeline.py:776-777`). همان اصل قاعده‌ی 
 
 ---
 
-## ۵. عبارت‌های rule — سیزده عبارت، مجموعه‌ی بسته
+## ۵. عبارت‌های rule — چهارده عبارت، مجموعه‌ی بسته
 
 ناشناخته → **اجرا نمی‌شود** و یک `DQIssue` با severity خطا می‌گیرد
-(`rules.py:2370-2383`، بلوک `decode_unknown`).
+(`rules.py:2793-2806`، بلوک `decode_unknown`).
 
 | سطح | عبارت‌ها |
 |---|---|
 | ستون (۵) | `NOT NULL` · `UNIQUE` · `RANGE` · `REGEX` · `REFERENCE` |
-| جدول (۶) | `UNIQUE_TOGETHER` · `FOREIGN_KEY` · `CONDITIONAL_NOT_NULL` · `FRESHNESS` (جدیدترین timestamp در برابر `max_age`+`unit`؛ جدول خالی یک **یافته** است نه خطا) · `ROW_COUNT` (بازهٔ مطلق `min`/`max`؛ نبودِ هر دو bound رد می‌شود) · `SCHEMA_MATCH` (مقایسهٔ metadata کشف‌شدهٔ دو جدول — بدون هیچ query) |
+| جدول (۷) | `UNIQUE_TOGETHER` · `FOREIGN_KEY` · `CONDITIONAL_NOT_NULL` · `FRESHNESS` (جدیدترین timestamp در برابر `max_age`+`unit`؛ جدول خالی یک **یافته** است نه خطا) · `ROW_COUNT` (بازهٔ مطلق `min`/`max`؛ نبودِ هر دو bound رد می‌شود) · `SCHEMA_MATCH` (مقایسهٔ metadata کشف‌شدهٔ دو جدول — بدون هیچ query) · `DATE_GAP` (افزودهٔ 2026-12-15، parity 1.3b: روزهای کاری غایب از پوششِ بین MIN و MAX ستون تاریخ؛ `exclude_weekends`/`exclude_dates` روزها را از شمارش حذف می‌کنند؛ جدول خالی یافته است) |
 | بین‌جدولی (۲) | `ROW_COUNT_MATCH` · `AGGREGATE_MATCH` — مقایسه با `reference_table` و با `tolerance`/`tolerance_percent` صریح؛ بدون آن‌ها مقایسه **دقیق** است |
 
-`DATE_GAP` عمداً غایب است: به توابع تاریخ در سطح dialect و معنای settled
-برای gapهای آخر هفته/تعطیلات نیاز دارد — به parity 1.3b موکول شده، نه
-فراموش‌شده.
+`DATE_GAP` لند شد (2026-12-15، parity 1.3b) با معنای settled که پیش از
+نوشتنِ هر SQL ثبت و تأیید شد: gap یعنی **روز کاری غایب** در بازهٔ
+فراگیر [MIN, MAX] — نه gap تقویمی — پس جدولی که فقط روزهای کاری را دارد
+هیاهوی آخر هفته نمی‌گیرد. `exclude_weekends` و `exclude_dates` (فهرست
+ISO-8601 سخت‌گیرانه، محدود به ۳۶۶ ورودی، ارقام ASCII — تاریخ با ارقام
+فارسی به نام رد می‌شود، نه خطای خاموش) روزها را از شمارش حذف می‌کنند.
+مجموعهٔ روزها با **یک statement محدود** fetch می‌شود (قابلیت جدید
+`bounded_distinct_select_sql` — در T-SQL از نوع `SELECT DISTINCT TOP (n)`)
+چون جبرِ exclusion باید بداند کدام روزهای حذف‌شده row هم دارند؛ شمارشِ
+فقط، همان «جواب محتمل-ولی-متفاوت» را برای جدولِ آخر-هفته-دار گزارش
+می‌کرد. walk روی سقف ۳۶٬۶۰۰ روز (۱۰۰ سال) محدود است و بیش از آن به نام
+رد می‌شود. گیت تایپ per-dialect است (`supports_date_gap`): PostgreSQL و
+SQL Server فقط `date` واقعی را walk می‌کنند — timestamp به نام رد می‌شود،
+نه truncate بی‌صدا؛ SQLite گیت FRESHNESS را دارد (متن ISO قرارداد این
+ریپو است) و روزِ یک literal شبیه-timestamp، روز تقویمیِ همان stored است،
+هرگز جابه‌جا با timezone. جدول خالی یا همگی-NULL یافته است نه crash؛
+مخرجِ درصدِ آستانه را روزهای کاریِ بازه دارند — برخلاف بقیهٔ چک‌های
+شمارش‌محور سطح-جدول که درصد را به نام رد می‌کنند.
 
 ** نردبان آستانهٔ دو‌سطحی (افزودهٔ 2026-12-14، parity 1.5a):** ruleهای
 شمارش‌محور می‌توانند `thresholds` داشته باشند — `warn_at`/`fail_at`

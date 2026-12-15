@@ -29,11 +29,11 @@ Supported expressions
 |                  | all and says so rather than reporting a false result.      |
 +------------------+-----------------------------------------------------------+
 
-The closed set is thirteen expressions. The table above lists the
+The closed set is fourteen expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
-``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT`` and
-``SCHEMA_MATCH`` are table-level (one target per table, compiled with
-``column_name=None``), and ``ROW_COUNT_MATCH`` / ``AGGREGATE_MATCH``
+``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``
+and ``DATE_GAP`` are table-level (one target per table), and
+``ROW_COUNT_MATCH`` / ``AGGREGATE_MATCH``
 reconcile a table against a reference table with an explicit tolerance:
 ``params.reference_table`` (required) and ``reference_schema`` (optional)
 name the reference; ``AGGREGATE_MATCH`` additionally requires ``column``
@@ -43,8 +43,13 @@ no query at all. The reconciliation pair accepts ``tolerance`` (absolute)
 and ``tolerance_percent`` (of the reference value); absent, the comparison
 is exact. ``FRESHNESS`` requires ``column``, ``max_age`` and ``unit``
 (minute/hour/day); ``ROW_COUNT`` requires ``min`` and/or ``max``.
-``DATE_GAP`` is deliberately absent: it needs dialect-level date functions
-and settled weekend/holiday gap semantics, and is deferred (parity 1.3b).
+``DATE_GAP`` requires ``column`` and walks the span between its MIN and
+MAX for missing business days: ``params.exclude_weekends`` (bool) and
+``params.exclude_dates`` (a bounded list of strict ISO-8601 days) remove
+days from the count. It is the one table-level check whose verdict is
+computed from a bounded rows fetch rather than an aggregate row, and the
+one whose percent thresholds have a denominator — the business days in
+the span.
 
 Engine architecture
 -------------------
@@ -85,7 +90,7 @@ import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
@@ -210,6 +215,49 @@ _Decoder = Callable[[Sequence[Any]], list[DQIssue]]
 
 
 @dataclass(frozen=True, slots=True)
+class _RowsFetch:
+    """A bounded row read whose rows a check's verdict is computed from.
+
+    ``DATE_GAP`` (parity 1.3b) is the first check whose verdict comes from
+    rows rather than from an aggregate row: the exclusion algebra needs the
+    day *set*, and the set arrives by one bounded statement (the dialect's
+    own DISTINCT-with-limit composition). The statement is built at compile
+    time from dialect-owned fragments and carries no bound literals; the
+    verdict callable receives the fetched rows and returns the issues.
+
+    Attributes:
+        statement: The complete SQL to execute, as composed by the dialect.
+        verdict: Turns the fetched rows (one value per row) into issues.
+
+    Example:
+        fetch = _RowsFetch('SELECT DISTINCT "d" FROM "t" LIMIT 5', some_verdict)
+    """
+
+    statement: str
+    verdict: Callable[[Sequence[Any]], list[DQIssue]]
+
+
+def _rows_only_decode(values: Sequence[Any]) -> list[DQIssue]:
+    """The degenerate aggregate decode a rows-fetch check carries.
+
+    A ``DATE_GAP`` check contributes no aggregates: its verdict comes from
+    its rows fetch, which ``_decode_group`` runs and hands to the fetch's
+    own verdict callable. The sentinel exists so the check still satisfies
+    the decoder contract without faking an aggregate row.
+
+    Args:
+        values: The check's (empty) slice of an aggregate row.
+
+    Returns:
+        Always empty — the rows fetch replaces it.
+
+    Example:
+        assert _rows_only_decode(()) == []
+    """
+    return []
+
+
+@dataclass(frozen=True, slots=True)
 class _CompiledCheck:
     """One rule against one column, ready to be run with others.
 
@@ -238,6 +286,11 @@ class _CompiledCheck:
             key beside *from_clause*: two rules whose filters hold different
             values produce identical from_clause text but are different
             populations, and one placeholder can hold only one value.
+        rows_fetch: A bounded row read whose rows the verdict is computed
+            from (``DATE_GAP``), or None for aggregate checks. When set,
+            the aggregate fields above are degenerate: the check
+            contributes no expressions and its decode returns nothing —
+            ``_decode_group`` runs the fetch instead and keeps its verdict.
 
     Example:
         check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
@@ -253,6 +306,7 @@ class _CompiledCheck:
     sample_statement: str | None = None
     sample_binds: tuple[Any, ...] = ()
     filter_binds: tuple[Any, ...] = ()
+    rows_fetch: _RowsFetch | None = None
 
 
 def _fragment_not_null(quoted_column: str) -> tuple[tuple[str, ...], tuple[Any, ...]]:
@@ -624,6 +678,9 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
 #: thresholds ladder applies to. The rest have their own knob (FRESHNESS:
 #: max_age; ROW_COUNT: min/max; the reconciliation pair: tolerance) or
 #: produce no count at all (SCHEMA_MATCH compares shapes).
+#: DATE_GAP counts missing business days; its percent denominator is the
+#: business days in the span — the one table-level count expression that
+#: HAS a denominator, which is why it is not in _TABLE_LEVEL_COUNT_EXPRESSIONS.
 COUNT_BASED_EXPRESSIONS = frozenset(
     {
         "NOT NULL",
@@ -634,6 +691,7 @@ COUNT_BASED_EXPRESSIONS = frozenset(
         "UNIQUE_TOGETHER",
         "FOREIGN_KEY",
         "CONDITIONAL_NOT_NULL",
+        "DATE_GAP",
     }
 )
 
@@ -1093,6 +1151,9 @@ def _compile_table_check(
 
     if expression == "SCHEMA_MATCH":
         return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
+
+    if expression == "DATE_GAP":
+        return _compile_date_gap(run_id, rule, rule_index, table, dialect)
 
     when_column = _require_columns(rule, "when_column", table)
     then_column = _require_columns(rule, "then_column", table)
@@ -1763,6 +1824,355 @@ def _evaluation_error_issue(
 #: per column would evaluate the same thing once for every column in the
 #: table. ``ROW_COUNT_MATCH``/``AGGREGATE_MATCH`` carry their column in the
 #: issue, not in the compile target.
+#: How many distinct dates the bounded walk accepts before it refuses by
+#: name. 36,600 is a hundred years of days: generous for any real
+#: coverage table, and it keeps the Python walk's worst case (a set
+#: operation per day) far below a second. A span beyond the cap is a
+#: configuration surprise, not a workload to grind through — the same
+#: reasoning as bounding a regex pattern's length.
+_DATE_GAP_MAX_SPAN_DAYS = 36_600
+
+#: How many named holidays ``params.exclude_dates`` may carry. A year of
+#: daily holidays is 366 entries; the bound keeps the config a config.
+_DATE_GAP_MAX_EXCLUDE_DATES = 366
+
+#: How many missing days the evidence previews. The exact count lives in
+#: ``missing_business_days``; the preview is the actionable part, bounded
+#: by the standing rule that evidence never materialises the whole set.
+_DATE_GAP_PREVIEW_LIMIT = 10
+
+#: The strict machine format ``params.exclude_dates`` accepts: ISO-8601
+#: extended form, ASCII digits. Python's ``\d`` would also match Persian
+#: digits — the character class is deliberate, and the refusal names the
+#: format (see :func:`_parse_iso_day`).
+_ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _parse_iso_day(value: Any) -> date | None:
+    """Parse a strict ISO-8601 ``YYYY-MM-DD`` day, ASCII digits only.
+
+    ``exclude_dates`` is the machine format: Gregorian, extended form. The
+    ASCII digit class is a deliberate refusal boundary, not an oversight:
+    a Persian-digit date is named and rejected here rather than silently
+    misread, and a Persian-*calendar* date needs a calendar-system
+    decision this version does not make.
+
+    Args:
+        value: The raw parameter entry.
+
+    Returns:
+        The parsed day, or ``None`` when the entry is not the machine
+        format.
+
+    Example:
+        assert _parse_iso_day("2026-05-12") == date(2026, 5, 12)
+    """
+    if not isinstance(value, str) or not _ISO_DAY.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _parse_date_gap_value(value: Any) -> date | None:
+    """Parse one driver-returned value into the calendar day it names.
+
+    The shapes follow from each engine's truth: PostgreSQL and SQL Server
+    hand back real ``date`` objects for a ``date`` column; SQLite stores
+    this repo's convention — ISO-8601 text — so text is parsed, and a
+    timestamp-shaped literal's day is its calendar day *as stored*, never
+    timezone-shifted (the documented divergence from the strict date-only
+    gate on the other two engines). Anything else returns ``None`` and the
+    caller reports it by name rather than guessing.
+
+    Args:
+        value: One fetched distinct value.
+
+    Returns:
+        The day the value names, or ``None`` when it names no day.
+
+    Example:
+        assert _parse_date_gap_value("2026-05-05") == date(2026, 5, 5)
+        assert _parse_date_gap_value("not-a-date") is None
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+        try:
+            return datetime.fromisoformat(value).date()
+        except ValueError:
+            return None
+    return None
+
+
+def _date_gap_walk(
+    first: date,
+    last: date,
+    exclude_weekends: bool,
+    exclude_dates: set[date],
+) -> tuple[list[date], int]:
+    """Split the span into its business days and count the excluded ones.
+
+    One iteration per day of the span — bounded by the walk cap, never by
+    the table's row count. A day is excluded when it is a weekend under
+    ``exclude_weekends`` or a named holiday; the two can overlap (a
+    holiday landing on a Saturday) and a day is counted once.
+
+    Args:
+        first: The span's first day, inclusive.
+        last: The span's last day, inclusive.
+        exclude_weekends: Whether Saturday and Sunday are excluded.
+        exclude_dates: The named holidays, as days.
+
+    Returns:
+        The business days in the span, in order, and the number of
+        excluded days in it.
+
+    Example:
+        business, excluded = _date_gap_walk(date(2026, 5, 1), date(2026, 5, 3), True, set())
+        assert business == [date(2026, 5, 1)]
+        assert excluded == 2
+    """
+    business: list[date] = []
+    excluded = 0
+    day = first
+    while day <= last:
+        if (exclude_weekends and day.weekday() >= 5) or day in exclude_dates:
+            excluded += 1
+        else:
+            business.append(day)
+        day += timedelta(days=1)
+    return business, excluded
+
+
+def _compile_date_gap(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> _CompiledCheck:
+    """Compile a DATE_GAP check: are business days missing from coverage?
+
+    The settled semantics (parity 1.3b, owner-approved 2026-12-15): a gap
+    is a **missing business day** inside the inclusive span
+    ``[MIN(column), MAX(column)]``. ``params.exclude_weekends`` drops
+    Saturday and Sunday from the business-day count; ``params.exclude_dates``
+    drops named holidays (strict ISO-8601, bounded). The day *set* is
+    fetched by one bounded statement — the dialect's own DISTINCT-with-limit
+    composition — because the exclusion algebra must know which excluded
+    days also carry rows: count-only semantics would report the
+    plausible-but-different answer for a weekend-loaded table.
+
+    Cost statement (AGENTS.md): one bounded statement per target — at most
+    cap + 1 rows of one column — plus a day walk bounded by the cap, not
+    by the table's row count. This is the one check whose verdict is
+    computed from rows rather than from an aggregate row: its aggregate
+    fields are degenerate and its verdict lives in ``rows_fetch``, which
+    ``_decode_group`` runs under the same containment and retry as every
+    other check.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+
+    Returns:
+        The compiled check; its issues carry the column name.
+
+    Raises:
+        RuleEvaluationError: If the parameters do not describe a runnable
+            check, or the dialect refuses to walk the column's type.
+
+    Example:
+        check = _compile_date_gap("run-1", rule, 0, table, dialect)
+    """
+    columns = _require_columns(rule, "column", table)
+    if len(columns) != 1:
+        raise RuleEvaluationError(
+            f"DATE_GAP takes exactly one column in params.column, got {len(columns)}."
+        )
+    column = columns[0]
+
+    raw_weekends = rule.params.get("exclude_weekends", False)
+    if not isinstance(raw_weekends, bool):
+        raise RuleEvaluationError(
+            f"DATE_GAP params.exclude_weekends must be a boolean (got {raw_weekends!r})."
+        )
+
+    exclude_dates: set[date] = set()
+    raw_dates = rule.params.get("exclude_dates")
+    if raw_dates is not None:
+        if not isinstance(raw_dates, list | tuple) or len(raw_dates) > _DATE_GAP_MAX_EXCLUDE_DATES:
+            raise RuleEvaluationError(
+                f"DATE_GAP params.exclude_dates must be a list of at most "
+                f"{_DATE_GAP_MAX_EXCLUDE_DATES} ISO-8601 dates (got {raw_dates!r})."
+            )
+        for item in raw_dates:
+            holiday = _parse_iso_day(item)
+            if holiday is None:
+                raise RuleEvaluationError(
+                    f"DATE_GAP params.exclude_dates: {item!r} is not an ISO-8601 "
+                    "date (YYYY-MM-DD, ASCII digits, Gregorian calendar)."
+                )
+            exclude_dates.add(holiday)
+
+    data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
+    if not dialect.supports_date_gap(data_type):
+        raise RuleEvaluationError(
+            f"DATE_GAP over '{column}' is not meaningful on {data_type} in this "
+            "dialect: the coverage walk needs dates, and this engine refuses "
+            "that type (PostgreSQL and SQL Server walk true date columns; "
+            "SQLite walks orderable types and reports non-dates by name at "
+            "verdict time)."
+        )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+    quoted_column = dialect.quote_identifier(column)
+    statement = dialect.bounded_distinct_select_sql(
+        qualified_table,
+        quoted_column,
+        f"{quoted_column} IS NOT NULL",
+        _DATE_GAP_MAX_SPAN_DAYS + 1,
+    )
+
+    def verdict(rows: Sequence[Any]) -> list[DQIssue]:
+        if not rows:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"DATE_GAP: '{table.table_name}.{column}' has no date values "
+                        "(empty table or all NULL) -- coverage cannot be judged."
+                    ),
+                    evidence={"column": column},
+                )
+            ]
+        if len(rows) > _DATE_GAP_MAX_SPAN_DAYS:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"DATE_GAP: '{table.table_name}.{column}' holds more distinct "
+                        f"dates than the bounded-walk cap of "
+                        f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
+                        "grinding an unbounded span."
+                    ),
+                    evidence={"column": column},
+                    severity="error",
+                )
+            ]
+        parsed: list[date] = []
+        for row in rows:
+            day = _parse_date_gap_value(row[0])
+            if day is None:
+                return [
+                    _issue(
+                        run_id,
+                        rule,
+                        table,
+                        column,
+                        message=(
+                            f"DATE_GAP: '{table.table_name}.{column}' holds "
+                            f"{row[0]!r}, which is not a date on this dialect; "
+                            "coverage cannot be judged."
+                        ),
+                        evidence={"column": column},
+                        severity="error",
+                    )
+                ]
+            parsed.append(day)
+        first, last = min(parsed), max(parsed)
+        span_days = (last - first).days + 1
+        if span_days > _DATE_GAP_MAX_SPAN_DAYS:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"DATE_GAP: '{table.table_name}.{column}' spans "
+                        f"{span_days} days ({first.isoformat()} .. "
+                        f"{last.isoformat()}), beyond the bounded-walk cap of "
+                        f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
+                        "walking an unbounded span."
+                    ),
+                    evidence={"column": column, "span_days": span_days},
+                    severity="error",
+                )
+            ]
+        present = set(parsed)
+        business, excluded = _date_gap_walk(first, last, raw_weekends, exclude_dates)
+        missing = [entry for entry in business if entry not in present]
+        if not missing:
+            return []
+        preview = [entry.isoformat() for entry in missing[:_DATE_GAP_PREVIEW_LIMIT]]
+        shown = ", ".join(preview)
+        if len(missing) > len(preview):
+            shown += f", +{len(missing) - len(preview)} more"
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column,
+            message=(
+                f"DATE_GAP: {len(missing)} business day(s) missing from "
+                f"'{table.table_name}.{column}' coverage between "
+                f"{first.isoformat()} and {last.isoformat()} (span {span_days} days, "
+                f"{len(present)} present, {excluded} excluded). Earliest missing: "
+                f"{shown}."
+            ),
+            evidence={
+                "column": column,
+                "span_start": first.isoformat(),
+                "span_end": last.isoformat(),
+                "span_days": span_days,
+                "present_days": len(present),
+                "excluded_days": excluded,
+                "missing_business_days": len(missing),
+                "missing_preview": preview,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=len(missing),
+            # The denominator is the business days in the span: the one
+            # table-level count expression that has one, so percent bounds
+            # were never refused for this expression. Zero business days
+            # means zero missing days, which returned before this call.
+            total_rows=len(business),
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column,
+        qualified_table,
+        (),
+        (),
+        _rows_only_decode,
+        rows_fetch=_RowsFetch(statement, verdict),
+    )
+
+
 TABLE_LEVEL_EXPRESSIONS = frozenset(
     {
         "UNIQUE_TOGETHER",
@@ -1773,6 +2183,7 @@ TABLE_LEVEL_EXPRESSIONS = frozenset(
         "FRESHNESS",
         "ROW_COUNT",
         "SCHEMA_MATCH",
+        "DATE_GAP",
     }
 )
 
@@ -2438,6 +2849,14 @@ def _decode_group(
         width = len(check.expressions)
         issues = check.decode(values[offset : offset + width])
         offset += width
+        if check.rows_fetch is not None:
+            # The rows-fetch verdict replaces the degenerate aggregate one:
+            # one bounded statement, its rows in hand. A failure here rides
+            # the group's existing containment — retry alone, then an error
+            # issue naming the rule — like every other statement this
+            # function runs.
+            cursor.execute(check.rows_fetch.statement)
+            issues = check.rows_fetch.verdict(cursor.fetchall())
         # A non-empty decode output is the check's own "count > 0" signal —
         # every decoder returns [] at zero violations — so the sample read
         # runs exactly when the count says there is something to show.

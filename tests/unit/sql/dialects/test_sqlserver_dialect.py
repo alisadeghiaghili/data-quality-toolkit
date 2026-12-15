@@ -324,3 +324,39 @@ class TestIntrospectionSql:
 
         assert "LEFT JOIN INFORMATION_SCHEMA.TABLE_CONSTRAINTS" in normalised
         assert "LEFT JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE" in normalised
+
+
+class TestDateGapCapabilities:
+    """T-SQL is where the second capability earns its keep: ``DISTINCT``
+    must come before ``TOP``, which no shared string suffix composes."""
+
+    def test_only_the_true_date_type_qualifies(self):
+        assert SQLSERVER.supports_date_gap("date") is True
+        assert SQLSERVER.supports_date_gap("DATE") is True
+
+    def test_the_datetime_family_is_refused_by_name(self):
+        for type_name in (
+            "datetime",
+            "datetime2",
+            "smalldatetime",
+            "datetimeoffset",
+            "timestamp",
+            "varchar",
+        ):
+            assert SQLSERVER.supports_date_gap(type_name) is False, type_name
+
+    def test_bounded_distinct_puts_top_after_distinct(self):
+        assert (
+            SQLSERVER.bounded_distinct_select_sql("[t]", "[d]", "[d] IS NOT NULL", 5)
+            == "SELECT DISTINCT TOP (5) [d] FROM [t] WHERE [d] IS NOT NULL"
+        )
+
+    def test_bounded_distinct_without_where(self):
+        assert (
+            SQLSERVER.bounded_distinct_select_sql("[t]", "[d]", None, 5)
+            == "SELECT DISTINCT TOP (5) [d] FROM [t]"
+        )
+
+    def test_bounded_distinct_rejects_a_non_positive_limit(self):
+        with pytest.raises(ValueError):
+            SQLSERVER.bounded_distinct_select_sql("[t]", "[d]", None, 0)

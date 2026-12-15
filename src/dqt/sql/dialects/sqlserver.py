@@ -631,6 +631,66 @@ class SqlServerDialect:
             statement = f"{statement} ORDER BY {', '.join(order_by)}"
         return statement
 
+    def bounded_distinct_select_sql(
+        self,
+        qualified_table: str,
+        quoted_column: str,
+        where_clause: str | None,
+        limit: int,
+    ) -> str:
+        """Build a ``SELECT DISTINCT`` bounded by T-SQL's ``TOP (n)``.
+
+        This is where the dialect earns its keep twice over: ``TOP`` is a
+        prefix here, *and* T-SQL requires ``DISTINCT`` **before** it —
+        ``SELECT DISTINCT TOP (5) [d] FROM [t]``. Embedding ``DISTINCT``
+        into :meth:`limited_select_sql`'s expression slot would compose
+        ``SELECT TOP (5) DISTINCT [d]``, which SQL Server refuses; the
+        suffix dialects (PostgreSQL, SQLite) carry ``DISTINCT`` in the
+        expression slot instead, so a shared string could not serve both.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            quoted_column: The already-quoted column to distinct over.
+            where_clause: Optional predicate body, without ``WHERE``.
+            limit: Maximum distinct rows to return.
+
+        Returns:
+            The assembled statement with ``TOP (<n>)`` after ``DISTINCT``.
+
+        Raises:
+            ValueError: If *limit* is not positive.
+
+        Example:
+            sql = SqlServerDialect().bounded_distinct_select_sql("[t]", "[d]", None, 5)
+            assert sql == "SELECT DISTINCT TOP (5) [d] FROM [t]"
+        """
+        validate_row_limit(limit)
+        statement = f"SELECT DISTINCT TOP ({limit}) {quoted_column} FROM {qualified_table}"
+        if where_clause:
+            statement = f"{statement} WHERE {where_clause}"
+        return statement
+
+    def supports_date_gap(self, data_type: str) -> bool:
+        """Whether the coverage walk can fetch and walk this type's dates.
+
+        SQL Server has a true ``date`` type, and v1's settled semantics
+        walk date columns only: every other type is refused by name, the
+        ``datetime`` family included — day-truncating a ``datetime2`` is
+        a settled semantics decision (which day boundary, which frame),
+        not a v1 guess.
+
+        Args:
+            data_type: The column's declared type.
+
+        Returns:
+            ``True`` only for the ``date`` type.
+
+        Example:
+            assert SqlServerDialect().supports_date_gap("date") is True
+            assert SqlServerDialect().supports_date_gap("datetime2") is False
+        """
+        return normalized_type_name(data_type) == "date"
+
     def quarantine_table_ddl(
         self, source_ref: str, dest_ref: str, evidence_columns: Sequence[str]
     ) -> tuple[str, ...]:

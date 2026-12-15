@@ -721,3 +721,110 @@ class TestEmptyTableVerdictsAcrossPostgresql:
         assert runs[0].targets_error == 0
         assert len(issues) == 1
         assert issues[0].evidence["orphan_rows"] == 1
+
+
+@pytest.fixture
+def date_gap_table() -> Iterator[str]:
+    """A true ``date`` column with hand-counted coverage, plus a TIMESTAMP
+    sibling the strict gate must refuse; both dropped afterwards.
+
+    Span 2026-05-01 (Fri) .. 2026-05-15 (Fri) = 15 days; weekends inside:
+    05-02, 05-03, 05-09, 05-10 (4); business days 11. Rows present: every
+    business day except 05-05 and 05-12, plus Saturday 05-09 (a weekend
+    that HAS data). Hand-derived: ``exclude_weekends`` -> missing = 11
+    business - 9 present-business = 2 -> {05-05, 05-12}; no exclusions ->
+    15 span - 10 present = 5.
+
+    Yields:
+        The name of the created date table.
+
+    Example:
+        def test_something(date_gap_table):
+            ...
+    """
+    table = f"dqt_gap_{uuid.uuid4().hex[:8]}"
+    writable = ConnectionConfig(id="pg-setup", dsn=str(POSTGRES_DSN), read_only=False)
+    connection = get_connection(writable)
+    try:
+        cursor = connection.cursor()
+        cursor.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, day DATE)")
+        cursor.execute(
+            f"INSERT INTO {table} (id, day) VALUES "
+            "(1, '2026-05-01'), (2, '2026-05-04'), (3, '2026-05-06'), "
+            "(4, '2026-05-07'), (5, '2026-05-08'), (6, '2026-05-09'), "
+            "(7, '2026-05-11'), (8, '2026-05-13'), (9, '2026-05-14'), "
+            "(10, '2026-05-15')"
+        )
+        cursor.execute(f"CREATE TABLE {table}_ts (id INTEGER PRIMARY KEY, day TIMESTAMP)")
+        cursor.execute(f"INSERT INTO {table}_ts (id, day) VALUES (1, '2026-05-01 08:00:00')")
+        connection.commit()
+    finally:
+        connection.close()
+
+    yield table
+
+    connection = get_connection(writable)
+    try:
+        connection.cursor().execute(f"DROP TABLE IF EXISTS {table}_ts")
+        connection.cursor().execute(f"DROP TABLE IF EXISTS {table}")
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class TestDateGapOnPostgresql:
+    """The bounded walk and the strict date-only gate, against a real server.
+
+    This is where ``SELECT DISTINCT ... LIMIT`` is proven against a live
+    engine, and where the driver's real ``date`` objects meet the verdict.
+    """
+
+    def test_the_walk_finds_the_hand_counted_business_gaps(self, date_gap_table: str) -> None:
+        """Ground truth from the fixture's docstring: two business days
+        missing, the Saturday row present and excluded."""
+        config = ConnectionConfig(id="pg", dsn=str(POSTGRES_DSN))
+        tables = [t for t in discover_schema(config) if t.table_name == date_gap_table]
+        rule = RuleConfig(
+            name="coverage",
+            dimension="timeliness",
+            severity="error",
+            scope=RuleScope(table_pattern=date_gap_table),
+            expression="DATE_GAP",
+            params={"column": "day", "exclude_weekends": True},
+        )
+
+        issues, summaries = apply_rules(
+            run_id="run-pg-gap",
+            connection_config=config,
+            rules=[rule],
+            discovered_tables=tables,
+        )
+
+        assert summaries[0].targets_error == 0
+        assert len(issues) == 1
+        assert issues[0].evidence["missing_business_days"] == 2
+        assert issues[0].evidence["missing_preview"] == ["2026-05-05", "2026-05-12"]
+
+    def test_a_timestamp_column_is_refused_by_name(self, date_gap_table: str) -> None:
+        """The settled semantics: v1 walks true date columns; a timestamp is
+        a named refusal, not a silent truncation."""
+        config = ConnectionConfig(id="pg", dsn=str(POSTGRES_DSN))
+        tables = [t for t in discover_schema(config) if t.table_name == f"{date_gap_table}_ts"]
+        rule = RuleConfig(
+            name="coverage-ts",
+            dimension="timeliness",
+            severity="error",
+            scope=RuleScope(table_pattern=f"{date_gap_table}_ts"),
+            expression="DATE_GAP",
+            params={"column": "day"},
+        )
+
+        issues, summaries = apply_rules(
+            run_id="run-pg-gap-ts",
+            connection_config=config,
+            rules=[rule],
+            discovered_tables=tables,
+        )
+
+        assert summaries[0].targets_error == 1
+        assert "timestamp" in issues[0].message.lower()

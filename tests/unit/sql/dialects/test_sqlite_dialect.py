@@ -329,3 +329,33 @@ class TestFetchColumnMetadata:
 
         # AUTOINCREMENT creates sqlite_sequence; it is not a user table.
         assert table_names == {"t"}
+
+
+class TestDateGapCapabilities:
+    """Parity 1.3b: the coverage walk asks the dialect two questions."""
+
+    def test_date_gap_gate_is_the_freshness_one(self):
+        """SQLite has no true date type: ISO text is the convention, so
+        every orderable type qualifies and only BLOB is refused."""
+        assert SQLITE.supports_date_gap("DATE") is True
+        assert SQLITE.supports_date_gap("date") is True
+        assert SQLITE.supports_date_gap("TEXT") is True
+        assert SQLITE.supports_date_gap("TIMESTAMP") is True
+        assert SQLITE.supports_date_gap("INTEGER") is True
+        assert SQLITE.supports_date_gap("BLOB") is False
+
+    def test_bounded_distinct_statement(self):
+        assert (
+            SQLITE.bounded_distinct_select_sql('"t"', '"d"', '"d" IS NOT NULL', 5)
+            == 'SELECT DISTINCT "d" FROM "t" WHERE "d" IS NOT NULL LIMIT 5'
+        )
+
+    def test_bounded_distinct_without_where(self):
+        assert (
+            SQLITE.bounded_distinct_select_sql('"t"', '"d"', None, 5)
+            == 'SELECT DISTINCT "d" FROM "t" LIMIT 5'
+        )
+
+    def test_bounded_distinct_rejects_a_non_positive_limit(self):
+        with pytest.raises(ValueError):
+            SQLITE.bounded_distinct_select_sql('"t"', '"d"', None, 0)

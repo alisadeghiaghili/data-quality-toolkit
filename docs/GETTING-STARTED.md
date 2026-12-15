@@ -383,7 +383,7 @@ continues without those rules, reporting the refusal as a stage error.
 Spelling is exact — `Completeness` with a capital letter is as invalid as
 `accuracy`.
 
-### Volume, freshness and schema verdicts
+### Volume, freshness, schema and coverage verdicts
 
 Three more table-level expressions answer the questions a DBA asks after the
 migration, not about the data itself:
@@ -435,9 +435,45 @@ mismatches. v1 compares the leading type token, so `VARCHAR(50)` matches
 `VARCHAR(100)` — lengths differ between environments without meaning a
 different column.
 
-`DATE_GAP` (gap detection with weekend/holiday exclusions) is deliberately
-absent: it needs dialect-level date functions and settled gap semantics
-before it is worth writing — recorded as parity 1.3b, not as an oversight.
+`DATE_GAP` (added 2026-12-15, parity 1.3b) answers a coverage question the
+aggregate checks cannot: **are business days missing between the first and
+last date a column holds?** A gap is a *missing business day* inside the
+inclusive span `[MIN(column), MAX(column)]` — not a calendar gap, so a
+table that lands only on business days does not report weekend noise.
+
+```yaml
+  - name: daily_coverage
+    dimension: timeliness
+    severity: error
+    scope: {table_pattern: "daily_events"}
+    expression: DATE_GAP
+    params: {column: day, exclude_weekends: true, exclude_dates: ["2026-05-12"]}
+```
+
+- `column` (required, exactly one): the date column the walk covers.
+- `exclude_weekends` (optional bool): Saturday and Sunday leave the
+  business-day count.
+- `exclude_dates` (optional list): named holidays — strict ISO-8601
+  `YYYY-MM-DD` with ASCII digits (a Persian-digit date is refused by name;
+  the machine format is the machine format), bounded at 366 entries, and
+  entries outside the span are ignored.
+
+The verdict carries the exact `missing_business_days` count, the span, the
+present and excluded day counts, and a bounded preview of the earliest
+missing days (`missing_preview`: ten entries, "+N more" past that — the
+standing rule that evidence never materialises the whole set). Percent
+thresholds have a real denominator here — the business days in the span —
+unlike the table-level count checks that refuse them for having none. An
+empty table or an all-NULL column is a finding ("no date values — coverage
+cannot be judged"), not a crash; a value that is not a date is an error
+issue naming it. The walk is bounded: a span beyond 36,600 days (a hundred
+years) is refused by name rather than ground through.
+
+The type gate is per engine, asked of the dialect: PostgreSQL and SQL
+Server walk true `date` columns only — a `timestamp` is a named refusal,
+not a silent truncation. SQLite has no true date type, so its gate is the
+FRESHNESS one (orderable types) and ISO text is parsed; a timestamp-shaped
+literal's day is its calendar day as stored, never timezone-shifted.
 
 ### Two-tier thresholds: warn before you fail
 

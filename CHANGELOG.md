@@ -13,6 +13,30 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **`DATE_GAP` — coverage continuity as a rule expression (parity 1.3b).**
+  A table-level rule that walks the span between a date column's MIN and
+  MAX and reports the **business days missing** from it — not calendar
+  gaps, so a table that lands only on business days does not report weekend
+  noise. `params.exclude_weekends` (bool) and `params.exclude_dates` (a
+  bounded list of strict ISO-8601 days, ASCII digits — a Persian-digit date
+  is refused by name, not misread) remove days from the count. The day
+  *set* is fetched by one bounded statement — a new dialect capability,
+  `bounded_distinct_select_sql` (`SELECT DISTINCT TOP (n)` in T-SQL;
+  `DISTINCT ... LIMIT n` elsewhere) — because the exclusion algebra must
+  know which excluded days also carry rows; the walk is capped at 36,600
+  days and refuses by name beyond it. The type gate is per dialect
+  (`supports_date_gap`): PostgreSQL and SQL Server walk true `date` columns
+  only — timestamps are refused by name, not truncated; SQLite walks
+  orderable types under the repo's ISO-text convention, and a
+  timestamp-shaped literal's day is its calendar day as stored. An empty
+  table or all-NULL column is a finding, not a crash; percent thresholds
+  have their denominator (the business days in the span). TDD: the engine
+  tests were red first (22 of 23 failing pre-implementation, the settled
+  semantics hand-derived in the test module docstring); the live engines
+  prove the walk and the strict gate in CI.
+
 ## [1.12.2] — 2026-12-15
 
 ### Changed

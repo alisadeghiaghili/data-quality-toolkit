@@ -218,3 +218,35 @@ class TestIntrospectionSql:
 class TestReadOnlyEnforcementLevel:
     def test_postgresql_read_only_is_driver_enforced(self):
         assert POSTGRESQL.read_only_enforcement is ReadOnlyEnforcement.DRIVER_ENFORCED
+
+
+class TestDateGapCapabilities:
+    """Parity 1.3b: the strict ``date``-only gate, per the settled v1
+    semantics — timestamps are refused by name, not truncated."""
+
+    def test_only_the_true_date_type_qualifies(self):
+        assert POSTGRESQL.supports_date_gap("date") is True
+        assert POSTGRESQL.supports_date_gap("DATE") is True
+
+    def test_timestamps_are_refused_by_name(self):
+        for type_name in (
+            "timestamp",
+            "timestamp without time zone",
+            "timestamp with time zone",
+            "timestamptz",
+        ):
+            assert POSTGRESQL.supports_date_gap(type_name) is False, type_name
+
+    def test_everything_else_is_refused(self):
+        for type_name in ("varchar", "text", "integer", "boolean", "uuid", "jsonb"):
+            assert POSTGRESQL.supports_date_gap(type_name) is False, type_name
+
+    def test_bounded_distinct_statement(self):
+        assert (
+            POSTGRESQL.bounded_distinct_select_sql('"t"', '"d"', '"d" IS NOT NULL', 5)
+            == 'SELECT DISTINCT "d" FROM "t" WHERE "d" IS NOT NULL LIMIT 5'
+        )
+
+    def test_bounded_distinct_rejects_a_non_positive_limit(self):
+        with pytest.raises(ValueError):
+            POSTGRESQL.bounded_distinct_select_sql('"t"', '"d"', None, 0)
