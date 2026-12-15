@@ -13,6 +13,8 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-12-15
+
 ### Added
 
 - **`DATE_GAP` — coverage continuity as a rule expression (parity 1.3b).**
