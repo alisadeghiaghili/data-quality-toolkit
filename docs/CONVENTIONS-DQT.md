@@ -19,7 +19,7 @@
 > assuming it was decided.
 
 **Package:** `dqt` · **Repository:** `alisadeghiaghili/data-quality-toolkit` ·
-**Version:** 1.12.0 · **Statuses verified:** 2026-12-14 at `3d32749`
+**Version:** 1.12.1 · **Statuses verified:** 2026-12-15 at `578525b`
 
 Sibling packages:
 
@@ -267,7 +267,7 @@ into scope.
 
 ## 3. Supported Platforms (normative)
 
-| Dialect | Status in 1.12.0 | Notes |
+| Dialect | Status in 1.12.1 | Notes |
 |---|---|---|
 | SQLite | Supported — development and test target | Used by unit and integration tests. |
 | PostgreSQL | Supported — primary production target | `postgres` extra. Tested in CI: the `test-postgres` job runs the integration suite, the read-only proof and the cleansing round trip against a live PostgreSQL 16 service container, and fails the build if the suite skips (`.github/workflows/ci.yaml`). |
