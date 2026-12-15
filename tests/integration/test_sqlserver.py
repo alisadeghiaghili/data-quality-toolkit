@@ -362,8 +362,11 @@ class TestTheDialectWorksAgainstTheServer:
         assert email.null_count == 2
 
     def test_a_regex_rule_is_refused_rather_than_silently_passing(self, seeded_table: str) -> None:
-        """SQL Server has no regex operator, and DQT says so.
+        """The server did not demonstrate ``REGEXP_LIKE``, and DQT says so.
 
+        This is the capability probe's absence path on a live server: the
+        compile-time probe answers "no REGEXP_LIKE" (the 2022 container:
+        error 195), and the named refusal is what the caller sees.
         Reporting zero violations would be a false clean bill of health --
         the same defect `DQT-04` fixed on SQLite, where `regex` rules
         evaluated against a function that did not exist.

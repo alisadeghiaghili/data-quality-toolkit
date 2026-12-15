@@ -658,7 +658,7 @@ $ python -m pytest tests/unit/sql/test_revert_stale_check.py -v     # post-fix
 7 passed
 ```
 
-### `NEW-O` · `regex` rules on SQL Server — full support blocked on server verification — **open**
+### `NEW-O` · `regex` rules on SQL Server — **open — capability probe landed 2026-12-15; native support dormant until a server has REGEXP_LIKE**
 
 **Severity:** medium — a capability gap, not a defect; the refusal is honest
 and test-held · **Found:** 2026-12-13, competitive survey · **Status:** open,
@@ -704,6 +704,53 @@ here so nobody re-litigates it without the facts:
 semantics on default-collation servers. That is the repo's founding failure
 mode — a stated contract and an actual behaviour that disagree — in a new
 shape.
+
+**Update 2026-12-15 — mechanism landed, support dormant.** Owner directive:
+«نباید محدود به ورژن سرور باشی. باید ورژن آگناستیک باشی» — DQT must not ask
+the server's *version*, only what it can *do*. Implemented exactly that:
+
+- **The capability probe** (`sqlserver.py::_probe_regexp_like`): one
+  harmless SELECT verifies `REGEXP_LIKE` in the precise shape the native
+  predicate emits — a matching pair must answer truthy, a non-matching
+  pair falsy. A swapped argument order would still *execute* (both
+  arguments are strings) and answers 0/1 to the probe — failing loudly,
+  never earning the native predicate. Cached per DSN per process; "absent"
+  is an answer and is cached, while connectivity failure and unexpected
+  semantics are not answers and are not (the former raises naming
+  connectivity, the latter refuses loudly). No pyodbc installed → absent,
+  uncached: the standard refusal, exactly as before probing existed.
+- **The native predicate** (`<col> IS NOT NULL AND NOT REGEXP_LIKE(<col>,
+  ?)`) fires only on a server that demonstrated the semantics — the same
+  explicit NULL guard and single bound placeholder the SQLite/PostgreSQL
+  predicates carry. The engine threads the DSN through `_compile_check` →
+  `_fragment_regex` → the dialect; no dialect-name branching anywhere
+  (arch_audit clean). The protocol's new `connection_config` parameter is
+  optional: every two-argument caller keeps working unchanged.
+- **Measured facts, recorded so nobody re-investigates:** the owner's
+  server (172.16.1.119, SQL Server 2019 Enterprise RTM-CU24,
+  15.0.4345.5, collation `SQL_Latin1_General_CP1_CI_AS`) answers error 195
+  — "not a recognized built-in function name" — to all four `REGEXP_*`
+  names (2026-12-15, Windows-auth probe; zero business data touched). The
+  CI's 2022 container refuses identically —
+  `test_a_regex_rule_is_refused_rather_than_silently_passing` exercises the
+  probe path on every CI run. The 2025 reports remain reports: no live
+  server with `REGEXP_LIKE` exists in DQT's reach — and the probe *is* the
+  verification: the first capable server activates native support
+  automatically, no code change.
+- **Live proof on the owner's server:** `dqt check` with a regex rule over
+  `Auction_DM` → probe → absent → the named refusal, exit 1, message
+  byte-identical to before probing. The absence branch is live-tested on
+  the owner's actual server.
+
+**What still blocks "full support":** a server that *has* the function. The
+owner's is 2019; the CI container is 2022. Until a 2025 (or later) instance
+exists — here or in CI — the native branch is proven by injection only
+(stub probe, semantic assertions, engine threading:
+`tests/unit/sql/test_regex_capability.py`), disclosed as such in the
+docstrings and the PR. Option 2 (the collation-probed LIKE subset) remains
+an owner decision and would additionally refuse on the owner's own server:
+its collation is case-insensitive (`SQL_Latin1_General_CP1_CI_AS`), and
+option 2 converts only case-sensitive-collation databases.
 
 ### `NEW-AF` · Profiling was broken on both production dialects — **fixed**
 

@@ -131,8 +131,10 @@ exercised against a live server in CI. MySQL is not supported.
 SQL Server needs a system ODBC driver that pip cannot install, so
 `pip install "dqt[sqlserver]"` is necessary but not sufficient — install
 Microsoft's `msodbcsql18` as well. The dialect imports `pyodbc` lazily and
-names the extra when it is missing. It has no regular-expression operator, so
-`regex` rules are refused there rather than reported as zero violations.
+names the extra when it is missing. For `regex`, DQT probes the server
+instead of checking its version: a server whose `REGEXP_LIKE` answers the
+semantic probe matches natively; one without it (measured: SQL Server 2019
+and 2022 — error 195) gets a named refusal rather than zero violations.
 
 Adding a database means registering a dialect in `dqt.sql.dialects`, not
 editing branches across the codebase: identifier quoting, the read-only

@@ -308,6 +308,122 @@ _NO_DISTINCT_TYPES: frozenset[str] = frozenset(
 )
 
 
+#: Process-lifetime capability cache: DSN -> does this server answer the
+#: REGEXP_LIKE probe? Capability is a property of the server installation,
+#: not of the run, so one metadata connection per DSN per process serves
+#: every regex rule. What is cached is an *answer* ("absent"); what is
+#: never cached is a failure that is not an answer (connectivity, or a
+#: server whose function behaves unexpectedly). A server upgraded
+#: mid-process is re-probed by the next process — documented, not
+#: silently stale.
+_REGEXP_LIKE_CACHE: dict[str, bool] = {}
+
+#: The probe statement: fixed literals only, no user input ever reaches it.
+#: Two assertions in one round-trip pin the semantics the native predicate
+#: depends on, not merely the function name — a matching pair must answer
+#: truthy and a non-matching pair falsy. A swapped argument order would
+#: still *execute* (both arguments are strings) and would answer 0/1 here,
+#: failing loudly instead of earning the native predicate.
+_REGEXP_LIKE_PROBE_SQL = (
+    "SELECT REGEXP_LIKE('a@b.com', '^[^@]+@[^@]+\\.[^@]+$'), "
+    "REGEXP_LIKE('xyz', '^[^@]+@[^@]+\\.[^@]+$')"
+)
+
+
+def _probe_regexp_like(
+    connection_config: ConnectionConfig,
+    pyodbc_module: Any | None = None,
+) -> bool:
+    """Ask one DSN's server whether it can run DQT's REGEXP_LIKE predicate.
+
+    A capability probe, not a version check (owner directive, 2026-12-15:
+    «نباید محدود به ورژن سرور باشی» — you must be version-agnostic): the
+    server is asked what it can *do*. One harmless SELECT verifies
+    ``REGEXP_LIKE`` in the exact shape
+    :meth:`SqlServerDialect.regex_not_matching_predicate` emits, and only
+    a server that demonstrates those semantics earns the native predicate.
+
+    The answers, and the one thing each is not:
+
+    - The probe statement errors means ``False``, cached. The function is
+      absent; the named refusal stands. Measured: the owner's SQL Server
+      2019 Enterprise answers error 195 ("not a recognized built-in
+      function name") to all four ``REGEXP_*`` names (2026-12-15); the CI's
+      2022 container refuses identically —
+      ``test_a_regex_rule_is_refused_rather_than_silently_passing`` runs
+      the probe path on every CI run.
+    - The probe executes but answers wrong raises
+      :class:`~dqt.exceptions.RuleEvaluationError`, uncached. A
+      plausible-but-different capability is worse than none.
+    - A connection that cannot open raises
+      :class:`~dqt.exceptions.RuleEvaluationError`, uncached.
+      Connectivity is not a capability answer.
+    - No ``pyodbc`` installed means ``False``, uncached: DQT cannot reach
+      this server at all, and the standard refusal is the honest
+      behaviour it always was.
+
+    Args:
+        connection_config: The DSN to probe. Its ``driver`` / ``encrypt`` /
+            ``trust_server_certificate`` options and its ``read_only``
+            hint apply through the same translation the real connection
+            uses.
+        pyodbc_module: Test seam — a module-shaped stand-in. ``None``
+            (production) imports the real driver lazily.
+
+    Returns:
+        ``True`` when the server demonstrated the exact predicate
+        semantics; ``False`` when it lacks the function or the driver.
+
+    Raises:
+        RuleEvaluationError: On connectivity failure or unexpected probe
+            semantics — the two cases that are not capability answers.
+
+    Example:
+        capable = _probe_regexp_like(config)  # doctest: +SKIP
+    """
+    cached = _REGEXP_LIKE_CACHE.get(connection_config.dsn)
+    if cached is not None:
+        return cached
+    if pyodbc_module is None:
+        try:
+            import pyodbc as driver
+        except ImportError:
+            return False
+        pyodbc_module = driver
+    try:
+        connection = pyodbc_module.connect(
+            odbc_connection_string(connection_config.dsn),
+            autocommit=True,
+            timeout=10,
+            attrs_before=read_only_connect_attributes(connection_config.read_only),
+        )
+    except pyodbc_module.Error as exc:
+        raise RuleEvaluationError(
+            f"SQL Server regex capability probe could not connect to "
+            f"{connection_config.dsn.split('@')[-1]}: {exc}. Connectivity is "
+            "not a capability answer; the probe did not run."
+        ) from exc
+    try:
+        cursor = connection.cursor()
+        cursor.execute(_REGEXP_LIKE_PROBE_SQL)
+        row = cursor.fetchone()
+    except pyodbc_module.Error:
+        _REGEXP_LIKE_CACHE[connection_config.dsn] = False
+        return False
+    finally:
+        connection.close()
+    if row is None or not (bool(row[0]) and not bool(row[1])):
+        raise RuleEvaluationError(
+            "SQL Server answered the REGEXP_LIKE probe with "
+            f"{row!r}, expected a truthy then a falsy answer for the "
+            "(matching, non-matching) pairs. The function exists but does "
+            "not demonstrate the semantics DQT's native predicate requires "
+            "— refusing rather than guessing."
+        )
+    _REGEXP_LIKE_CACHE[connection_config.dsn] = True
+    return True
+
+
 class SqlServerDialect:
     """SQL Server's implementation of the ``Dialect`` protocol.
 
@@ -775,54 +891,73 @@ class SqlServerDialect:
         order = " ORDER BY NEWID()" if strategy == "random" else ""
         return f"(SELECT TOP ({limit}) * FROM {qualified_table}{order}) AS dqt_sample"
 
-    def regex_not_matching_predicate(self, quoted_column: str, pattern: str) -> str:
-        """Refuse: SQL Server has no regular-expression operator.
+    def regex_not_matching_predicate(
+        self,
+        quoted_column: str,
+        pattern: str,
+        connection_config: ConnectionConfig | None = None,
+    ) -> str:
+        """Match natively when the server proves it can; refuse by name otherwise.
 
-        T-SQL's ``LIKE`` is a wildcard matcher, not a regular-expression
-        engine, and mapping a regex onto it would silently change what a
-        ``regex`` rule means — a data-quality tool reporting a
-        different-but-plausible answer is worse than one reporting none.
-        The translation was analysed and rejected; ``docs/BACKLOG.md``
-        (NEW-O) records the full analysis. Three concrete reasons:
+        T-SQL has no regular-expression operator of its own, and "what
+        version is the server?" is the wrong question to ask about one —
+        the owner's directive, 2026-12-15: «باید ورژن آگناستیک باشی»
+        (you must be version-agnostic). The right question is what the
+        server can *do*, and :func:`_probe_regexp_like` asks exactly it:
+        one harmless SELECT verifies ``REGEXP_LIKE`` in the precise shape
+        this method emits — a matching pair answers truthy, a
+        non-matching pair falsy. A server that demonstrates those
+        semantics earns the native predicate
+        ``<col> IS NOT NULL AND NOT REGEXP_LIKE(<col>, ?)`` — the same
+        explicit NULL guard and single bound placeholder the SQLite and
+        PostgreSQL predicates carry. A server that does not (measured:
+        the owner's SQL Server 2019 Enterprise answers error 195 to all
+        four ``REGEXP_*`` names, 2026-12-15; the CI's 2022 container
+        refuses identically) keeps the named refusal below, byte-identical
+        to the behaviour that existed before probing.
 
-        - **Collation-dependent case.** ``LIKE`` is case-sensitive only when
-          the database collation is; default collations are
-          case-insensitive, while DQT's regex semantics on SQLite and
-          PostgreSQL are case-sensitive. A translation would change the
-          rule's meaning per server, silently.
-        - **No character classes.** ``[^@]+@[^@]+`` — the bread and butter of
-          email and phone patterns — has no ``LIKE`` equivalent, so the
-          translatable subset covers none of the common cases.
-        - **The binary-comparison workaround breaks Unicode.** Forcing a
-          binary collation restores case sensitivity, but makes ``_`` match
-          bytes instead of characters — corrupting multi-byte text, which in
-          this ecosystem includes Persian.
+        The refusal is a documented position, not an oversight: T-SQL's
+        ``LIKE`` is a wildcard matcher, not a regular-expression engine,
+        and mapping a regex onto it would silently change what a ``regex``
+        rule means (collation-dependent case, no character classes, and a
+        binary workaround that breaks Unicode — Persian included).
+        ``docs/BACKLOG.md`` (NEW-O) records the full analysis. Because
+        :func:`dqt.sql.rules._evaluate_rule` converts an evaluation
+        exception into an ``error``-severity ``DQIssue``, the refusal's
+        visible effect is an explicit error naming the limitation, per
+        target — never zero violations, never every row violating.
 
-        What would make full support real: a server-side native operator.
-        Reports — *unverified against a live server from DQT's development
-        environment* — that SQL Server 2025 adds ``REGEXP_LIKE``. When that
-        can be verified, native support belongs in this method behind a
-        connection-level capability probe, the pattern ``probe_read_only``
-        established. Until then the refusal stands.
-
-        Because :func:`dqt.sql.rules._evaluate_rule` converts an evaluation
-        exception into an ``error``-severity ``DQIssue``, the visible effect
-        of this refusal is that a ``regex`` rule targeting SQL Server reports
-        an explicit error naming the limitation, per target. It never reports
-        zero violations, and it never reports every row as violating.
+        Honesty note, per ``docs/HONESTY-GATE.md``: no live server with
+        ``REGEXP_LIKE`` has been available to DQT — the 2025 reports
+        remain reports. The native branch is proven by injection
+        (``tests/unit/sql/test_regex_capability.py``: stub probe, semantic
+        assertions, engine threading), and the probe itself is the
+        verification: the first server that has the function is checked
+        against its exact semantics before any rule uses it, and a server
+        whose function answers differently is refused loudly, never
+        trusted silently.
 
         Args:
-            quoted_column: An already-quoted column reference (unused).
-            pattern: Regular expression source (unused).
+            quoted_column: An already-quoted column reference.
+            pattern: Regular expression source. Not validated here — the
+                server is the authority on ``REGEXP_LIKE`` syntax, and
+                pre-validating with Python's :mod:`re` would reject
+                patterns the server accepts (the PostgreSQL reasoning).
+                Bound as a parameter by the caller, never interpolated.
+            connection_config: The DSN this predicate will run against, or
+                None. With None no probe can run and the refusal stands —
+                the two-argument call every caller used before probing
+                existed keeps working unchanged.
 
         Returns:
-            Never returns.
+            The native predicate, when and only when the probe verified
+            the server.
 
         Raises:
-            RuleEvaluationError: Always. Re-homed onto the package
-                hierarchy by `DQT-09`; it still inherits ``ValueError``, so
-                callers written against the previous behaviour are
-                unaffected.
+            RuleEvaluationError: Always, unless the probe verified the
+                server. Re-homed onto the package hierarchy by `DQT-09`;
+                it still inherits ``ValueError``, so callers written
+                against the previous behaviour are unaffected.
 
         Example:
             import pytest
@@ -830,6 +965,11 @@ class SqlServerDialect:
             with pytest.raises(RuleEvaluationError, match="no regular-expression"):
                 SqlServerDialect().regex_not_matching_predicate("[e]", "^a")
         """
+        if connection_config is not None and _probe_regexp_like(connection_config):
+            return (
+                f"{quoted_column} IS NOT NULL AND "
+                f"NOT REGEXP_LIKE({quoted_column}, {self.parameter_placeholder})"
+            )
         raise RuleEvaluationError(
             "SQL Server has no regular-expression operator, so DQT cannot evaluate a "
             "'regex' rule against it. T-SQL's LIKE is a wildcard matcher, not a "
