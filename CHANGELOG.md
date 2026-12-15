@@ -13,6 +13,19 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.12.2] — 2026-12-15
+
+### Changed
+
+- **`DQIssue.dimension` is typed as the closed `DQDimension` set** instead of
+  a free-form `str` — the type-level guard closing the last layer of the
+  documented gap (METRICS-FA §8 item 1). Runtime behaviour is deliberately
+  unchanged: a dataclass annotation is not enforced at construction, and an
+  out-of-set dimension still reaches `save_run`, where the `CHECK` raises
+  and rolls the save back (NEW-Y). Typed callers get the value at compile
+  time from `mypy --strict`; the rules engine flows its validated
+  `RuleConfig` dimension through an explicit, commented `cast`.
+
 ## [1.12.1] — 2026-12-15
 
 ### Fixed
@@ -51,14 +64,6 @@ Dates are the merge dates on `main`.
 
 ### Changed
 
-- **`DQIssue.dimension` is typed as the closed `DQDimension` set** instead of
-  a free-form `str` — the type-level guard closing the last layer of the
-  documented gap (METRICS-FA §8 item 1). Runtime behaviour is deliberately
-  unchanged: a dataclass annotation is not enforced at construction, and an
-  out-of-set dimension still reaches `save_run`, where the `CHECK` raises
-  and rolls the save back (NEW-Y). Typed callers get the value at compile
-  time from `mypy --strict`; the rules engine flows its validated
-  `RuleConfig` dimension through an explicit, commented `cast`.
 - **`dqt check` exits 3, not 1-with-a-traceback, on an invalid rule file.**
   `load_rules` wraps a rule's pydantic `ValidationError` in a `ValueError`;
   the check handler now converts it to `ConfigurationError` per the NEW-V
