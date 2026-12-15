@@ -13,6 +13,25 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **A permanent complete-feature acceptance suite (`tests/acceptance/`).**
+  The 2026-12-15 comprehensive verification (58/58 checks: 39 CLI + 11 API +
+  8 live-server) ported into the repo as pytest: one real `dqt profile` run
+  against a hand-seeded eight-table world, every one of its 22 rule verdicts
+  compared against a manifest whose expectations are derived by hand before
+  any code runs (the derivations live in `demo_assets.py`), the three
+  exit-code contracts, `suggest-rules`, the dashboard's HTTP endpoints, and
+  the API facets end to end — RunStore idempotency + CHECK-violation
+  rollback (NEW-Y), the semantic validator's three finding classes, a
+  cleansing plan/apply/revert round-trip (deduplicate + quarantine), and
+  two-run drift detection with a mutation between. CI runs it in the
+  integration job (SQLite profile, no coverage gate — it proves behaviour,
+  it adds no source lines). The live-server facet stays where it belongs:
+  the integration suite's `TestDateGapOnSqlServer` /
+  `TestDateGapOnPostgresql` and the regex-refusal test, on real engines in
+  CI.
+
 ## [1.14.0] — 2026-12-15
 
 ### Added
