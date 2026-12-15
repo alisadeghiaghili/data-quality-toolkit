@@ -540,12 +540,26 @@ class Dialect(Protocol):
         """
         ...
 
-    def regex_not_matching_predicate(self, quoted_column: str, pattern: str) -> str:
+    def regex_not_matching_predicate(
+        self,
+        quoted_column: str,
+        pattern: str,
+        connection_config: ConnectionConfig | None = None,
+    ) -> str:
         """Build a predicate selecting rows whose value fails *pattern*.
 
         The returned predicate always excludes ``NULL`` explicitly: a
         ``NULL`` value is "not applicable", not "invalid", and must not be
         counted as a violation.
+
+        *connection_config* is the DSN the predicate will run against. It
+        is optional, and the always-native dialects ignore it; a dialect
+        whose support depends on what the *server* actually provides
+        (SQL Server's ``REGEXP_LIKE``) uses it to probe capability —
+        asking the server what it can do rather than what version it is,
+        so support follows the server instead of a release number. With
+        ``None`` no probe can run: the dialect falls back to its
+        unprobed behaviour, which for SQL Server is the named refusal.
 
         Args:
             quoted_column: An already-quoted column reference.
@@ -554,6 +568,7 @@ class Dialect(Protocol):
                 dialect needs validation up front, but it is never
                 interpolated into the returned SQL — the caller binds it as
                 a parameter.
+            connection_config: The DSN backing this predicate, or None.
 
         Returns:
             A predicate body, without the ``WHERE`` keyword, containing one

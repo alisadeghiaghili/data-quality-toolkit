@@ -554,7 +554,12 @@ class PostgresqlDialect:
         order = " ORDER BY RANDOM()" if strategy == "random" else ""
         return f"(SELECT * FROM {qualified_table}{order} LIMIT {limit}) AS dqt_sample"
 
-    def regex_not_matching_predicate(self, quoted_column: str, pattern: str) -> str:
+    def regex_not_matching_predicate(
+        self,
+        quoted_column: str,
+        pattern: str,
+        connection_config: ConnectionConfig | None = None,
+    ) -> str:
         """Build a "value does not match" predicate using the native ``~`` operator.
 
         PostgreSQL evaluates ``~`` inside the server, so no pattern is
@@ -568,6 +573,9 @@ class PostgresqlDialect:
                 server is the authority on POSIX regex syntax, and
                 pre-validating with Python's :mod:`re` would reject patterns
                 PostgreSQL accepts. Bound as a parameter by the caller.
+            connection_config: Unused — PostgreSQL always matches natively.
+                The parameter exists so the engine passes the DSN through
+                without branching on dialect name.
 
         Returns:
             ``<col> IS NOT NULL AND NOT (<col> ~ %s)`` — one ``pyformat``

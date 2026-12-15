@@ -25,8 +25,10 @@ Supported expressions
 |                  | Requires ``params.pattern``.                              |
 |                  | Each dialect owns how it matches: SQLite registers a       |
 |                  | Python ``re``-backed ``REGEXP`` function, PostgreSQL uses  |
-|                  | its native ``~``, and SQL Server has no regex operator at  |
-|                  | all and says so rather than reporting a false result.      |
+|                  | its native ``~``, and SQL Server matches natively when a   |
+|                  | probe verifies ``REGEXP_LIKE`` in the exact compiled       |
+|                  | shape; otherwise it refuses by name — never a false        |
+|                  | result.                                                    |
 +------------------+-----------------------------------------------------------+
 
 The closed set is fourteen expressions. The table above lists the
@@ -452,19 +454,30 @@ def _range_condition(
 
 
 def _fragment_regex(
-    quoted_column: str, dialect: Dialect, pattern: str
+    quoted_column: str,
+    dialect: Dialect,
+    pattern: str,
+    connection_config: ConnectionConfig | None = None,
 ) -> tuple[tuple[str, ...], tuple[Any, ...]]:
     """Return the aggregates counting values that fail *pattern*.
 
-    The dialect validates *pattern* before any query is built. Without that,
-    a malformed pattern would surface as a driver error mid-scan, and -- far
-    worse -- a caller could receive a row count computed against a pattern
-    that failed to compile.
+    The dialect owns pattern validation where its engine allows: SQLite
+    compiles the pattern in Python before any query runs, so a malformed
+    pattern surfaces as a configuration error rather than as a driver
+    error mid-scan — and, far worse, a caller never receives a row count
+    computed against a pattern that failed to compile. PostgreSQL, and
+    SQL Server's ``REGEXP_LIKE`` when the capability probe verifies it,
+    leave syntax to the server: a Python-side guess would reject patterns
+    those engines accept.
 
     Args:
         quoted_column: An already-quoted column reference.
         dialect: Dialect owning the match predicate.
         pattern: Regular expression source, bound as a parameter.
+        connection_config: The DSN the check will run against, passed
+            through to the dialect so a capability-probed engine (SQL
+            Server) can verify what the server can do. Optional: the
+            dialects that always match natively ignore it.
 
     Returns:
         The expressions and their binds.
@@ -479,7 +492,7 @@ def _fragment_regex(
     # The predicate carries its own IS NOT NULL guard: whether a NULL can
     # reach the match operator is the dialect's business, and a second guard
     # here would duplicate it and invite the two to drift.
-    predicate = dialect.regex_not_matching_predicate(quoted_column, pattern)
+    predicate = dialect.regex_not_matching_predicate(quoted_column, pattern, connection_config)
     return (("COUNT(*)", f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"), (pattern,))
 
 
@@ -2376,6 +2389,7 @@ def _compile_check(
     column_name: str | None,
     dialect: Dialect,
     discovered: Sequence[DiscoveredTable],
+    connection_config: ConnectionConfig | None = None,
 ) -> _CompiledCheck:
     """Compile one rule against one column into shareable aggregates.
 
@@ -2389,6 +2403,10 @@ def _compile_check(
         dialect: Resolved :class:`~dqt.sql.dialects.base.Dialect`.
         discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
             resolve its reference without a query.
+        connection_config: The DSN the run will connect with, passed to
+            the dialects that probe server capability while compiling
+            (SQL Server's ``regex``). Optional and dialect-agnostic: the
+            engine never branches on dialect name to decide.
 
     Returns:
         The compiled check.
@@ -2656,7 +2674,9 @@ def _compile_check(
         pattern = rule.params.get("pattern")
         if not pattern:
             raise RuleEvaluationError("regex rule requires params.pattern.")
-        expressions, binds = _fragment_regex(quoted_column, dialect, str(pattern))
+        expressions, binds = _fragment_regex(
+            quoted_column, dialect, str(pattern), connection_config
+        )
         # The sample extraction (parity 1.6c): the dialect's own match
         # predicate, asked of the dialect twice with the same inputs — the
         # aggregate's CASE wraps it, the sample's WHERE is it. Same pure
@@ -2668,7 +2688,7 @@ def _compile_check(
             rule,
             dialect,
             effective_table,
-            dialect.regex_not_matching_predicate(quoted_column, str(pattern)),
+            dialect.regex_not_matching_predicate(quoted_column, str(pattern), connection_config),
             filter_binds + (str(pattern),),
         )
 
@@ -3039,6 +3059,7 @@ def apply_rules(
                             column_name,
                             dialect,
                             discovered_tables,
+                            connection_config,
                         )
                     )
                 except Exception as error:  # noqa: BLE001

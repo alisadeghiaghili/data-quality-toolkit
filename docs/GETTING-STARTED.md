@@ -332,10 +332,17 @@ against the table before any query runs; values are bound parameters. That is
 deliberate: a rule carrying a raw predicate would be more expressive and would
 hand a config file the ability to run arbitrary SQL.
 
-**`REGEX` does not work on SQL Server.** T-SQL has no regular-expression
-operator, so DQT *refuses* the rule rather than reporting zero violations. On
-SQLite it works but is a per-row Python callback and will not scale; PostgreSQL
-evaluates it natively and is the right place for regex at size.
+**`REGEX` on SQL Server follows the server, not a version number.** DQT
+probes what the server can *do*: one harmless SELECT verifies `REGEXP_LIKE`
+in the exact shape the rule compiles to — a matching pair must answer
+truthy, a non-matching pair falsy. A server that demonstrates it gets
+native regex; a server that does not — measured on SQL Server 2019 and the
+CI's 2022 container, error 195 — gets DQT's named *refusal* rather than
+zero violations. The answer is cached per DSN per process; a server whose
+function answers unexpectedly is refused loudly, never trusted silently.
+On SQLite, `REGEX` works but is a per-row Python callback and will not
+scale; PostgreSQL evaluates it natively and is the right place for regex
+at size.
 
 ### Reconciling two tables
 

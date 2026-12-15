@@ -239,7 +239,7 @@ table-level با نام رد می‌شوند. خطای sample query خود check
 |---|---|
 | مجموعه‌ی بسته به جای پذیرش SQL آزاد | **یعنی این field هیچ سطح SQL injection ندارد** — که یک property امنیتی *قوی‌تر* از پذیرش SQL آزاد است. یک rule file با privilegeهای دیتابیس اجرا می‌شود، پس باید مثل trusted code رفتار کرد |
 | `targets_error` جدا از `targets_failed` | **rule ای که اجرا نشد نباید «پاک» حساب شود.** این تفکیک، false clean bill of health را مسدود می‌کند |
-| `REGEX` روی SQL Server رد می‌شود نه بی‌صدا pass | T-SQL اپراتور regex ندارد. گزارش نتیجه‌ی جعلی بدتر از گفتنِ «نمی‌توانم» است |
+| `REGEX` روی SQL Server از خودِ سرور پیروی می‌کند نه شمارهٔ نسخه — اگر سرور نتواند، رد می‌شود نه بی‌صدا pass | یک پروب بی‌ضرر، ‏`REGEXP_LIKE` را در همان شکلِ دقیقِ predicate تأیید می‌کند (جفت منطبق → truthy، نامنطبق → falsy) — سرور توانا regex بومی می‌گیرد و سرور ناتوان (اندازه‌گیری‌شده روی 2019 مالک و 2022 ‏CI — خطای 195) ردّ نامدار. گزارش نتیجه‌ی جعلی بدتر از گفتنِ «نمی‌توانم» است |
 
 `RuleRunResult` پنج فیلد دارد: `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.

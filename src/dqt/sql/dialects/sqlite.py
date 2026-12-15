@@ -629,7 +629,12 @@ class SqliteDialect:
         order = " ORDER BY RANDOM()" if strategy == "random" else ""
         return f"(SELECT * FROM {qualified_table}{order} LIMIT {limit}) AS dqt_sample"
 
-    def regex_not_matching_predicate(self, quoted_column: str, pattern: str) -> str:
+    def regex_not_matching_predicate(
+        self,
+        quoted_column: str,
+        pattern: str,
+        connection_config: ConnectionConfig | None = None,
+    ) -> str:
         """Build a "value does not match" predicate using SQLite's ``REGEXP``.
 
         *pattern* is compiled here, before any query runs, so that a
@@ -642,6 +647,10 @@ class SqliteDialect:
             quoted_column: An already-quoted column reference.
             pattern: Regular expression source. Validated here; bound as a
                 parameter by the caller, never interpolated.
+            connection_config: Unused — SQLite always matches natively (the
+                ``REGEXP`` callback is registered at connect). The parameter
+                exists so the engine passes the DSN through without
+                branching on dialect name.
 
         Returns:
             ``<col> IS NOT NULL AND <col> NOT REGEXP ?`` — one ``qmark``

@@ -13,6 +13,28 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Added
+
+- **SQL Server `regex` follows the server, not the version — a capability
+  probe verifies `REGEXP_LIKE` before any rule uses it (BACKLOG NEW-O).**
+  `regex_not_matching_predicate` now takes the run's DSN and probes: one
+  harmless SELECT checks `REGEXP_LIKE` in the exact shape the native
+  predicate emits — a matching pair must answer truthy, a non-matching
+  pair falsy — so a swapped argument order or unexpected semantics fail
+  loudly instead of silently answering a different question. A server that
+  demonstrates the semantics gets `<col> IS NOT NULL AND NOT
+  REGEXP_LIKE(<col>, ?)`, the same explicit NULL guard and bound
+  placeholder the SQLite and PostgreSQL predicates carry; one without it
+  (measured: the owner's SQL Server 2019 Enterprise — error 195 on all four
+  `REGEXP_*` names, 2026-12-15 — and the CI's 2022 container) keeps the
+  named refusal, byte-identical. Answers are cached per DSN per process;
+  connectivity failure and unexpected semantics are never cached. The
+  protocol gains an optional `connection_config` on
+  `regex_not_matching_predicate` — the always-native dialects ignore it,
+  and every two-argument caller keeps working unchanged. Owner directive
+  honored: «نباید محدود به ورژن سرور باشی» — version-agnostic by
+  construction.
+
 ## [1.13.0] — 2026-12-15
 
 ### Added
