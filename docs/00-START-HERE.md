@@ -187,7 +187,9 @@ without one.
   file written from it would have had its issues silently dropped at
   persistence. BACKLOG NEW-Q and NEW-Y were fixed 2026-12-15: `RuleConfig`
   refuses an out-of-set dimension at construction, and `save_run` raises on
-  a constraint violation and rolls back instead of dropping the row.) Held
+  a constraint violation and rolls back instead of dropping the row;
+  `DQIssue.dimension` is annotated with the closed `DQDimension` literal —
+  the mypy-level guard, runtime staying at the two loud ends.) Held
   by `test_validity_and_timeliness.py`,
   `test_uniqueness_and_consistency.py`, `test_models.py` (dimension guard),
   `test_storage.py` (save strictness).

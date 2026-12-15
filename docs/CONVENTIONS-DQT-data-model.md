@@ -29,8 +29,10 @@ Consequences you must design around:
   constructs cleanly. Only `mypy --strict` catches shape errors, and it cannot
   catch value errors. Where a result value must be constrained, the constraint
   belongs either in the emitting code or in a storage `CHECK` — not in a
-  docstring. (`DQIssue.dimension` is still free-form `str`; only `DQMetric`'s
-  is closed.)
+  docstring. (`DQIssue.dimension` is annotated `DQDimension` as of
+  2026-12-15, so mypy catches it at compile time — at runtime it is still
+  the storage CHECK that refuses it, loudly, with a rollback; `DQMetric`'s
+  dimension is the only one also closed at runtime.)
 - **Config models validate at load.** Anything read from YAML/JSON goes through
   Pydantic and fails loudly on bad input. This is the correct boundary and should
   stay.
@@ -158,7 +160,7 @@ out silently is the mistake to avoid when building scorecards.
 ```python
 issue_id: str
 run_id: str
-dimension: str
+dimension: DQDimension
 severity: IssueSeverity
 message: str
 evidence: dict[str, Any] = {}

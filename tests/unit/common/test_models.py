@@ -128,6 +128,27 @@ class TestDQIssue:
         i1.evidence["x"] = 1
         assert "x" not in i2.evidence
 
+    def test_dimension_is_typed_as_the_closed_set(self) -> None:
+        """``DQIssue.dimension`` is the ``DQDimension`` literal, not a free ``str``.
+
+        The closed set was documented (§0.1) and enforced at the two ends
+        that lose data — rule files are refused at load (NEW-Q), hand-built
+        issues raise at persistence (NEW-Y) — but the annotation itself
+        still said ``str``, so mypy could not catch a bad dimension in a
+        caller's own code before it reached those ends. This pins the
+        annotation, in the same spirit as the ``DQDimension`` literal check
+        below: a real type, not a runtime-only set of strings.
+
+        Runtime enforcement is deliberately NOT added here: the data-model
+        doc puts result-value constraints in the emitting code or the
+        storage CHECK, and both ends now fail loudly. A dataclass
+        annotation is not enforced at runtime — an out-of-set dimension
+        still constructs and still reaches ``save_run``, where the CHECK
+        raises and rolls back.
+        """
+        hints = typing.get_type_hints(DQIssue)
+        assert hints["dimension"] is DQDimension
+
 
 # ===========================================================================
 # ColumnResult
@@ -674,9 +695,10 @@ def test_setting_neither_is_rejected() -> None:
 def test_an_unknown_dimension_is_rejected() -> None:
     """A value outside the closed set cannot be constructed.
 
-    This is what makes §0.1 a specification rather than a description. Today
-    ``dimension`` is a free-form ``str`` and ``"banana"`` is accepted in
-    silence.
+    This is what makes §0.1 a specification rather than a description:
+    ``DQMetric`` refuses the value at construction, ``RuleConfig`` refuses
+    it at rule-load time (NEW-Q), and the storage CHECK raises on it at
+    persistence instead of dropping the row in silence (NEW-Y).
     """
     with pytest.raises(ValueError, match="banana|dimension"):
         DQMetric(run_id="run-001", dimension="banana", score=1.0)  # type: ignore[arg-type]

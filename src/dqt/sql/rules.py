@@ -87,10 +87,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from dqt.common.models import (
     ConnectionConfig,
+    DQDimension,
     DQIssue,
     IssueSeverity,
     RuleConfig,
@@ -487,10 +488,15 @@ def _issue(
     Example:
         issue = _issue(run_id, rule, table, "email", message="...", evidence={})
     """
+    # ``rule.dimension`` is a validated ``str``: the RuleConfig field
+    # validator (NEW-Q) guarantees closed-set membership at construction,
+    # so the cast records an invariant the model layer already enforces —
+    # the ``DQDimension`` annotation on ``DQIssue.dimension`` is a
+    # compile-time guard only, and the storage CHECK is the runtime backstop.
     return DQIssue(
         issue_id=str(uuid.uuid4()),
         run_id=run_id,
-        dimension=rule.dimension,
+        dimension=cast(DQDimension, rule.dimension),
         severity=severity or rule.severity,
         message=message,
         evidence=evidence,

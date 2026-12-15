@@ -171,8 +171,12 @@ class DQIssue:
     Attributes:
         issue_id: Unique identifier for this issue (e.g. a UUID).
         run_id: Identifier of the pipeline run that raised this issue.
-        dimension: Data-quality dimension violated, e.g. ``"validity"``,
-            ``"uniqueness"``, ``"completeness"``.
+        dimension: Data-quality dimension violated, typed as the closed
+            :data:`DQDimension` set. The annotation is the compile-time
+            guard; runtime enforcement lives at the two ends that lose
+            data — :class:`RuleConfig` refuses an out-of-set dimension at
+            construction (NEW-Q), and the storage ``CHECK`` raises at
+            persistence instead of dropping the row (NEW-Y).
         severity: One of ``"info"``, ``"warning"``, ``"error"``, ``"critical"``.
         message: Human-readable description of the issue.
         evidence: Structured evidence supporting the issue, e.g.
@@ -200,7 +204,7 @@ class DQIssue:
 
     issue_id: str
     run_id: str
-    dimension: str
+    dimension: DQDimension
     severity: IssueSeverity
     message: str
     evidence: dict[str, Any] = field(default_factory=dict)
