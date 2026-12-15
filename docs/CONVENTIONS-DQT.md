@@ -63,8 +63,8 @@ Rules:
   not a dimension everybody passed.
 
 > **⚠ Honoured for `DQMetric` since `NEW-A` (2026-09-05); for `DQIssue` at
-> load time and storage time since 2026-12-15 (`NEW-Q`, `NEW-Y`) — not yet
-> at the type level.** `DQMetric.dimension` is `DQDimension | None` — the
+> load time, storage time, and — since 2026-12-15 (`NEW-Q`, `NEW-Y`) — at
+> the type level.** `DQMetric.dimension` is `DQDimension | None` — the
 > closed six-value `Literal`, exported from `dqt` — with raw measurements
 > moved to a separate `metric_name` field; `__post_init__` enforces exactly
 > one of the two, and the storage DDL carries `CHECK` constraints on
@@ -73,9 +73,11 @@ Rules:
 > `RuleConfig` with an out-of-set `dimension` is refused at construction
 > (exact match, like the CHECK), and `save_run` raises on a constraint
 > violation and rolls the save back — the silent-drop path is closed at
-> both ends. The remaining gap is the type annotation: `DQIssue.dimension`
-> is still a free-form `str` in `common/models.py`, so mypy cannot catch a
-> hand-built bad value before `save_run` does.
+> both ends. The type level followed the same day: `DQIssue.dimension` is
+> annotated `DQDimension`, so `mypy --strict` catches a bad value in typed
+> caller code before it can reach `save_run`. Runtime enforcement stays
+> where the data-model document puts result-value constraints — emitting
+> code and the storage CHECK — and both ends are loud.
 
 ### 0.2 Severity (closed set)
 

@@ -261,13 +261,16 @@ table-level با نام رد می‌شوند. خطای sample query خود check
 
 اینها را در کد دیدم، نه از حافظه. هیچ‌کدام «فراموش‌شده» نیست؛ بعضی تصمیم‌اند.
 
-1. **`DQIssue.dimension` در سطح تایپ `str` آزاد است** (`models.py:203`) — اما
-   حفرهٔ گم‌شدن بی‌صدا بسته شد (2026-12-15، ‏`NEW-Q`+`NEW-Y`): rule فایل با
-   dimension خارج از مجموعه در همان load رد می‌شود (validator روی
-   `RuleConfig`؛ ‏`dqt check` با exit 3 و نام فایل)، و `DQIssue` دستیِ خارج از
-   مجموعه در `save_run` با `IntegrityError` و rollback کامل رد می‌شود.
-   `DQMetric` بعد از `NEW-A` حل شد؛ برای `DQIssue` فقط تایپِ سطح (Literal)
-   مانده — refine تایپی، نه حفره.
+1. ~~**`DQIssue.dimension` در سطح تایپ `str` آزاد است**~~ — **بسته شد**
+   (2026-12-15، ‏`NEW-Q`+`NEW-Y`+refine تایپ): تایپ حالا `DQDimension` است
+   (`models.py:207`) — گاردِ compile برای mypy؛ rule فایل با dimension خارج
+   از مجموعه در همان load رد می‌شود (validator روی `RuleConfig`؛
+   ‏`dqt check` با exit 3 و نام فایل)، و `DQIssue` دستیِ خارج از مجموعه در
+   `save_run` با `IntegrityError` و rollback کامل رد می‌شود. enforcement
+   زمانِ اجرا عمداً به `__post_init__` اضافه نشد — طبق سند data-model، قیدِ
+   مقدارِ result در emitting code یا storage CHECK است و هر دو سر حالا
+   بلند صدا می‌کنند؛ annotation دیتکلاس در runtime اعمال نمی‌شود و این
+   دقیقاً همان چیزی است که تستِ pin آن را ثبت می‌کند.
 2. **`validity` بدون rule یا classification صفر متریک دارد** — نه صفرِ خوب، بلکه
    *هیچ*. مطابق قاعده‌ی §۰ درست است، ولی یعنی یک run بی‌تنظیم شش بُعد نشان
    نمی‌دهد، بلکه **چهارتا** را.
