@@ -107,14 +107,16 @@ computed with SQL, against the live database, without extracting the data.
   ladder (`all` / `on_failure` / `on_critical_failure` / `warning`), a
   bounded payload, and the URL masked as a credential would be.
 - **Candidate rules** — `dqt suggest-rules` reads what a profile measured
-  and proposes the rules that would keep it measured: a file for a human to
-  review, never applied.
+  (or, with `--from-store`, what the most recent run stored) and proposes
+  the rules that would keep it measured: a file for a human to review,
+  never applied, in JSON or YAML.
 - **Metrics and storage** — per-run metrics and issues persisted to a local
   SQLite store, scored per column, per table and per run.
 - **Monitoring** — every metric records how far it moved since the previous
   run. A **fall** past a configured tolerance is reported; an improvement never
   is, and a metric seen for the first time has no drift rather than zero drift.
-- **Reporting** — a self-contained HTML report with score bars, severity
+- **Reporting** — a self-contained HTML report, **bilingual EN/FA**
+  (`--language fa` renders it right-to-left), with score bars, severity
   badges, per-rule verdicts and sample failing rows, a machine-readable JSON
   export (`--json-out`) for CI and dashboards, and optionally a printable
   **PDF** (`pip install "dqt[pdf]"`, then `dqt profile --pdf`). Persian
@@ -171,10 +173,14 @@ dqt profile --dsn "sqlite:///path/to/database.db"   # profile, rules, report
 dqt check   --dsn "..." --rules rules.yaml          # rules only, for CI
 dqt serve   --store dqt_runs.db                     # the read-only dashboard
 dqt suggest-rules --dsn "..." --output rules.json   # candidate rules to review
+dqt suggest-rules --from-store --output rules.yaml  # same, from a run store
 ```
 
-`suggest-rules` reads what a profile measured and proposes the rules that
-would keep it measured — a file for a human to review, never applied.
+`suggest-rules` reads what a profile measured — or, with `--from-store`,
+the most recent run's stored statistics, which cannot carry enum suggestions
+because the store holds measurements, not values — and proposes the rules
+that would keep it measured. The review file is JSON or YAML (`--format`, or
+inferred from a `.yaml`/`.yml` output path); nothing is applied.
 
 `dqt serve` binds `127.0.0.1` and **refuses** any address other machines can
 reach, unless told that something authenticates in front of it. The dashboard
