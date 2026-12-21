@@ -13,6 +13,60 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-21
+
+### Added
+
+- **The HTML report speaks the report's language —
+  `generate_html_report(result, output_path, language="en"|"fa")`.**
+  `docs/CONVENTIONS-DQT.md` describes the Reports facet as bilingual EN/FA;
+  that was true of the PDF (`generate_pdf_report(language=...)`) and not of
+  the HTML report, which hardcoded every reader-facing string in English.
+  The claim is kept true by fixing the code, not by weakening the document:
+  a `fa` report is laid out right-to-left (`<html lang="fa" dir="rtl">`),
+  takes every heading, label, status word, severity word, verdict word,
+  chart title and scorecard phrase from the closed `dqt.i18n` glossary
+  (41 new rows — including the test that no two keys share a Persian word),
+  and wraps database identifiers in `ltr_span` so the bidirectional
+  algorithm cannot reorder `orders.customer_id` — mirror the layout, not
+  the data. `en` output is byte-identical to the previous artifact, pinned
+  by tests (including explicit-en-equals-default). `DQTPipeline` gained
+  `report_language=...`, and `dqt profile --language` now drives both
+  artifacts. `viz.scorecard` learned the two fixed phrases it owns
+  (`not measured`, `(approximate)`); the module stays pure — its only
+  import is the glossary. Held by
+  `tests/unit/sql/test_report_language.py` (20 tests: direction, Persian
+  words, English byte-stability, ZWNJ-bearing Persian identifier fixtures
+  per `AGENTS.md`, scorecard phrases, pipeline + CLI end-to-end, stage
+  errors). diff-cover: 100% of the 35 changed lines; overall coverage
+  95.80%.
+
+### Fixed
+
+- **The status badge was escaped markup rendered as literal text.**
+  `_status_badge` returned a plain `str`, so `element()` escaped it and the
+  CSS class never reached the page — a reader saw
+  `<span class="badge err">failed</span>` as text. It now returns `Raw`
+  like every other badge. The contract tests (`assert status in html`)
+  stayed green throughout.
+- **The chart contract test pinned the internal key** (`referential_integrity`)
+  instead of the reader-facing word. It now asserts the glossary's English
+  row — printing the internal identifier at a reader is exactly what the
+  glossary exists to prevent, and the test was encoding the other side of
+  that rule.
+
+### Docs
+
+- **NEW-R resolved** (docs-only): the `Rule` docstring claimed rules are
+  "converted to `Rule` instances by the rules engine"; `apply_rules`
+  consumes `RuleConfig` directly and no such conversion exists. The
+  docstring now states what is true — `Rule` is the domain shape the data
+  model describes, and the engine evaluates `RuleConfig` directly. Wiring
+  a conversion was rejected: it would change `apply_rules`' frozen public
+  surface for a field-for-field identical object. `docs/BACKLOG.md` NEW-R
+  marked fixed with the decision recorded; the honest note in
+  `docs/CONVENTIONS-DQT-data-model.md` updated in the same change.
+
 ## [1.14.1] — 2026-12-15
 
 ### Added
