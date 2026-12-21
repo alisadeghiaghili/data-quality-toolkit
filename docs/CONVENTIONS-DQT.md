@@ -19,7 +19,7 @@
 > assuming it was decided.
 
 **Package:** `dqt` · **Repository:** `alisadeghiaghili/data-quality-toolkit` ·
-**Version:** 1.16.0 · **Statuses verified:** 2026-12-15 at `63fd5bc`
+**Version:** 1.16.0 · **Statuses verified:** 2026-12-21 at `53193bb`
 
 Sibling packages:
 
@@ -245,7 +245,7 @@ Every feature MUST map to at least one facet, or be rejected as out of scope.
 |---|---|---|---|
 | Profiling | `sql/profiling.py` | SQL-level column/table statistics. | Column statistics (min/max/mean, distinct counts incl. an approximate-distinct path), null counts; unit-tested (`NEW-C` fixed) |
 | Diagnostics | `sql/diagnostics.py` | Map statistics to `DQIssue` per dimension. | All six dimensions: completeness/uniqueness/consistency here, referential integrity in `sql/referential.py`, validity and timeliness via pipeline checks; unit-tested (`NEW-C` fixed) |
-| Rules | `sql/rules.py` | Declarative constraints, column and table level. | Table scope implemented (`UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL` — `test_table_rules.py`); cross-table reconciliation added 2026-12-13 (`ROW_COUNT_MATCH`, `AGGREGATE_MATCH` against a reference table with explicit tolerance — `test_reconciliation_rules.py`, live-server classes in CI); volume/freshness/schema verdicts added 2026-12-13 (`FRESHNESS`, `ROW_COUNT`, `SCHEMA_MATCH` — `test_volume_freshness_schema_rules.py`); `regex` on SQLite is a per-row Python callback and does not scale |
+| Rules | `sql/rules.py` | Declarative constraints, column and table level. | Table scope implemented (`UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL` — `test_table_rules.py`); cross-table reconciliation added 2026-12-13 (`ROW_COUNT_MATCH`, `AGGREGATE_MATCH` against a reference table with explicit tolerance — `test_reconciliation_rules.py`, live-server classes in CI); volume/freshness/schema verdicts added 2026-12-13 (`FRESHNESS`, `ROW_COUNT`, `SCHEMA_MATCH` — `test_volume_freshness_schema_rules.py`); date coverage continuity added 2026-12-15 (`DATE_GAP` — `test_date_gap_rules.py`); `regex` on SQLite is a per-row Python callback and does not scale |
 | Cleansing | `sql/cleansing.py` | Plan/apply repair with undo statements. | `cleanse_plan`/`cleanse_apply`/`revert` with a persisted plan and log; stale plans and double-apply refused; unit- and integration-tested, incl. round trips against live servers in CI (`DQT-05`) |
 | Metrics | `sql/metrics.py` | Quantitative scores per table/column/dimension. | Run-level metrics plus per-dimension roll-ups; unit-tested (`NEW-A`, `NEW-C`) |
 | Monitoring | `sql/monitoring.py` | Trends and drift of DQ metrics over time. | Drift detection implemented (`monitor()` annotates deltas, `drift_issues()` reports falls past tolerance) and wired into `run()`; unit-tested (`test_drift_detection.py`) |
@@ -253,8 +253,8 @@ Every feature MUST map to at least one facet, or be rejected as out of scope.
 | Classification | `classification.py` | Semantic typing (email, phone, IBAN, national id). | built and tested; wired into the pipeline (`classify_columns` stage, `sql/semantic_typing.py`) |
 | Missingness (internal) | `sql/missingness.py` | Null counts, ratios, co-occurrence patterns. | counts, ratios and co-occurrence patterns (off by default); unit-tested (`test_missingness_patterns.py`) |
 | Imputation (external) | `bridges/` | Delegated to `missingly` et al. Never reimplemented. | bridge built (`B1`-`B3`); imputation itself still external by design |
-| Reports | `sql/reports.py` | HTML/PDF scorecards, bilingual EN/FA. | HTML and PDF (PDF behind the `pdf` extra); unit-tested (`test_html_builder.py`, `test_report_contract.py`, `test_pdf_report.py`) |
-| Viz/UI | `viz.py`, `ui/` | Charts, dashboards, DBA-facing screens. | `viz.py` built and tested (`VIZ-1`; `tests/unit/test_viz.py`): chart primitives returning SVG plus a text equivalent, pure, no plotting library. `ui/api.py` and `ui/app.py` exist and are tested (`tests/unit/ui/`), with server-rendered screens. `docs/PLAN-VIZ-UI.md` (2026-09-05) settles the stack — inline SVG from `viz.py`, Jinja2 templates shared by a static report and server-rendered pages, no plotting library and no SPA. |
+| Reports | `sql/reports.py` | HTML/PDF scorecards, bilingual EN/FA. | HTML and PDF (PDF behind the `pdf` extra); the HTML report is bilingual since 1.15.0 (`language="fa"` renders right-to-left in the `dqt.i18n` glossary); unit-tested (`test_html_builder.py`, `test_report_contract.py`, `test_report_charts.py`, `test_report_language.py`, `test_pdf_report.py`) |
+| Viz/UI | `viz.py`, `ui/` | Charts, dashboards, DBA-facing screens. | `viz.py` built and tested (`VIZ-1`; `tests/unit/test_viz.py`): chart primitives returning SVG plus a text equivalent, pure, no plotting library. `ui/api.py` and `ui/app.py` exist and are tested (`tests/unit/ui/`), with server-rendered screens. `docs/PLAN-VIZ-UI.md` settles the stack — inline SVG from `viz.py`, no plotting library, no SPA; the plan's Jinja2 templates were **reversed 2026-09-05** (this facet has to work with no extras installed), and rendering is shared through the dependency-free `dqt._html` element builders used by both the static report and the server-rendered pages. |
 
 Out of scope, permanently:
 
@@ -273,7 +273,7 @@ into scope.
 
 ## 3. Supported Platforms (normative)
 
-| Dialect | Status in 1.14.1 | Notes |
+| Dialect | Status in 1.16.0 | Notes |
 |---|---|---|
 | SQLite | Supported — development and test target | Used by unit and integration tests. |
 | PostgreSQL | Supported — primary production target | `postgres` extra. Tested in CI: the `test-postgres` job runs the integration suite, the read-only proof and the cleansing round trip against a live PostgreSQL 16 service container, and fails the build if the suite skips (`.github/workflows/ci.yaml`). |
@@ -370,7 +370,7 @@ table says so — see `BACKLOG.md` §1.
 | Monitoring | **Implemented** (`NEW-G`): `monitor()` annotates deltas from store history, `drift_issues()` reports falls past tolerance; wired into `run()`. Unit-tested (`test_drift_detection.py`) | `NEW-G` |
 | Storage (`RunStore`) | Works, tested. `CHECK` constraints on status/dimension/severity; `cleansing_plans` and `cleansing_log` tables present (`test_storage_constraints.py`) | `NEW-A`, `DQT-05` |
 | Public API surface | Matches reality — pinned exactly by `test_public_api_surface.py` | — |
-| CLI | `dqt profile`, `dqt serve`, `dqt check`; exit-code contract via `--fail-on`. Tested (`test_cli.py`, `test_cli_serve_and_check.py`, `test_cli_exit_codes.py`) | — |
+| CLI | `dqt profile`, `dqt serve`, `dqt check`, `dqt suggest-rules`; exit-code contract via `--fail-on`. Tested (`test_cli.py`, `test_cli_serve_and_check.py`, `test_cli_exit_codes.py`, `test_suggest_rules.py`, `test_suggest_store_format.py`) | — |
 | HTML report | Self-contained, score bars, severity badges, plus a printable PDF sibling behind the `pdf` extra. Unit-tested (`test_html_builder.py`, `test_report_contract.py`, `test_pdf_report.py`) | `NEW-C` |
 | UI backend | FastAPI over a read-only data layer with server-rendered screens (runs, columns, rules) and a JSON API. Unit-tested (`tests/unit/ui/`) | `NEW-D` |
 | Bridges to `missingly` | Built and unit-tested (`B1`-`B3`). `sample_table` reads a bounded sample, `run_missingly` normalises `pct_miss` to a 0-1 ratio, and the HTML report renders an attributed panel, so `external_analyses` is read. Not wired into `DQTPipeline.run()`: a bridge is called explicitly, never implicitly | `NEW-E` closed |

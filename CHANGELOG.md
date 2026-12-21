@@ -15,6 +15,17 @@ Dates are the merge dates on `main`.
 
 ### Docs
 
+- **`docs/CONVENTIONS-DQT.md` facet and platform tables re-verified against
+  the tree, 2026-12-21** (`main` at `53193bb`); the "Statuses verified" stamp
+  moves with the re-check, per the rule `test_docs_match_the_code.py` states.
+  Four stale claims corrected: the Rules row was missing `DATE_GAP` (1.13.0);
+  the CLI row was missing `dqt suggest-rules` (1.10.0, extended 1.16.0); the
+  Viz/UI row quoted `PLAN-VIZ-UI.md`'s pre-reversal Jinja2 state — the plan
+  reversed that decision on 2026-09-05 (the facet must work with no extras),
+  and the code shares rendering through the dependency-free `dqt._html`
+  builders; the Reports row's held-by list predated the bilingual report
+  tests. The platform table's "Status in 1.14.1" header now says 1.16.0.
+  Every named test file and module in the tables was confirmed to exist.
 - **`docs/00-START-HERE.md` §3 re-verified against the tree, 2026-12-21**
   (`main` at `423c487`): every gate re-run green, every test file named in
   §3.1 confirmed to exist, the fourteen-expression closed set, the storage
