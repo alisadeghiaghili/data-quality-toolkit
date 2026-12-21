@@ -15,6 +15,17 @@ Dates are the merge dates on `main`.
 
 ### Docs
 
+- **`docs/00-START-HERE.md` §3 re-verified against the tree, 2026-12-21**
+  (`main` at `423c487`): every gate re-run green, every test file named in
+  §3.1 confirmed to exist, the fourteen-expression closed set, the storage
+  tables and the six dimensions re-counted against the code. Four test paths
+  were wrong or directory-ambiguous and are corrected to their real
+  locations — `test_rule_thresholds_models.py`, `test_config_loader.py` and
+  `test_models.py` live under `tests/unit/common/`, and
+  `test_cleansing_roundtrip.py` is an integration test that was listed among
+  unit files. §3.2's gaps and §3.3's non-problems re-checked and still
+  accurate; the section is re-stamped with the date, commit and what was
+  checked. The section's own rule caught the drift it exists to catch.
 - **The two deferred 1.6 UX items (Talend column quality bar, fg Alerts
   block) were analyzed before building, and recorded as two owner design
   questions rather than code.** The empty-vs-complete bar half already

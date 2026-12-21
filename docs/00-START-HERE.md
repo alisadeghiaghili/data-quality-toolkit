@@ -86,7 +86,7 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 
 ---
 
-## 3. Verified state — 2026-12-15, `main` at `63fd5bc`
+## 3. Verified state — 2026-12-21, `main` at `423c487`
 
 > **How to read this section.** Every line below was checked against the source
 > tree on the date stamped above. Statuses rot, and this section is the one
@@ -99,6 +99,17 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 is environment-conditional — no `DQT_POSTGRES_TEST_DSN` or
 `DQT_SQLSERVER_TEST_DSN`, or an optional extra that is not installed — and each
 carries its reason in the skip message.
+
+**Re-verified 2026-12-21** against `main` at `423c487`: every gate re-run
+green (ruff, format, mypy strict, the architecture and documentation audits,
+the full suite and the acceptance suite); every test file named in §3.1
+confirmed to exist; the fourteen-expression closed set, the storage tables and
+the six dimensions re-counted against the code. Four test paths in §3.1 were
+wrong or directory-ambiguous and are corrected to their real locations — three
+live under `tests/unit/common/`, and one is an integration test that was
+listed among unit files. §3.2's gaps and §3.3's non-problems re-checked and
+still accurate. This is the drift the section exists to catch, caught by the
+section's own rule.
 
 ### 3.1 Works, and is tested
 
@@ -139,8 +150,8 @@ without one.
   name. Held by `test_rules.py`,
   `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`,
   `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
-  `test_threshold_rules.py`, `test_rule_thresholds_models.py`,
-  `test_rule_filter.py`,
+  `test_threshold_rules.py`,
+  `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
   `test_sample_rows.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
@@ -148,7 +159,8 @@ without one.
 - **Storage (`RunStore`)** — SQLite, with `runs`, `run_metrics`, `run_issues`,
   `run_rule_results` and `cleansing_log`. Held by `tests/unit/common/`.
 - **Config loading** — Pydantic v2 validation, `${VAR}` expansion, and unknown
-  keys refused. Held by `test_config_loader.py`, `test_config_schema_frozen.py`.
+  keys refused. Held by `tests/unit/common/test_config_loader.py`,
+  `test_config_schema_frozen.py`.
 - **Cleansing** (DQT-05) — the `cleanse_plan` / `cleanse_apply` / `revert`
   triple, with a persisted log, an apply-time fingerprint check, and a
   revert-time staleness check that refuses to overwrite post-apply edits
@@ -164,7 +176,7 @@ without one.
   REGEX through the dialect's predicate); table-level expressions refused
   by name.
   Held by `test_cleansing.py`, `test_deduplicate_plan_apply.py`,
-  `test_cleansing_roundtrip.py`, `test_revert_stale_check.py`,
+  `tests/integration/test_cleansing_roundtrip.py`, `test_revert_stale_check.py`,
   `test_quarantine_plan_apply.py`.
 - **Read-only enforcement** (DQT-03) — SQLite opens `mode=ro`; PostgreSQL sets
   a read-only transaction; SQL Server is advisory and *probes the login's real
@@ -193,8 +205,9 @@ without one.
   `DQIssue.dimension` is annotated with the closed `DQDimension` literal —
   the mypy-level guard, runtime staying at the two loud ends.) Held
   by `test_validity_and_timeliness.py`,
-  `test_uniqueness_and_consistency.py`, `test_models.py` (dimension guard),
-  `test_storage.py` (save strictness).
+  `test_uniqueness_and_consistency.py`,
+  `tests/unit/common/test_models.py` (dimension guard),
+  `tests/unit/common/test_storage.py` (save strictness).
 - **Reporting** — HTML always; PDF behind the `pdf` extra, with a packaged font
   and Persian shaping. The HTML report is bilingual (1.15.0): `language="fa"`
   renders right-to-left in the `dqt.i18n` glossary with database identifiers
