@@ -4,7 +4,7 @@ Entry point for the **`dqt` (SQL Data Quality Toolkit)** documentation. Read thi
 page before any other document in this set.
 
 **Repository:** `alisadeghiaghili/data-quality-toolkit` · **Package:** `dqt` ·
-**Version:** 1.14.1 (released; see `CHANGELOG.md`)
+**Version:** 1.15.0 (released; see `CHANGELOG.md`)
 
 DQT is one of four repositories in the Aghili data ecosystem (`missingly`,
 `py-distfit-pro`, `distfitr`, `data-quality-toolkit`). It is governed by that
@@ -95,7 +95,7 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 > of it. §3.4 records what the previous version of this section got wrong, and
 > why that direction of error is the dangerous one.
 
-**Version 1.14.1.** 1921 tests collected; 1847 passing, 74 skipped. Every skip
+**Version 1.15.0.** 1941 tests collected; 1867 passing, 74 skipped. Every skip
 is environment-conditional — no `DQT_POSTGRES_TEST_DSN` or
 `DQT_SQLSERVER_TEST_DSN`, or an optional extra that is not installed — and each
 carries its reason in the skip message.
@@ -196,8 +196,11 @@ without one.
   `test_uniqueness_and_consistency.py`, `test_models.py` (dimension guard),
   `test_storage.py` (save strictness).
 - **Reporting** — HTML always; PDF behind the `pdf` extra, with a packaged font
-  and Persian shaping. Held by `test_pdf_report.py`, `test_report_charts.py`,
-  `test_report_contract.py`.
+  and Persian shaping. The HTML report is bilingual (1.15.0): `language="fa"`
+  renders right-to-left in the `dqt.i18n` glossary with database identifiers
+  wrapped left-to-right; `dqt profile --language` drives both artifacts. Held
+  by `test_pdf_report.py`, `test_report_charts.py`, `test_report_contract.py`,
+  `test_report_language.py`.
 - **UI** — a read-only FastAPI dashboard over `RunStore`: six frozen JSON
   endpoints and six HTML screens, refusing to bind a non-loopback address
   without an explicit flag. Held by `tests/unit/ui/`.
