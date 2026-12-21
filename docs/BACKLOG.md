@@ -520,7 +520,7 @@ keyword set has **no SQL injection surface at all**, which is a stronger safety
 property than the docstring implied. `DQT-02` parameterised the rule
 *parameters*; this field was never an injection vector in the first place.
 
-### `NEW-L` · `doc_audit.py` baseline keys are not portable across platforms
+### `NEW-L` · `doc_audit.py` baseline keys are not portable across platforms — **fixed 2026-12-21**
 
 **Severity:** medium — the gate cannot be run locally on Windows · **Blocks:**
 nothing in CI · **Found:** 2026-09-04, while landing `DOC-01`
@@ -546,6 +546,24 @@ Proposed fix: normalise the path to POSIX form inside `Violation.key()`
 baseline. The tool is vendored verbatim from the engineering standard and the
 roadmap says not to rewrite it, so this must be fixed upstream in the standard's
 copy and re-vendored — not patched here.
+
+**Fixed 2026-12-21**, by the proposed route and in the proposed order:
+`Violation.key()` now normalises the path with
+`pathlib.PurePath(self.path).as_posix()` before composing the key. The fix
+landed in the standard's copies first (`aghili-engineering-standards` and
+`consilient-engineering-standards`, the two installed editions whose DQT
+tracks are identical) and was then re-vendored here — all three copies are
+byte-identical again (same SHA-256). Measured, not remembered: on Windows a
+planted-violation tree now writes `src/pkg/mod.py::f::missing-docstring` —
+forward slashes — and the tool accepts that baseline back (exit 0); a Linux-
+written baseline is the same string, so both directions now work. No
+baseline needed regenerating here: this repo runs the gate at zero tolerance
+with no committed baseline file. Doctests: 17 passed, including the new
+`key()` example. **Caveat, recorded so it is not lost:** the "upstream"
+copies fixed here are this machine's snapshots of the standard
+(`E:\Projects\temp\skill\…`); if the standard is distributed from another
+home, the same one-line fix must land there before the next re-vendor, or the
+fix regresses.
 
 ### `NEW-M` · The declared version claimed a release that never happened — **fixed**
 
