@@ -13,6 +13,18 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tools/doc_audit.py` baseline keys are now platform-portable (BACKLOG
+  NEW-L).** `Violation.key()` normalises the path to POSIX form before
+  composing the key, so a baseline written on Windows is accepted on Linux
+  and vice versa — measured: a planted-violation tree writes
+  `src/pkg/mod.py::f::missing-docstring` (forward slashes) on Windows and
+  the tool accepts it back. The fix landed in the engineering standard's
+  copies first and was re-vendored here; all copies byte-identical. The tool
+  is otherwise unchanged: doctests 17 passed, the zero-tolerance gate still
+  exits 0.
+
 ### Docs
 
 - **Q3 decided** (owner delegation): `DELETE` remains a cleansing primitive for

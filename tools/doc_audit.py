@@ -153,14 +153,26 @@ class Violation:
     def key(self) -> str:
         """Return a stable identity used for baseline comparison.
 
+        The path is normalised to POSIX form before the key is composed. A
+        baseline written on Windows would otherwise carry backslashes and
+        one written on Linux forward slashes, and neither form is accepted
+        by the other platform -- every entry would read as a new violation,
+        and the gate would only be runnable where its baseline was written.
+
         Returns
         -------
         str
-            ``"<path>::<symbol>::<rule>"`` -- deliberately excludes the line
-            number so that unrelated edits above a symbol do not invalidate a
-            baseline entry.
+            ``"<posix-path>::<symbol>::<rule>"`` -- deliberately excludes
+            the line number so that unrelated edits above a symbol do not
+            invalidate a baseline entry.
+
+        Examples
+        --------
+        >>> Violation("src/dqt/rules.py", 42, "apply_rules", "function",
+        ...          "missing-returns", "no Returns section").key()
+        'src/dqt/rules.py::apply_rules::missing-returns'
         """
-        return f"{self.path}::{self.symbol}::{self.rule}"
+        return f"{pathlib.PurePath(self.path).as_posix()}::{self.symbol}::{self.rule}"
 
     def format(self) -> str:
         """Render the violation as a single ``file:line: message`` line.
