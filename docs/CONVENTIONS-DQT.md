@@ -196,12 +196,16 @@ requirements and MUST NOT be conflated in docs or docstrings.
   transaction across the run.
 - Every `apply` operation MUST enforce a configurable `max_affected_rows` ceiling
   (default 10 000) and abort the unit if exceeded.
-- ⚖ **`DELETE` as a cleansing primitive** *(proposal — `BACKLOG.md` §3, Q3)*.
-  This section proposes banning it in v0.1 in favour of mark/quarantine, on the
-  grounds that row destruction is an irreversible operation dressed up as data
-  quality. Deduplication currently *does* use `DELETE`, with a `not_null_guard`
-  added in the Phase 0 remediation to close a silent-data-loss path. Banning it
-  would change tested behaviour. Undecided.
+- ⚖ **`DELETE` as a cleansing primitive** — **DECIDED 2026-12-21** (owner
+  delegation; record: `engineering-docs/data-quality-toolkit/docs/decisions/001`):
+  `DELETE` is **not banned**. It stays for `deduplicate` only — logged with the
+  whole row, guarded by `not_null_guard`, revertible, and gated behind the
+  deliberate plan/apply sequence. **Quarantine is the default path for
+  rule-invalid rows**: data is set aside with evidence and a reason, and nothing
+  is destroyed. The original proposal (ban in favour of mark/quarantine) rested
+  on `DELETE` being irreversible; since DQT-05/NEW-N it is not, and a ban would
+  change tested behaviour for no safety gain. `mark-in-place` remains a separate
+  open owner decision (it requires DDL on the source table — invariant 3).
 
 ### S6. Threat model for rule files
 

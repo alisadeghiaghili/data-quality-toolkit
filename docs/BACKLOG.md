@@ -1048,13 +1048,18 @@ four-condition `apply` mode requiring a preceding plan run whose `plan_id` is
 passed in. The stricter form is a superset; whether the extra ceremony is worth
 it was an owner call.
 
-**Q3. Is `DELETE` permitted as a cleansing primitive? — STILL OPEN.**
-No decision has landed. `deduplicate` still issues `DELETE`, guarded by a
-`not_null_guard` so a NULL-keyed row is never treated as a duplicate of
-another, and the deletion is logged with the whole row so `revert()` can
-reinsert it. The mark/quarantine alternative in `CONVENTIONS-DQT.md` §1 (S5)
-was **not** adopted. This changes existing, tested behaviour, so it stays an
-owner call.
+**Q3. Is `DELETE` permitted as a cleansing primitive? — DECIDED 2026-12-21.**
+Owner delegation («decide as the best software architect and data-quality
+expert»; the full record lives in
+`engineering-docs/data-quality-toolkit/docs/decisions/001`). `DELETE` stays,
+for `deduplicate` only — logged with the whole row, guarded by `not_null_guard`,
+revertible under the NEW-N staleness check, and reachable only through the
+deliberate plan/apply sequence. **Quarantine (parity 1.7) is the default path
+for rule-invalid rows**: set aside with evidence, nothing destroyed. The ban
+proposal rested on `DELETE` being irreversible; since DQT-05/NEW-N it is not,
+and banning it would change tested behaviour for no safety gain. Deduplication
+is deletion by definition — quarantining duplicates moves the redundancy rather
+than removing it. Do not re-open without new facts.
 
 **Q4. Separate read and write connections? — STILL OPEN.**
 No decision has landed. `sql/_connect.py` exposes a single `get_connection`;
@@ -1064,8 +1069,9 @@ session on PostgreSQL, advisory plus a `RuntimeWarning` on SQL Server). The
 two-connection proposal in `CONVENTIONS-DQT.md` §1 (S1) is stronger and is
 still a proposal — which is why that section is marked as such.
 
-Until Q3 and Q4 are decided, the corresponding text in `CONVENTIONS-DQT.md`
-§1 stays marked as a proposal, not as a requirement.
+Q3 is decided (2026-12-21 — see above). Until **Q4** is decided, the
+corresponding text in `CONVENTIONS-DQT.md` §1 (the S1 two-connection proposal)
+stays marked as a proposal, not as a requirement.
 
 ---
 

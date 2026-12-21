@@ -13,6 +13,16 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Docs
+
+- **Q3 decided** (owner delegation): `DELETE` remains a cleansing primitive for
+  `deduplicate` only — logged whole-row, guarded, revertible; **quarantine is
+  the default path for rule-invalid rows**. The ban proposal rested on `DELETE`
+  being irreversible, which it has not been since DQT-05/NEW-N. No code change;
+  `CONVENTIONS-DQT.md` §1 S5 and `BACKLOG.md` §3 Q3 moved from proposal/open to
+  decided. Full record:
+  `engineering-docs/data-quality-toolkit/docs/decisions/001`.
+
 ## [1.15.0] — 2026-12-21
 
 ### Added
