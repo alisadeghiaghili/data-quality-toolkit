@@ -15,6 +15,15 @@ Dates are the merge dates on `main`.
 
 ### Docs
 
+- **README and GETTING-STARTED brought up to date with the 1.15.0/1.16.0
+  releases** — the delivery workflow lists them as affected documentation,
+  and the 1.16.0 cut missed them. GETTING-STARTED's `--language fa` example
+  still said "Persian headings" (the pre-1.15.0 PDF-only behaviour); it now
+  shows the flag driving both artifacts, and the suggest-rules section
+  documents `--from-store` (measurements, not values — no REFERENCE in
+  store mode) and YAML output. The README's candidate-rules bullet and CLI
+  examples gain store mode and the JSON/YAML choice; the Reporting bullet
+  names the bilingual report.
 - **`docs/CONVENTIONS-DQT.md` facet and platform tables re-verified against
   the tree, 2026-12-21** (`main` at `53193bb`); the "Statuses verified" stamp
   moves with the re-check, per the rule `test_docs_match_the_code.py` states.

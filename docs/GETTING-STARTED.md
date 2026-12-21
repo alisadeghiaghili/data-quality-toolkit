@@ -199,7 +199,8 @@ someone who will never open a terminal.
 ```bash
 pip install "dqt[pdf]"
 dqt profile --dsn "..." --pdf
-dqt profile --dsn "..." --pdf --language fa      # Persian headings
+dqt profile --dsn "..." --language fa             # the HTML report, right-to-left
+dqt profile --dsn "..." --pdf --language fa       # and the PDF with it
 ```
 
 It is **behind an extra on purpose**. Every PDF library is heavy, and a lean
@@ -627,6 +628,19 @@ coercion that works on SQLite (verified) but is unverified on PostgreSQL
 and SQL Server, so those columns are skipped rather than guessed at. The
 output loads through the same `load_rules` path as any rule file, so what
 you review is exactly what would run.
+
+**From a run store, or in YAML.** `--from-store` derives the same candidates
+from the most recent run's stored statistics instead of profiling live — the
+store holds measurements, not values, so it proposes `NOT NULL` / `UNIQUE` /
+`RANGE` but never `REFERENCE`; for enum suggestions, profile live.
+`--format yaml` (or an `.yaml` / `.yml` output path) writes the review file
+in the format rule files are written in: rule order is preserved and Persian
+values are never escaped. Either way the output loads through the same
+`load_rules` path.
+
+```bash
+dqt suggest-rules --from-store --store dqt_runs.db --output suggested-rules.yaml
+```
 
 ---
 
