@@ -464,9 +464,10 @@ class Rule:
     r"""A declarative data-quality rule.
 
     A ``Rule`` defines a check to be evaluated against one or more
-    table/column targets.  Rules are loaded from YAML/JSON via
-    :class:`RuleConfig` and converted to ``Rule`` instances by the rules
-    engine.
+    table/column targets.  It is the domain shape this data model
+    describes; the rules engine evaluates :class:`RuleConfig` directly —
+    there is no conversion step between the two, and none is needed, so
+    nothing here is on the engine's path.
 
     Attributes:
         name: Unique rule identifier (e.g. ``"not_null_email"``).

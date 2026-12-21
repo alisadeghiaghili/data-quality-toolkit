@@ -373,10 +373,13 @@ still names it with zero targets, because a disabled rule is a decision the
 rule file recorded and silence would repeat NEW-Q.
 
 One honest note while here: the `Rule` dataclass (§2.5) is **not** on the
-engine's path — `apply_rules` consumes `RuleConfig` directly, and the
-"converted to `Rule` instances by the rules engine" line in its docstring
-describes a conversion that does not exist. Pre-existing, out of scope for
-1.5a; recorded so the next reader is not misled.
+engine's path — `apply_rules` consumes `RuleConfig` directly. Its docstring
+used to say rules were "converted to `Rule` instances by the rules engine",
+which described a conversion that does not exist (BACKLOG NEW-R). Fixed
+2026-12-21 by correcting the docstring to say what is true — `Rule` is the
+domain shape the data model describes, and the engine evaluates `RuleConfig`
+directly — rather than wiring a conversion that would change `apply_rules`'
+frozen public surface for a field-for-field identical object.
 
 ### 3.6 Stage configs
 

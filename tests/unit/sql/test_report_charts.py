@@ -24,7 +24,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from dqt.common.models import DQIssue, DQMetric, PipelineResult
+from dqt.common.models import DQIssue, DQMetric, PipelineResult, get_args_of_dq_dimension
+from dqt.i18n import TRANSLATIONS
 from dqt.sql.reports import generate_html_report
 
 #: Hand-built so the expected numbers below are read off this literal.
@@ -111,18 +112,18 @@ class TestEveryDimensionGetsACard:
         The canonical set is closed and small, so there is no excuse for a
         report that quietly answers a narrower question than the one a DBA
         thinks they asked.
+
+        Updated 2026-12-21 (bilingual HTML report): the card label is now the
+        glossary's word for the dimension, not the raw key -- ``en`` and
+        ``fa`` are both rows in ``TRANSLATIONS``, and printing the internal
+        ``referential_integrity`` key at a reader is exactly what the glossary
+        exists to prevent. The expectation is derived from the closed glossary,
+        not from a second rendering of the code under test.
         """
         html = _render(tmp_path)
 
-        for dimension in (
-            "completeness",
-            "validity",
-            "uniqueness",
-            "consistency",
-            "referential_integrity",
-            "timeliness",
-        ):
-            assert dimension in html
+        for dimension in get_args_of_dq_dimension():
+            assert TRANSLATIONS[dimension]["en"] in html
 
     def test_an_unmeasured_dimension_says_so(self, tmp_path: Path) -> None:
         """Five of the six are unmeasured in the fixture, and must say it."""

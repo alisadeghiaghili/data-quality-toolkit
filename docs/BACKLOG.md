@@ -971,7 +971,7 @@ F......FFFFF    →  6 failed (the 6 passers are the closed-set acceptance guard
 ............   →  12 passed
 ```
 
-### `NEW-R` · The `Rule` dataclass is documented as converted by the rules engine — the conversion does not exist — **open**
+### `NEW-R` · The `Rule` dataclass is documented as converted by the rules engine — the conversion does not exist — **fixed 2026-12-21**
 
 **Severity:** low — an inaccurate docstring claim, no behavioural impact ·
 **Found:** 2026-12-14, during the quarantine work (parity Phase 1.7a):
@@ -993,7 +993,12 @@ Two candidate fixes, both owner-shaped:
    changes `apply_rules`' public surface (frozen by contract) for a
    conversion that would be field-for-field identical today.
 
-Recorded, not fixed: out of scope for the work that found it.
+**Fixed via option 1**, 2026-12-21: the docstring now says what is true —
+`Rule` is the domain shape the data model describes, the engine evaluates
+`RuleConfig` directly, and there is no conversion step. Option 2 was not
+taken: it would change a public surface frozen by contract to add a
+conversion producing a field-for-field identical object. The data-model
+doc's honest note was updated in the same change.
 
 ## 3. Open design questions — owner decisions, not agent decisions
 

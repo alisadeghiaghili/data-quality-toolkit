@@ -177,7 +177,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--language",
         choices=["en", "fa"],
         default="en",
-        help="Language for the PDF report's headings (default: en).",
+        help=(
+            "Language for the HTML and PDF reports (default: en). A 'fa' "
+            "report is laid out right-to-left; database identifiers stay "
+            "left-to-right inside it."
+        ),
     )
     profile.add_argument(
         "--dry-run",
@@ -547,6 +551,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         pipeline_config=pipeline_config,
         store_path=store_path,
         report_dir=report_dir,
+        report_language=args.language,
     )
 
     _err.rule("[bold cyan]DQT Pipeline[/bold cyan]")
