@@ -222,6 +222,22 @@ and maps cleanly onto DQT's `DQMetric` model. Stretch — a DQT quality score pe
 table. Masking/compliance is explicitly out of scope and must not follow the
 visual idea in.
 
+> **Update 2026-12-21 — analyzed before building, and the honest answer is
+> two owner questions, not code.** The empty-vs-complete half of the bar
+> already exists (`_score_badge` → `viz.scorecard` on the Completeness
+> column of Column Metrics). The three-way valid/invalid/empty bar cannot be
+> honest on DQT's model: verdicts are per-expression, not per-row, so a row
+> violating NOT NULL is both "empty" and "invalid" — a summing bar with
+> overlapping categories is the plausible-but-wrong answer this repo was
+> founded to refuse. And per-column "checked" is not derivable from issues
+> (they count failures, not checks). The fg Alerts block reduces the same
+> way: the report's Issues table already plays that role; the delta is
+> statistical detectors (a diagnostics feature) plus plumbing to show
+> configured actions inside a report generated before dispatch. Full
+> analysis: the parity roadmap in `engineering-docs`
+> (`data-quality-toolkit/docs/competitive/PARITY_ROADMAP_FA.md`, §1.6
+> update of 2026-12-21).
+
 **Caution:** Talend Open Studio no longer exists as an open-source option. It
 cannot be positioned as "the free alternative DQT competes with".
 

@@ -13,6 +13,19 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+### Docs
+
+- **The two deferred 1.6 UX items (Talend column quality bar, fg Alerts
+  block) were analyzed before building, and recorded as two owner design
+  questions rather than code.** The empty-vs-complete bar half already
+  exists (`_score_badge` → `viz.scorecard`); the three-way
+  valid/invalid/empty bar cannot be honest on DQT's per-expression verdict
+  model (overlapping categories), per-column "checked" is not derivable
+  from issues, and the fg Alerts role is already played by the report's
+  Issues table — its delta is statistical detectors plus dispatch-time
+  plumbing. Full analysis: `docs/dqt_competitors.md` §2.5 update and the
+  parity roadmap in `engineering-docs`.
+
 ## [1.16.0] — 2026-12-21
 
 ### Added
