@@ -13,6 +13,34 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.16.0] — 2026-12-21
+
+### Added
+
+- **`dqt suggest-rules` follow-ups (parity 1.4) — YAML output and
+  store-based suggestion.**
+  - `render_rules(rules, fmt)` writes the review file as JSON (the original
+    payload, byte-identical) or YAML — the format rule files in this
+    ecosystem are written in, and the one a DBA reviews and edits. YAML
+    preserves rule order (`sort_keys=False`) and writes non-ASCII values
+    unescaped (`allow_unicode=True`): a Persian enum value is data, not an
+    escape sequence, in the one file a DBA is meant to read. The CLI picks
+    YAML when `--output` ends in `.yaml`/`.yml`; `--format` overrides.
+  - `suggest_rules_from_store(store)` derives keep-rule candidates — NOT
+    NULL for complete columns, UNIQUE for keys, RANGE for numeric bounds —
+    from the most recent run's stored column statistics, through the same
+    pure derivation the live path uses. The store holds measurements, not
+    values, so **no REFERENCE suggestion is possible in store mode** —
+    asserted against the live path on the same seed, which does propose it.
+    `dqt suggest-rules --from-store [--store PATH]`; exactly one of
+    `--dsn`/`--from-store` (else exit 3, NEW-V); `--schema` is live-only.
+  - Held by `tests/unit/test_suggest_store_format.py` (18 tests, every
+    expectation hand-derived from the seed — the first draft of the list
+    missed `orders_id_range`, and the live path suggesting the same rule on
+    the same data is recorded in the test comments as the consistency store
+    mode exists to keep). diff-cover: 100% of the 57 changed lines; overall
+    coverage 95.87%.
+
 ### Fixed
 
 - **`tools/doc_audit.py` baseline keys are now platform-portable (BACKLOG

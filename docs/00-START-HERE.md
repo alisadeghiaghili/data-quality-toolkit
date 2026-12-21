@@ -4,7 +4,7 @@ Entry point for the **`dqt` (SQL Data Quality Toolkit)** documentation. Read thi
 page before any other document in this set.
 
 **Repository:** `alisadeghiaghili/data-quality-toolkit` · **Package:** `dqt` ·
-**Version:** 1.15.0 (released; see `CHANGELOG.md`)
+**Version:** 1.16.0 (released; see `CHANGELOG.md`)
 
 DQT is one of four repositories in the Aghili data ecosystem (`missingly`,
 `py-distfit-pro`, `distfitr`, `data-quality-toolkit`). It is governed by that
@@ -95,7 +95,7 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 > of it. §3.4 records what the previous version of this section got wrong, and
 > why that direction of error is the dangerous one.
 
-**Version 1.15.0.** 1941 tests collected; 1867 passing, 74 skipped. Every skip
+**Version 1.16.0.** 1959 tests collected; 1885 passing, 74 skipped. Every skip
 is environment-conditional — no `DQT_POSTGRES_TEST_DSN` or
 `DQT_SQLSERVER_TEST_DSN`, or an optional extra that is not installed — and each
 carries its reason in the skip message.
@@ -210,13 +210,18 @@ without one.
 - **CLI** — `dqt profile`, `dqt check`, `dqt serve` and `dqt suggest-rules`,
   each executed end-to-end against a real SQLite file with its exit code
   checked, not only through the test suite. `suggest-rules` (added
-  2026-12-13, parity Phase 1.4) derives candidate rules from a profile —
-  NOT NULL for complete columns, UNIQUE for keys, REFERENCE for string
-  enums, RANGE for numeric bounds — and writes a file for review; nothing
-  is applied. `check` and `profile` also export the whole run as
-  machine-readable JSON (`--json-out`, added 2026-12-14, parity Phase 1.6a),
-  and the HTML report carries a Rule Verdicts section with the threshold
-  tiers. Held by `tests/unit/test_suggest_rules.py` and
+  2026-12-13, parity Phase 1.4; store mode and YAML output added 2026-12-21,
+  parity follow-ups) derives candidate rules from a profile — NOT NULL for
+  complete columns, UNIQUE for keys, REFERENCE for string enums, RANGE for
+  numeric bounds — and writes a file for review; nothing is applied. Since
+  1.16.0 it also derives from a run store (`--from-store`: the most recent
+  run's stored statistics, no enum suggestions — the store holds
+  measurements, not values) and writes JSON or YAML (`--format`, or inferred
+  from a `.yaml`/`.yml` output path). `check` and `profile` also export the
+  whole run as machine-readable JSON (`--json-out`, added 2026-12-14, parity
+  Phase 1.6a), and the HTML report carries a Rule Verdicts section with the
+  threshold tiers. Held by `tests/unit/test_suggest_rules.py`,
+  `tests/unit/test_suggest_store_format.py` and
   `tests/unit/sql/test_run_export.py`.
 - **Outbound alerts** — webhook actions with a trigger ladder (`all` /
   `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,

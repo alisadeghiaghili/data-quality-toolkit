@@ -19,7 +19,7 @@
 > assuming it was decided.
 
 **Package:** `dqt` · **Repository:** `alisadeghiaghili/data-quality-toolkit` ·
-**Version:** 1.15.0 · **Statuses verified:** 2026-12-15 at `63fd5bc`
+**Version:** 1.16.0 · **Statuses verified:** 2026-12-15 at `63fd5bc`
 
 Sibling packages:
 
