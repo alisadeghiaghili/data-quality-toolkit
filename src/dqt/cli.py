@@ -64,6 +64,7 @@ from dqt.common.models import (
     DQPipelineConfig,
     PipelineResult,
 )
+from dqt.common.storage import RunStore
 from dqt.exceptions import ConfigurationError
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
 from dqt.semantic import validate_rules
@@ -71,7 +72,7 @@ from dqt.sql.pipeline import DQTPipeline
 from dqt.sql.reports import export_run_json, generate_pdf_report
 from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import discover_schema
-from dqt.suggest import suggest_rules
+from dqt.suggest import render_rules, suggest_rules, suggest_rules_from_store
 
 _err = Console(stderr=True)
 _out = Console()
@@ -253,20 +254,48 @@ def _build_parser() -> argparse.ArgumentParser:
     # -- suggest-rules subcommand
     suggest = sub.add_parser(
         "suggest-rules",
-        help="Propose candidate rules from a profile — a file for review, never applied.",
+        help=(
+            "Propose candidate rules from a profile or a run store — a file "
+            "for review, never applied."
+        ),
     )
-    suggest.add_argument("--dsn", required=True, help="SQLAlchemy-style DSN.")
+    suggest.add_argument(
+        "--dsn",
+        default=None,
+        help="SQLAlchemy-style DSN for live profiling. Exactly one of --dsn / --from-store.",
+    )
+    suggest.add_argument(
+        "--from-store",
+        action="store_true",
+        help=(
+            "Derive suggestions from the most recent run in a RunStore instead of "
+            "profiling live. The store holds measurements, not values, so no "
+            "REFERENCE (enum) suggestions are possible in this mode."
+        ),
+    )
+    suggest.add_argument(
+        "--store",
+        default="dqt_runs.db",
+        metavar="PATH",
+        help="RunStore path for --from-store (default: dqt_runs.db).",
+    )
+    suggest.add_argument(
+        "--format",
+        choices=["json", "yaml"],
+        default=None,
+        help=("Output format (default: json, or yaml when --output ends in .yaml/.yml)."),
+    )
     suggest.add_argument(
         "--schema",
         default=None,
         metavar="SCHEMA",
-        help="Restrict suggestions to this schema (optional).",
+        help="Restrict suggestions to this schema (live profiling mode only).",
     )
     suggest.add_argument(
         "--output",
         default=None,
         metavar="PATH",
-        help="Write the suggested rule file here (JSON). Default: print to stdout.",
+        help="Write the suggested rule file here. Default: print to stdout.",
     )
 
     return parser
@@ -847,34 +876,80 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_suggest_rules(args: argparse.Namespace) -> int:
-    """Derive candidate rules from a live profile and write them for review.
+    """Derive candidate rules from a live profile or a run store.
 
     The suggestions are proposals, not verdicts: they carry ``severity:
     warning`` and the file is only useful once a DBA has read it. Nothing
     here is applied to the database or to a pipeline.
 
+    Two sources, exactly one: ``--dsn`` profiles live (the original mode,
+    including REFERENCE enum suggestions), ``--from-store`` derives from
+    the most recent run's stored column statistics (no enum suggestions —
+    the store holds measurements, not values). The review file is JSON or
+    YAML: ``--format`` wins, otherwise a ``.yaml``/``.yml`` output path
+    selects YAML and anything else JSON.
+
     Args:
-        args: Parsed CLI arguments (dsn, schema, output).
+        args: Parsed CLI arguments (dsn, from_store, store, format,
+            schema, output).
 
     Returns:
         Exit code 0 on success. Configuration errors exit 3 via main().
 
     Example:
         code = _cmd_suggest_rules(
-            argparse.Namespace(dsn="sqlite:///d.db", schema=None, output=None)
+            argparse.Namespace(
+                dsn="sqlite:///d.db",
+                from_store=False,
+                store="dqt_runs.db",
+                format=None,
+                schema=None,
+                output=None,
+            )
         )
     """
-    connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
-    tables = discover_schema(connection_config)
-    if args.schema:
-        tables = [table for table in tables if table.schema_name == args.schema]
+    if args.from_store and args.dsn:
+        raise ConfigurationError(
+            "Use either --dsn (live profile) or --from-store (run store), not both."
+        )
+    if not args.from_store and not args.dsn:
+        raise ConfigurationError(
+            "Provide --dsn for a live profile, or --from-store to suggest from a run store."
+        )
+    if args.schema and args.from_store:
+        raise ConfigurationError(
+            "--schema filters live discovery; it does not apply to --from-store."
+        )
 
-    suggestions = suggest_rules(connection_config, tables)
-    payload = json.dumps({"rules": suggestions}, indent=2) + "\n"
+    if args.from_store:
+        store_path = Path(args.store)
+        if not store_path.exists():
+            raise ConfigurationError(f"No RunStore at {store_path}; run `dqt profile` first.")
+        try:
+            suggestions = suggest_rules_from_store(RunStore(store_path))
+        except ValueError as error:
+            # "no runs" is a configuration state of the chosen source, not
+            # a data verdict — NEW-V: it exits 3, never 1.
+            raise ConfigurationError(str(error)) from error
+    else:
+        connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
+        tables = discover_schema(connection_config)
+        if args.schema:
+            tables = [table for table in tables if table.schema_name == args.schema]
+        suggestions = suggest_rules(connection_config, tables)
+
+    fmt = args.format
+    if fmt is None:
+        fmt = (
+            "yaml"
+            if args.output and str(args.output).lower().endswith((".yaml", ".yml"))
+            else "json"
+        )
+    payload = render_rules(suggestions, fmt)
 
     if args.output:
         Path(args.output).write_text(payload, encoding="utf-8")
-        _err.print(f"[bold]Suggested {len(suggestions)} rules[/bold] -> {args.output}")
+        _err.print(f"[bold]Suggested {len(suggestions)} rules ({fmt})[/bold] -> {args.output}")
     else:
         print(payload, end="")
     return int(ExitCode.SUCCESS)
