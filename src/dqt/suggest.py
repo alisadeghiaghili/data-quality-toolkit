@@ -51,6 +51,18 @@ v1 boundaries, recorded so they are not mistaken for oversights:
   holding the same table name in two schemas needs the reviewer to narrow
   it.
 
+Two follow-ups sit on top of the v1 profile path:
+
+- **Store mode.** :func:`suggest_rules_from_store` derives from the most
+  recent run's *stored* column statistics — the same pure derivation, no
+  live profile. The store holds measurements, not values, so it proposes
+  NOT NULL / UNIQUE / RANGE keep-rules and never REFERENCE: an enum
+  listing is data the store deliberately does not carry.
+- **Two output formats.** :func:`render_rules` writes the review file as
+  JSON (the original format) or YAML — the format rule files in this
+  ecosystem are written in, and the one a DBA reviews and edits. Persian
+  values are never escaped and rule order is preserved in both.
+
 Example:
     from dqt.common.models import ConnectionConfig
     from dqt.suggest import suggest_rules
@@ -62,12 +74,14 @@ Example:
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
 from dqt.common.models import ConnectionConfig
+from dqt.common.storage import RunStore
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.profiling import ColumnProfile, SqlProfiler
@@ -325,4 +339,116 @@ def suggest_rules(
     return suggestions
 
 
-__all__ = ["ENUM_MAX_VALUES", "SUGGESTED_SEVERITY", "suggest_rules"]
+def render_rules(rules: Sequence[dict[str, Any]], fmt: str = "json") -> str:
+    """Render suggested rules as the payload of a review file.
+
+    Args:
+        rules: Rule dicts in emission order — what :func:`suggest_rules`
+            and :func:`suggest_rules_from_store` return.
+        fmt: ``"json"`` (the original format) or ``"yaml"`` — the format
+            rule files in this ecosystem are written in.
+
+    Returns:
+        The file payload: a ``{"rules": [...]}`` document. JSON carries a
+        trailing newline; YAML preserves rule order and writes non-ASCII
+        values as themselves — a Persian enum value is data, not an
+        escape sequence, in the one file a DBA is meant to read.
+
+    Raises:
+        ValueError: If *fmt* is neither ``"json"`` nor ``"yaml"``.
+
+    Example:
+        >>> print(render_rules([], "json"), end="")
+        {
+          "rules": []
+        }
+        >>> render_rules([], "yaml")
+        'rules: []\\n'
+    """
+    if fmt == "json":
+        return json.dumps({"rules": list(rules)}, indent=2) + "\n"
+    if fmt == "yaml":
+        import yaml as _yaml  # hard runtime dependency; lazy like config_loader's
+
+        return _yaml.safe_dump(
+            {"rules": list(rules)},
+            sort_keys=False,
+            allow_unicode=True,
+            default_flow_style=False,
+        )
+    raise ValueError(f"Unknown format {fmt!r}; expected 'json' or 'yaml'.")
+
+
+def suggest_rules_from_store(store: RunStore) -> list[dict[str, Any]]:
+    """Derive keep-rule candidates from the most recent run's stored metrics.
+
+    The store holds measurements, not values: a column's distinct *values*
+    were never persisted (nor should they be — an enum listing is data,
+    and the store is an audit artifact). So this mode proposes the rules
+    the stored statistics already support — NOT NULL for complete columns,
+    UNIQUE for keys, RANGE for numeric bounds — through the same pure
+    derivation the live path uses, and proposes **no REFERENCE rules**.
+    For enum suggestions, profile live.
+
+    The most recent run is the newest by ``started_at`` across the whole
+    store, whatever its status: a partial run still measured what it
+    measured, and its column statistics are the best available evidence.
+    Metrics without column-level statistics (table-level rows, rows whose
+    metadata carries no integer null/row counts) contribute nothing.
+
+    Args:
+        store: A :class:`~dqt.common.storage.RunStore` with at least one
+            run.
+
+    Returns:
+        Rule dicts in ``load_metrics``' ordering (schema, table, column),
+        ready for :func:`render_rules`.
+
+    Raises:
+        ValueError: If the store holds no runs.
+
+    Example:
+        suggestions = suggest_rules_from_store(RunStore("dqt_runs.db"))
+    """
+    runs = store.load_runs(limit=1)
+    if not runs:
+        raise ValueError("The store holds no runs; profile live to get suggestions.")
+
+    suggestions: list[dict[str, Any]] = []
+    for row in store.load_metrics(runs[0]["run_id"], dimension="completeness"):
+        if not row["column_name"]:
+            continue
+        metadata = row["metadata"] or {}
+        row_count = metadata.get("row_count")
+        null_count = metadata.get("null_count")
+        if not isinstance(row_count, int) or not isinstance(null_count, int):
+            continue
+        profile = ColumnProfile(
+            schema_name=row["schema_name"] or "",
+            table_name=row["table_name"],
+            column_name=row["column_name"],
+            null_count=null_count,
+            row_count=row_count,
+            # data_type is not stored in metric metadata; the derivation
+            # never reads it, and an empty string records that honestly
+            # rather than inventing a type.
+            data_type="",
+            min_value=metadata.get("min_value"),
+            max_value=metadata.get("max_value"),
+            mean_value=metadata.get("mean_value"),
+            distinct_count=metadata.get("distinct_count"),
+            normalized_distinct_count=None,
+            distinct_is_approximate=bool(metadata.get("distinct_is_approximate", False)),
+        )
+        rules, _enum_candidate = _derive(profile, max_enum_values=ENUM_MAX_VALUES)
+        suggestions.extend(rules)
+    return suggestions
+
+
+__all__ = [
+    "ENUM_MAX_VALUES",
+    "SUGGESTED_SEVERITY",
+    "render_rules",
+    "suggest_rules",
+    "suggest_rules_from_store",
+]
