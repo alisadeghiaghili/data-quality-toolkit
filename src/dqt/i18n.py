@@ -129,6 +129,68 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
         "en": "This rule has not run yet.",
         "fa": "این قانون هنوز اجرا نشده است.",
     },
+    # HTML report labels. The report renders in the language it is asked for,
+    # so every reader-facing string it prints has a row here. The English
+    # rows are the pre-bilingual text verbatim: an ``en`` report is the
+    # artifact that existed before this section, unchanged.
+    "report_h1": {"en": "DQT Data Quality Report", "fa": "گزارش کیفیت دادهٔ DQT"},
+    "document_title": {"en": "DQT Report", "fa": "گزارش DQT"},
+    "generated": {"en": "Generated", "fa": "تولیدشده"},
+    "run_summary": {"en": "Run Summary", "fa": "خلاصهٔ اجرا"},
+    "field": {"en": "Field", "fa": "فیلد"},
+    "value": {"en": "Value", "fa": "مقدار"},
+    "run_id": {"en": "Run ID", "fa": "شناسهٔ اجرا"},
+    "started_label": {"en": "Started", "fa": "آغاز"},
+    "ended_label": {"en": "Ended", "fa": "پایان"},
+    "duration": {"en": "Duration", "fa": "مدت"},
+    "tables_scanned": {"en": "Tables scanned", "fa": "جدول‌های پیمایش‌شده"},
+    "total_issues": {"en": "Total issues", "fa": "مجموع مسائل"},
+    "total_metrics": {"en": "Total metrics", "fa": "مجموع متریک‌ها"},
+    "stage_label": {"en": "Stage", "fa": "مرحله"},
+    "stage_error_kind": {"en": "Error", "fa": "نوع خطا"},
+    "stage_errors_note": {
+        "en": "These stages did not complete. Numbers below are computed from whatever did.",
+        "fa": "این مرحله‌ها کامل نشدند. اعداد پایین از آنچه کامل شد محاسبه شده‌اند.",
+    },
+    "rule_verdicts": {"en": "Rule Verdicts", "fa": "حکم قوانین"},
+    "verdict": {"en": "Verdict", "fa": "حکم"},
+    "verdict_pass": {"en": "pass", "fa": "پذیرفته"},
+    "verdict_fail": {"en": "fail", "fa": "مردود"},
+    "targets_label": {"en": "Targets", "fa": "هدف‌ها"},
+    "failed_label": {"en": "Failed", "fa": "شکست‌خورده"},
+    "errors_label": {"en": "Errors", "fa": "خطاها"},
+    "threshold_tiers": {"en": "Threshold tiers", "fa": "سطوح آستانه"},
+    "table_summary": {"en": "Table Summary", "fa": "خلاصهٔ جدول‌ها"},
+    "rows_label": {"en": "Rows", "fa": "ردیف‌ها"},
+    "avg_completeness": {"en": "Avg Completeness", "fa": "کامل بودن میانگین"},
+    "column_metrics": {"en": "Column Metrics", "fa": "متریک‌های ستون"},
+    "type_label": {"en": "Type", "fa": "نوع"},
+    "semantic_label": {"en": "Semantic", "fa": "معنایی"},
+    "null_count": {"en": "Null Count", "fa": "تعداد نال"},
+    "distinct_label": {"en": "Distinct", "fa": "متمایز"},
+    "min_label": {"en": "Min", "fa": "کمینه"},
+    "max_label": {"en": "Max", "fa": "بیشینه"},
+    "mean_label": {"en": "Mean", "fa": "میانگین"},
+    "sample_rows_label": {"en": "Sample rows", "fa": "نمونهٔ ردیف‌ها"},
+    "no_issues_detected": {
+        "en": "No issues detected.",
+        "fa": "هیچ مسئله‌ای تشخیص داده نشد.",
+    },
+    "missing_data": {
+        "en": "Missing Data (sibling package)",
+        "fa": "دادهٔ گمشده (بستهٔ هم‌خانواده)",
+    },
+    "external_analyser_note": {
+        "en": "Computed by an external analyser, not by DQT. Figures "
+        "describe the sampled rows only.",
+        "fa": "محاسبه‌شده توسط تحلیلگر خارجی، نه DQT. اعداد فقط ردیف‌های "
+        "نمونه‌برداری‌شده را توصیف می‌کنند.",
+    },
+    "missing_label": {"en": "Missing", "fa": "مفقود"},
+    "missing_percent": {"en": "Missing %", "fa": "درصد مفقود"},
+    "rows_sampled": {"en": "Rows sampled", "fa": "ردیف‌های نمونه‌گرفته"},
+    "unspecified": {"en": "unspecified", "fa": "نامشخص"},
+    "approximate": {"en": "(approximate)", "fa": "(تقریبی)"},
 }
 
 

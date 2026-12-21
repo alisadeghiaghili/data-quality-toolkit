@@ -26,7 +26,7 @@ from dqt._html import Raw, document, element, table
 from dqt._theme import STYLESHEET
 from dqt.common.models import DQMetric, PipelineResult, get_args_of_dq_dimension
 from dqt.exceptions import ConfigurationError
-from dqt.i18n import Language, translate
+from dqt.i18n import Language, is_rtl, ltr_span, translate
 from dqt.viz import Chart, bar_chart, scorecard, severity_indicator
 
 # ---------------------------------------------------------------------------
@@ -34,7 +34,11 @@ from dqt.viz import Chart, bar_chart, scorecard, severity_indicator
 # ---------------------------------------------------------------------------
 
 
-def generate_html_report(result: PipelineResult, output_path: Path | str | None = None) -> Path:
+def generate_html_report(
+    result: PipelineResult,
+    output_path: Path | str | None = None,
+    language: Language = "en",
+) -> Path:
     """Generate a self-contained HTML DQ report from a PipelineResult.
 
     The report includes a run summary, per-table completeness scores, per-column
@@ -45,6 +49,11 @@ def generate_html_report(result: PipelineResult, output_path: Path | str | None 
     Args:
         result: Completed PipelineResult from ``DQTPipeline.run()``.
         output_path: Optional destination path for the HTML file.
+        language: ``"en"`` or ``"fa"``. A ``"fa"`` report is laid out
+            right-to-left and every reader-facing word comes from the closed
+            glossary in :mod:`dqt.i18n`; database identifiers stay
+            left-to-right inside it, because a reordered ``orders.customer_id``
+            is a different table. Data is data in both languages.
 
     Returns:
         The resolved ``Path`` of the written report file.
@@ -61,7 +70,7 @@ def generate_html_report(result: PipelineResult, output_path: Path | str | None 
     # who names a path is asking for the file to be there.
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    html_content = _render(result)
+    html_content = _render(result, language)
     output_path.write_text(html_content, encoding="utf-8")
     return output_path
 
@@ -569,22 +578,56 @@ def _score_badge(score: float) -> Raw:
 _STATUS_CLASSES: dict[str, str] = {"success": "ok", "partial": "warn", "failed": "err"}
 
 
-def _status_badge(status: str) -> str:
+def _ident(value: object, language: Language) -> object:
+    """Keep a database identifier in reading order inside an RTL report.
+
+    ``orders.customer_id`` reordered by a bidirectional algorithm is not a
+    translation of anything -- it is a different table name, and printing one
+    is worse than printing it in the wrong language. In an ``en`` report the
+    value passes through untouched; in a ``fa`` report it is wrapped so the
+    browser keeps it left-to-right beside the Persian prose.
+
+    Args:
+        value: The identifier, or None/"" when the field is empty.
+        language: The report's language.
+
+    Returns:
+        The wrapped markup for RTL reports, the value itself otherwise.
+
+    Example:
+        assert _ident("orders", "en") == "orders"
+    """
+    if value is None or value == "" or not is_rtl(language):
+        return value
+    return Raw(ltr_span(value))
+
+
+def _status_badge(status: str, language: Language = "en") -> Raw:
     """Render a run's status as a labelled badge.
 
     Args:
         status: One of ``"success"``, ``"partial"`` or ``"failed"``. An
             unrecognised value is rendered as an error rather than silently
             styled as healthy.
+        language: The report's language. The status word follows it; an
+            unrecognised status has no glossary row and renders as itself.
 
     Returns:
         An HTML span carrying the status word as text, so the meaning does
-        not depend on the colour.
+        not depend on the colour. Returned as :class:`Raw` like every other
+        badge here -- escaped, the markup would render as literal text and
+        the CSS class would never reach the page.
 
     Example:
-        assert "failed" in _status_badge("failed")
+        assert "failed" in str(_status_badge("failed"))
     """
-    return f'<span class="badge {_STATUS_CLASSES.get(status, "err")}">{html.escape(status)}</span>'
+    try:
+        word = translate(status, language)
+    except KeyError:
+        word = status
+    return Raw(
+        f'<span class="badge {_STATUS_CLASSES.get(status, "err")}">{html.escape(word)}</span>'
+    )
 
 
 def _statistic(metadata: dict[str, Any], key: str) -> object:
@@ -613,7 +656,7 @@ def _statistic(metadata: dict[str, Any], key: str) -> object:
     return "n/a" if value is None else value
 
 
-def _severity_badge(severity: str) -> Raw:
+def _severity_badge(severity: str, language: Language = "en") -> Raw:
     """Render a severity as a shape and its word.
 
     Colour alone is unreadable to roughly 8% of men, and DBAs are exactly the
@@ -624,6 +667,10 @@ def _severity_badge(severity: str) -> Raw:
 
     Args:
         severity: The issue's severity.
+        language: The report's language. The word follows it; the plain-label
+            fallback for an unknown severity renders as itself, because a
+            severity the indicator does not know is not a word the glossary
+            has a row for either.
 
     Returns:
         The badge markup.
@@ -635,7 +682,9 @@ def _severity_badge(severity: str) -> Raw:
         indicator = severity_indicator(severity)
     except ValueError:
         return element("span", severity, attrs={"class": "badge"})
-    return Raw(indicator.svg + element("span", severity, attrs={"class": "badge"}))
+    return Raw(
+        indicator.svg + element("span", translate(severity, language), attrs={"class": "badge"})
+    )
 
 
 def _duration(started: datetime | None, ended: datetime | None) -> str:
@@ -668,7 +717,7 @@ def _metric_lookup(
     return None
 
 
-def _external_section(result: PipelineResult) -> str:
+def _external_section(result: PipelineResult, language: Language = "en") -> str:
     """Render findings contributed by sibling analysers, or nothing.
 
     ``PipelineResult.external_analyses`` is written only by
@@ -684,6 +733,8 @@ def _external_section(result: PipelineResult) -> str:
 
     Args:
         result: Pipeline result whose external analyses to render.
+        language: The report's language; headings and the analyser note
+            follow it, identifiers stay data.
 
     Returns:
         An HTML section, or an empty string when there are none.
@@ -717,22 +768,24 @@ def _external_section(result: PipelineResult) -> str:
         if not rows:
             continue
         header = (
-            "<tr><th>Table</th><th>Column</th><th>Missing</th>"
-            "<th>Missing %</th><th>Rows sampled</th></tr>"
+            f"<tr><th>{translate('table', language)}</th>"
+            f"<th>{translate('column', language)}</th>"
+            f"<th>{translate('missing_label', language)}</th>"
+            f"<th>{translate('missing_percent', language)}</th>"
+            f"<th>{translate('rows_sampled', language)}</th></tr>"
         )
         blocks.append(
             f"<h3>{html.escape(analyzer)}</h3>"
-            '<p class="meta">Computed by an external analyser, not by DQT. '
-            "Figures describe the sampled rows only.</p>"
+            f'<p class="meta">{html.escape(translate("external_analyser_note", language))}</p>'
             f"<table>{header}{rows}</table>"
         )
 
     if not blocks:
         return ""
-    return "<h2>Missing Data (sibling package)</h2>" + "".join(blocks)
+    return f"<h2>{html.escape(translate('missing_data', language))}</h2>" + "".join(blocks)
 
 
-def _stage_error_section(result: PipelineResult) -> str:
+def _stage_error_section(result: PipelineResult, language: Language = "en") -> str:
     """Render the stages that failed, or nothing at all.
 
     ``NEW-B`` gave a run the ability to report failure; this is where it
@@ -747,6 +800,9 @@ def _stage_error_section(result: PipelineResult) -> str:
 
     Args:
         result: The completed run.
+        language: The report's language; the heading, the note and the column
+            names follow it. Stage names and messages are data and stay as
+            they were recorded.
 
     Returns:
         An HTML section, or the empty string when no stage failed.
@@ -764,10 +820,11 @@ def _stage_error_section(result: PipelineResult) -> str:
         for error in result.stage_errors
     )
     return (
-        "<h2>Stage Errors</h2>"
-        "<p>These stages did not complete. Numbers below are computed from "
-        "whatever did.</p>"
-        "<table><tr><th>Stage</th><th>Error</th><th>Message</th></tr>"
+        f"<h2>{html.escape(translate('stage_errors', language))}</h2>"
+        f"<p>{html.escape(translate('stage_errors_note', language))}</p>"
+        f"<table><tr><th>{translate('stage_label', language)}</th>"
+        f"<th>{translate('stage_error_kind', language)}</th>"
+        f"<th>{translate('message', language)}</th></tr>"
         f"{rows}</table>"
     )
 
@@ -829,11 +886,13 @@ def _dimension_scores(result: PipelineResult) -> dict[str, float | None]:
     return scores
 
 
-def _dimension_section(result: PipelineResult) -> Raw:
+def _dimension_section(result: PipelineResult, language: Language = "en") -> Raw:
     """Render one scorecard per dimension.
 
     Args:
         result: The completed run.
+        language: The report's language; the heading and each scorecard's
+            label and fixed phrases follow it.
 
     Returns:
         The section markup.
@@ -842,17 +901,17 @@ def _dimension_section(result: PipelineResult) -> Raw:
         section = _dimension_section(result)
     """
     cards = [
-        _chart_block(scorecard(dimension, score=score))
+        _chart_block(scorecard(translate(dimension, language), score=score, language=language))
         for dimension, score in _dimension_scores(result).items()
     ]
     return element(
         "section",
-        element("h2", "Quality by dimension"),
+        element("h2", translate("quality_by_dimension", language)),
         element("div", *cards, attrs={"class": "dqt-cards"}),
     )
 
 
-def _issue_chart_section(result: PipelineResult) -> Raw:
+def _issue_chart_section(result: PipelineResult, language: Language = "en") -> Raw:
     """Chart how many issues each dimension produced.
 
     Answers "where do I look first", which is the question an overview exists
@@ -860,6 +919,8 @@ def _issue_chart_section(result: PipelineResult) -> Raw:
 
     Args:
         result: The completed run.
+        language: The report's language; the heading, the chart title and the
+            dimension labels follow it.
 
     Returns:
         The section markup.
@@ -873,15 +934,22 @@ def _issue_chart_section(result: PipelineResult) -> Raw:
         # dimension -- a drift finding about a raw measurement does not --
         # and sorting None against str raises rather than ordering.
         [
-            (str(dimension or "unspecified"), float(count))
+            (
+                translate(dimension, language) if dimension else translate("unspecified", language),
+                float(count),
+            )
             for dimension, count in sorted(counts.items(), key=lambda item: str(item[0] or ""))
         ],
-        title="Issues by dimension",
+        title=translate("issues_by_dimension", language),
     )
-    return element("section", element("h2", "Issues by dimension"), _chart_block(chart))
+    return element(
+        "section",
+        element("h2", translate("issues_by_dimension", language)),
+        _chart_block(chart),
+    )
 
 
-def _rule_section(result: PipelineResult) -> Raw:
+def _rule_section(result: PipelineResult, language: Language = "en") -> Raw:
     """Render the per-rule verdicts section.
 
     One row per rule evaluated: targets checked, failed, errored, the
@@ -894,6 +962,9 @@ def _rule_section(result: PipelineResult) -> Raw:
 
     Args:
         result: The completed run.
+        language: The report's language; the heading, column names and the
+            three verdict words follow it. Rule names are identifiers and
+            stay left-to-right in an RTL report.
 
     Returns:
         The section markup; a paragraph instead of a table when the run
@@ -905,8 +976,8 @@ def _rule_section(result: PipelineResult) -> Raw:
     if not result.rules_run:
         return element(
             "section",
-            element("h2", "Rule Verdicts"),
-            element("p", "No rules were evaluated in this run."),
+            element("h2", translate("rule_verdicts", language)),
+            element("p", translate("no_rules", language)),
         )
 
     tiers_by_rule: dict[str, list[str]] = {}
@@ -920,6 +991,7 @@ def _rule_section(result: PipelineResult) -> Raw:
             if tier_text not in tiers:
                 tiers.append(tier_text)
 
+    verdict_words = {"pass": "verdict_pass", "fail": "verdict_fail", "error": "error"}
     rows: list[list[object]] = []
     for run in result.rules_run:
         if run.targets_error:
@@ -931,26 +1003,33 @@ def _rule_section(result: PipelineResult) -> Raw:
         tier_text = ", ".join(tiers_by_rule.get(run.rule_name, [])) or "-"
         rows.append(
             [
-                run.rule_name,
+                _ident(run.rule_name, language),
                 run.targets_checked,
                 run.targets_failed,
                 run.targets_error,
-                verdict,
+                translate(verdict_words[verdict], language),
                 tier_text,
             ]
         )
 
     return element(
         "section",
-        element("h2", "Rule Verdicts"),
+        element("h2", translate("rule_verdicts", language)),
         table(
-            ["Rule", "Targets", "Failed", "Errors", "Verdict", "Threshold tiers"],
+            [
+                translate("rule", language),
+                translate("targets_label", language),
+                translate("failed_label", language),
+                translate("errors_label", language),
+                translate("verdict", language),
+                translate("threshold_tiers", language),
+            ],
             rows,
         ),
     )
 
 
-def _render(result: PipelineResult) -> str:
+def _render(result: PipelineResult, language: Language = "en") -> str:
     """Assemble the whole report.
 
     Every fragment is built through :mod:`dqt._html`, which escapes content
@@ -959,6 +1038,9 @@ def _render(result: PipelineResult) -> str:
 
     Args:
         result: The completed run.
+        language: The report's language. Every reader-facing word is asked of
+            the closed glossary; identifiers are wrapped so an RTL page keeps
+            them in reading order; data is data.
 
     Returns:
         The document text.
@@ -972,16 +1054,16 @@ def _render(result: PipelineResult) -> str:
     ended_str = result.ended_at.strftime("%Y-%m-%d %H:%M:%S UTC") if result.ended_at else "n/a"
 
     summary = table(
-        ["Field", "Value"],
+        [translate("field", language), translate("value", language)],
         [
-            ["Run ID", result.run_id],
-            ["Status", _status_badge(result.status)],
-            ["Started", started_str],
-            ["Ended", ended_str],
-            ["Duration", _duration(result.started_at, result.ended_at)],
-            ["Tables scanned", len(result.tables)],
-            ["Total issues", len(result.issues)],
-            ["Total metrics", len(result.metrics)],
+            [translate("run_id", language), _ident(result.run_id, language)],
+            [translate("status", language), _status_badge(result.status, language)],
+            [translate("started_label", language), started_str],
+            [translate("ended_label", language), ended_str],
+            [translate("duration", language), _duration(result.started_at, result.ended_at)],
+            [translate("tables_scanned", language), len(result.tables)],
+            [translate("total_issues", language), len(result.issues)],
+            [translate("total_metrics", language), len(result.metrics)],
         ],
     )
 
@@ -1008,17 +1090,25 @@ def _render(result: PipelineResult) -> str:
         issue_count = sum(
             1 for issue in result.issues if issue.schema_name == schema and issue.table_name == name
         )
-        table_rows.append([schema, name, row_count, _score_badge(average), issue_count])
+        table_rows.append(
+            [
+                _ident(schema, language),
+                _ident(name, language),
+                row_count,
+                _score_badge(average),
+                issue_count,
+            ]
+        )
 
     # Built from the shared rows, decorated here. The renderer owns the
     # badge; what a report describes is decided once, in column_rows.
     rendered_column_rows: list[list[object]] = [
         [
-            row.schema_name,
-            row.table_name,
-            row.column_name,
-            row.db_type,
-            row.semantic_type,
+            _ident(row.schema_name, language),
+            _ident(row.table_name, language),
+            _ident(row.column_name, language),
+            _ident(row.db_type, language),
+            _ident(row.semantic_type, language),
             row.null_count,
             row.distinct_count,
             row.minimum,
@@ -1031,10 +1121,10 @@ def _render(result: PipelineResult) -> str:
 
     issue_rows: list[list[object]] = [
         [
-            _severity_badge(issue.severity),
-            issue.schema_name or "",
-            issue.table_name or "",
-            issue.column_name or "",
+            _severity_badge(issue.severity, language),
+            _ident(issue.schema_name or "", language),
+            _ident(issue.table_name or "", language),
+            _ident(issue.column_name or "", language),
             issue.message,
         ]
         for issue in result.issues
@@ -1052,10 +1142,16 @@ def _render(result: PipelineResult) -> str:
         columns = list(samples[0].keys())
         label = issue.rule_name or issue.table_name or "issue"
         where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
+        suffix = f"{label}{where}"
         sample_blocks.append(
             element(
                 "section",
-                element("h3", f"Sample rows — {label}{where}"),
+                element(
+                    "h3",
+                    translate("sample_rows_label", language),
+                    " — ",
+                    _ident(suffix, language),
+                ),
                 table(
                     ["#"] + columns,
                     [
@@ -1066,52 +1162,77 @@ def _render(result: PipelineResult) -> str:
             )
         )
 
-    issue_children: list[object] = [element("h2", "Issues")]
+    issue_children: list[object] = [element("h2", translate("issues", language))]
     if issue_rows:
         issue_children.append(
-            table(["Severity", "Schema", "Table", "Column", "Message"], issue_rows)
+            table(
+                [
+                    translate("severity", language),
+                    translate("schema", language),
+                    translate("table", language),
+                    translate("column", language),
+                    translate("message", language),
+                ],
+                issue_rows,
+            )
         )
     else:
-        issue_children.append(element("p", "No issues detected."))
+        issue_children.append(element("p", translate("no_issues_detected", language)))
     issue_children.extend(sample_blocks)
     issue_section = element("section", *issue_children)
 
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     body = element(
         "div",
-        element("h1", "DQT Data Quality Report"),
+        element("h1", translate("report_h1", language)),
         element(
             "p",
-            f"Generated {generated_at} | Run: {result.run_id}",
+            translate("generated", language),
+            f" {generated_at} | {translate('run', language)}: ",
+            _ident(result.run_id, language),
             attrs={"class": "meta"},
         ),
-        element("h2", "Run Summary"),
+        element("h2", translate("run_summary", language)),
         summary,
-        Raw(_stage_error_section(result)),
-        _rule_section(result),
-        _dimension_section(result),
-        _issue_chart_section(result),
-        element("h2", "Table Summary"),
-        table(["Schema", "Table", "Rows", "Avg Completeness", "Issues"], table_rows),
-        element("h2", "Column Metrics"),
+        Raw(_stage_error_section(result, language)),
+        _rule_section(result, language),
+        _dimension_section(result, language),
+        _issue_chart_section(result, language),
+        element("h2", translate("table_summary", language)),
         table(
             [
-                "Schema",
-                "Table",
-                "Column",
-                "Type",
-                "Semantic",
-                "Null Count",
-                "Distinct",
-                "Min",
-                "Max",
-                "Mean",
-                "Completeness",
+                translate("schema", language),
+                translate("table", language),
+                translate("rows_label", language),
+                translate("avg_completeness", language),
+                translate("issues", language),
+            ],
+            table_rows,
+        ),
+        element("h2", translate("column_metrics", language)),
+        table(
+            [
+                translate("schema", language),
+                translate("table", language),
+                translate("column", language),
+                translate("type_label", language),
+                translate("semantic_label", language),
+                translate("null_count", language),
+                translate("distinct_label", language),
+                translate("min_label", language),
+                translate("max_label", language),
+                translate("mean_label", language),
+                translate("completeness", language),
             ],
             rendered_column_rows,
         ),
         issue_section,
-        Raw(_external_section(result)),
+        Raw(_external_section(result, language)),
     )
 
-    return document(title=f"DQT Report - {result.run_id}", body=body, css=STYLESHEET)
+    return document(
+        title=f"{translate('document_title', language)} - {result.run_id}",
+        body=body,
+        css=STYLESHEET,
+        language=language,
+    )

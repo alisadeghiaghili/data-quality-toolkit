@@ -53,6 +53,7 @@ from dqt.common.models import (
     TableResult,
 )
 from dqt.common.storage import RunStore
+from dqt.i18n import Language
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.diagnostics import DQDiagnostics
 from dqt.sql.metrics import compute_run_metrics, roll_up_dimension_scores
@@ -135,6 +136,8 @@ class DQTPipeline:
             file.  Defaults to ``dqt_runs.db`` in the current working directory.
         report_dir: Directory where HTML reports are written.
             Defaults to the current working directory.
+        report_language: The HTML report's language (``"en"`` or ``"fa"``).
+            Defaults to ``"en"``.
 
     Example::
 
@@ -157,6 +160,7 @@ class DQTPipeline:
         pipeline_config: DQPipelineConfig,
         store_path: Path | str | None = None,
         report_dir: Path | str | None = None,
+        report_language: Language = "en",
     ) -> None:
         """Assemble a pipeline, without connecting to anything.
 
@@ -171,6 +175,9 @@ class DQTPipeline:
                 ``dqt_runs.db`` beside the working directory.
             report_dir: Where to write reports. Defaults to the working
                 directory.
+            report_language: The HTML report's language (``"en"`` or
+                ``"fa"``). Defaults to ``"en"``; a ``"fa"`` report is laid
+                out right-to-left in the glossary's Persian.
 
         Example:
             pipeline = DQTPipeline(connection_config, pipeline_config)
@@ -179,6 +186,7 @@ class DQTPipeline:
         self._pipeline_config = pipeline_config
         self._store_path = Path(store_path) if store_path else Path.cwd() / "dqt_runs.db"
         self._report_dir = Path(report_dir) if report_dir else Path.cwd()
+        self._report_language = report_language
         self._rule_file_errors: list[StageError] = []
 
     # ------------------------------------------------------------------
@@ -405,7 +413,7 @@ class DQTPipeline:
         # Stage 9: HTML report
         self._report_dir.mkdir(parents=True, exist_ok=True)
         report_path = self._report_dir / f"dqt_report_{result.run_id}.html"
-        generate_html_report(result, output_path=report_path)
+        generate_html_report(result, output_path=report_path, language=self._report_language)
 
         return result, report_path
 

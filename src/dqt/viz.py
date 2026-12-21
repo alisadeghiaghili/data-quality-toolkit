@@ -17,8 +17,10 @@ beside the thing it describes cannot be forgotten the way a separate call
 can, and `docs/PLAN-VIZ-UI.md` §4 makes the text equivalent an acceptance
 criterion rather than a polish pass.
 
-This module is pure: no I/O, no database, no dialect, no dependencies. It
-takes numbers and returns strings.
+This module is pure: no I/O, no database, no dialect, no third-party
+dependencies. It takes numbers and returns strings. The one module it reads
+is :mod:`dqt.i18n` — the closed glossary — so a chart's fixed phrases follow
+the report's language without the chart knowing anything about translation.
 
 Example:
     from dqt.viz import score_bar
@@ -32,6 +34,8 @@ from __future__ import annotations
 import html
 from collections.abc import Sequence
 from dataclasses import dataclass
+
+from dqt.i18n import Language, translate
 
 __all__ = [
     "BAR_CHART_TRACK",
@@ -344,6 +348,7 @@ def scorecard(
     *,
     score: float | None,
     approximate: bool = False,
+    language: Language = "en",
 ) -> Chart:
     """Draw one dimension's score, or state that it was not measured.
 
@@ -353,11 +358,16 @@ def scorecard(
     bar at all, because an empty track still reads as zero to a glancing eye.
 
     Args:
-        dimension: The dimension being scored. Escaped.
+        dimension: The dimension being scored. Escaped. The caller passes the
+            label in the report's language; this function does not translate.
         score: A value in ``[0, 1]``, or None when nothing measured it.
         approximate: Whether the score came from an estimate. An estimate and
             an exact figure are different claims, and rendering them
             identically asserts a precision the number does not have.
+        language: The report's language. Only the two fixed phrases this
+            function owns ("not measured", "(approximate)") follow it —
+            an English phrase inside a Persian page is exactly the gap the
+            glossary exists to prevent.
 
     Returns:
         The :class:`Chart`.
@@ -371,7 +381,7 @@ def scorecard(
     safe_dimension = html.escape(dimension)
 
     if score is None:
-        text = f"{safe_dimension}: not measured"
+        text = f"{safe_dimension}: {translate('not_measured', language)}"
         return Chart(
             svg=(
                 f'<svg class="dqt-scorecard dqt-unmeasured" width="{SCORE_BAR_TRACK}" '
@@ -383,5 +393,5 @@ def scorecard(
     bar = score_bar(score, label=dimension)
     text = f"{safe_dimension}: {_percent(score)}"
     if approximate:
-        text = f"{text} (approximate)"
+        text = f"{text} {translate('approximate', language)}"
     return Chart(svg=bar.svg.replace("dqt-score-bar", "dqt-scorecard", 1), text=text)
