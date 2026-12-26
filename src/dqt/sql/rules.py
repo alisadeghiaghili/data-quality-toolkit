@@ -323,7 +323,7 @@ def _fragment_not_null(quoted_column: str) -> tuple[tuple[str, ...], tuple[Any, 
     Example:
         expressions, binds = _fragment_not_null('"email"')
     """
-    return (("COUNT(*)", f"COUNT(*) - COUNT({quoted_column})"), ())
+    return ((_COUNT_STAR_SQL, f"{_COUNT_STAR_SQL} - COUNT({quoted_column})"), ())
 
 
 def _fragment_unique(
@@ -401,7 +401,7 @@ def _fragment_range(
 
     # SUM(CASE ...) is the portable filtered count: FILTER (WHERE ...) is
     # standard, and SQL Server does not have it.
-    return (("COUNT(*)", f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"), bind_params)
+    return ((_COUNT_STAR_SQL, f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"), bind_params)
 
 
 def _range_condition(
@@ -493,7 +493,7 @@ def _fragment_regex(
     # reach the match operator is the dialect's business, and a second guard
     # here would duplicate it and invite the two to drift.
     predicate = dialect.regex_not_matching_predicate(quoted_column, pattern, connection_config)
-    return (("COUNT(*)", f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"), (pattern,))
+    return ((_COUNT_STAR_SQL, f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"), (pattern,))
 
 
 def _run_aggregate(
@@ -687,6 +687,13 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
     return float(value)
 
 
+#: The SQL aggregate that counts every row — the measure behind the count-
+#: based expressions and the row-count rules (S1192: one definition, not six).
+_COUNT_STAR_SQL = "COUNT(*)"
+
+#: The completeness check's expression name, spelled once (S1192).
+_NOT_NULL_EXPRESSION = "NOT NULL"
+
 #: The expressions whose verdict is a count of violations — the only ones a
 #: thresholds ladder applies to. The rest have their own knob (FRESHNESS:
 #: max_age; ROW_COUNT: min/max; the reconciliation pair: tolerance) or
@@ -696,7 +703,7 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
 #: HAS a denominator, which is why it is not in _TABLE_LEVEL_COUNT_EXPRESSIONS.
 COUNT_BASED_EXPRESSIONS = frozenset(
     {
-        "NOT NULL",
+        _NOT_NULL_EXPRESSION,
         "UNIQUE",
         "RANGE",
         "REGEX",
@@ -720,7 +727,7 @@ _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
 #: The table-level expressions carry derived-table/CASE shapes that need
 #: per-fragment filter integration, and REFERENCE compares through qualified
 #: references a derived table does not carry; both are refused by name.
-_FILTERABLE_EXPRESSIONS = frozenset({"NOT NULL", "UNIQUE", "RANGE", "REGEX"})
+_FILTERABLE_EXPRESSIONS = frozenset({_NOT_NULL_EXPRESSION, "UNIQUE", "RANGE", "REGEX"})
 
 #: How many rows a failing check's sample carries. An arbitrary bounded
 #: page — no ordering is claimed, because the dialect's LIMIT/TOP returns
@@ -739,7 +746,7 @@ SAMPLE_ROW_LIMIT = 5
 #: still cannot: their verdicts are about a table, not about rows.
 _SAMPLEABLE_EXPRESSIONS = frozenset(
     {
-        "NOT NULL",
+        _NOT_NULL_EXPRESSION,
         "RANGE",
         "CONDITIONAL_NOT_NULL",
         "UNIQUE",
@@ -1292,8 +1299,8 @@ def _compile_reconciliation(
     column: str | None = None
     aggregate = ""
     if expression == "ROW_COUNT_MATCH":
-        measure = "COUNT(*)"
-        measure_label = "COUNT(*)"
+        measure = _COUNT_STAR_SQL
+        measure_label = _COUNT_STAR_SQL
     else:
         columns = _require_columns(rule, "column", table)
         if len(columns) != 1:
@@ -1670,7 +1677,7 @@ def _compile_row_count(
         ]
 
     return _CompiledCheck(
-        rule_index, table, None, qualified_table, ("COUNT(*)",), (), decode_row_count
+        rule_index, table, None, qualified_table, (_COUNT_STAR_SQL,), (), decode_row_count
     )
 
 
@@ -2494,7 +2501,7 @@ def _compile_check(
 
     quoted_column = dialect.quote_identifier(column_name)
 
-    if expression == "NOT NULL":
+    if expression == _NOT_NULL_EXPRESSION:
         expressions, binds = _fragment_not_null(quoted_column)
         # The sample's placeholder order mirrors the statement's: the
         # derived table's filter binds come from the FROM clause, ahead of
