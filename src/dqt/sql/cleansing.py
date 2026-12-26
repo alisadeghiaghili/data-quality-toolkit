@@ -1164,6 +1164,101 @@ def _quarantine(
     return logs
 
 
+#: The operations :func:`apply_cleansing` knows how to run. An operation
+#: outside this set is reported and skipped, never dispatched.
+_KNOWN_CLEANSING_OPERATIONS = frozenset(
+    {"standardize", "deduplicate", "lookup_correct", "quarantine"}
+)
+
+
+def _apply_known_operation(
+    cursor: Any,
+    run_id: str,
+    cfg: CleansingConfig,
+    identities: dict[str, RowIdentity],
+    dialect: Dialect,
+    tables: dict[str, list[DiscoveredTable]],
+    dry_run: bool,
+) -> list[CleansingLog]:
+    """Run one known cleansing operation and return its log entries.
+
+    Split out of :func:`apply_cleansing` so the per-config loop stays a loop
+    and the operation dispatch lives in one place (S3776). The operations,
+    their ``column_name`` guards, and the calls are unchanged; the caller has
+    already checked ``cfg.operation`` is in :data:`_KNOWN_CLEANSING_OPERATIONS`,
+    so quarantine is the remaining branch.
+
+    Args:
+        cursor: Open DBAPI cursor.
+        run_id: Pipeline run identifier.
+        cfg: The config to apply (a known operation).
+        identities: Row identities by table name.
+        dialect: Resolved dialect.
+        tables: Discovered tables by name.
+        dry_run: When True, compute without writing.
+
+    Returns:
+        The log entries for this operation.
+
+    Raises:
+        ValueError: If a column-bearing operation lacks ``column_name``.
+
+    Example:
+        logs = _apply_known_operation(cursor, "run-1", cfg, ids, dialect, tables, True)
+    """
+    identity = identities[cfg.table_name]
+    if cfg.operation == "standardize":
+        if not cfg.column_name:
+            raise ValueError("standardize requires column_name.")
+        return _standardize(
+            cursor,
+            run_id,
+            identity,
+            dialect,
+            cfg.schema_name,
+            cfg.table_name,
+            cfg.column_name,
+            cfg.params,
+            dry_run,
+        )
+    if cfg.operation == "deduplicate":
+        return _deduplicate(
+            cursor,
+            run_id,
+            identity,
+            dialect,
+            cfg.schema_name,
+            cfg.table_name,
+            cfg.params,
+            dry_run,
+        )
+    if cfg.operation == "lookup_correct":
+        if not cfg.column_name:
+            raise ValueError("lookup_correct requires column_name.")
+        return _lookup_correct(
+            cursor,
+            run_id,
+            identity,
+            dialect,
+            cfg.schema_name,
+            cfg.table_name,
+            cfg.column_name,
+            cfg.params,
+            dry_run,
+        )
+    return _quarantine(
+        cursor,
+        run_id,
+        identity,
+        dialect,
+        cfg.schema_name,
+        cfg.table_name,
+        cfg.params,
+        dry_run,
+        tables,
+    )
+
+
 def apply_cleansing(
     run_id: str,
     connection_config: ConnectionConfig,
@@ -1277,63 +1372,15 @@ def apply_cleansing(
             if not cfg.enabled:
                 continue
             try:
-                if cfg.operation == "standardize":
-                    if not cfg.column_name:
-                        raise ValueError("standardize requires column_name.")
-                    logs = _standardize(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.column_name,
-                        cfg.params,
-                        dry_run,
-                    )
-                elif cfg.operation == "deduplicate":
-                    logs = _deduplicate(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.params,
-                        dry_run,
-                    )
-                elif cfg.operation == "lookup_correct":
-                    if not cfg.column_name:
-                        raise ValueError("lookup_correct requires column_name.")
-                    logs = _lookup_correct(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.column_name,
-                        cfg.params,
-                        dry_run,
-                    )
-                elif cfg.operation == "quarantine":
-                    logs = _quarantine(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.params,
-                        dry_run,
-                        tables,
-                    )
-                else:
+                if cfg.operation not in _KNOWN_CLEANSING_OPERATIONS:
                     cleansing_result.errors.append(
                         f"Unknown cleansing operation '{cfg.operation}' "
                         f"on {cfg.table_name}.{cfg.column_name}; skipped."
                     )
                     continue
+                logs = _apply_known_operation(
+                    cursor, run_id, cfg, identities, dialect, tables, dry_run
+                )
 
                 cleansing_result.log.extend(logs)
                 cleansing_result.total_changes += len(logs)
