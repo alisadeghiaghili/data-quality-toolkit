@@ -879,6 +879,74 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return int(decide_exit_code(result, fail_on=args.fail_on))
 
 
+def _validate_suggest_source(args: argparse.Namespace) -> None:
+    """Refuse an ambiguous or empty source choice before any work runs.
+
+    Split out of :func:`_cmd_suggest_rules` so the command body stays the
+    command and the source contract — exactly one source, and --schema is
+    live-only — lives in one place (S3776).
+
+    Args:
+        args: Parsed CLI arguments (dsn, from_store, schema).
+
+    Raises:
+        ConfigurationError: If both sources, neither source, or a live-only
+            flag with --from-store are given.
+
+    Example:
+        _validate_suggest_source(args)
+    """
+    if args.from_store and args.dsn:
+        raise ConfigurationError(
+            "Use either --dsn (live profile) or --from-store (run store), not both."
+        )
+    if not args.from_store and not args.dsn:
+        raise ConfigurationError(
+            "Provide --dsn for a live profile, or --from-store to suggest from a run store."
+        )
+    if args.schema and args.from_store:
+        raise ConfigurationError(
+            "--schema filters live discovery; it does not apply to --from-store."
+        )
+
+
+def _collect_suggestions(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Gather the candidate rules from the chosen source.
+
+    Split out of :func:`_cmd_suggest_rules` so the command body stays the
+    command and the two sources — live profile or run store — each read as
+    one branch (S3776).
+
+    Args:
+        args: Parsed CLI arguments (from_store, store, dsn, schema).
+
+    Returns:
+        The suggestion dicts, in emission order.
+
+    Raises:
+        ConfigurationError: If --from-store names a missing store, or the
+            store holds no runs (a configuration state, NEW-V: exit 3).
+
+    Example:
+        suggestions = _collect_suggestions(args)
+    """
+    if args.from_store:
+        store_path = Path(args.store)
+        if not store_path.exists():
+            raise ConfigurationError(f"No RunStore at {store_path}; run `dqt profile` first.")
+        try:
+            return suggest_rules_from_store(RunStore(store_path))
+        except ValueError as error:
+            # "no runs" is a configuration state of the chosen source, not
+            # a data verdict — NEW-V: it exits 3, never 1.
+            raise ConfigurationError(str(error)) from error
+    connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
+    tables = discover_schema(connection_config)
+    if args.schema:
+        tables = [table for table in tables if table.schema_name == args.schema]
+    return suggest_rules(connection_config, tables)
+
+
 def _cmd_suggest_rules(args: argparse.Namespace) -> int:
     """Derive candidate rules from a live profile or a run store.
 
@@ -912,35 +980,8 @@ def _cmd_suggest_rules(args: argparse.Namespace) -> int:
             )
         )
     """
-    if args.from_store and args.dsn:
-        raise ConfigurationError(
-            "Use either --dsn (live profile) or --from-store (run store), not both."
-        )
-    if not args.from_store and not args.dsn:
-        raise ConfigurationError(
-            "Provide --dsn for a live profile, or --from-store to suggest from a run store."
-        )
-    if args.schema and args.from_store:
-        raise ConfigurationError(
-            "--schema filters live discovery; it does not apply to --from-store."
-        )
-
-    if args.from_store:
-        store_path = Path(args.store)
-        if not store_path.exists():
-            raise ConfigurationError(f"No RunStore at {store_path}; run `dqt profile` first.")
-        try:
-            suggestions = suggest_rules_from_store(RunStore(store_path))
-        except ValueError as error:
-            # "no runs" is a configuration state of the chosen source, not
-            # a data verdict — NEW-V: it exits 3, never 1.
-            raise ConfigurationError(str(error)) from error
-    else:
-        connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
-        tables = discover_schema(connection_config)
-        if args.schema:
-            tables = [table for table in tables if table.schema_name == args.schema]
-        suggestions = suggest_rules(connection_config, tables)
+    _validate_suggest_source(args)
+    suggestions = _collect_suggestions(args)
 
     fmt = args.format
     if fmt is None:
