@@ -499,12 +499,13 @@ class TestRuleConfig:
         any issue exists: an error issue stamped with an out-of-set
         dimension would itself be refused by the store.
         """
+        scope = RuleScope()
         with pytest.raises(ValidationError, match="accuracy"):
             RuleConfig(
                 name="rule1",
                 dimension="accuracy",
                 severity="error",
-                scope=RuleScope(),
+                scope=scope,
                 expression="NOT NULL",
             )
 
@@ -528,12 +529,13 @@ class TestRuleConfig:
         store would only move the failure from load time to persistence
         time, which is the hole this closes.
         """
+        scope = RuleScope()
         with pytest.raises(ValidationError, match="Completeness"):
             RuleConfig(
                 name="rule1",
                 dimension="Completeness",
                 severity="error",
-                scope=RuleScope(),
+                scope=scope,
                 expression="NOT NULL",
             )
 
@@ -547,12 +549,13 @@ class TestRuleConfig:
         and the refusal must name it so the round trip through the error
         message survives the script unchanged.
         """
+        scope = RuleScope()
         with pytest.raises(ValidationError, match="صحت"):
             RuleConfig(
                 name="rule1",
                 dimension="صحت",
                 severity="error",
-                scope=RuleScope(),
+                scope=scope,
                 expression="NOT NULL",
             )
 
