@@ -1070,6 +1070,109 @@ def _rule_section(result: PipelineResult, language: Language = "en") -> Raw:
     )
 
 
+def _table_summary_rows(result: PipelineResult, language: Language) -> list[list[object]]:
+    """Build the Table Summary rows: one per table, with its load and score.
+
+    Split out of :func:`_render` so the assembly function reads as assembly
+    and the per-table aggregation — the row-count lookup, the completeness
+    average, the issue count — lives in one place (S3776).
+
+    Args:
+        result: The completed run.
+        language: The report's language; identifiers are wrapped for RTL.
+
+    Returns:
+        One row per table — schema, table, row count, average completeness,
+        issue count — in table-name order.
+
+    Example:
+        rows = _table_summary_rows(result, "en")
+    """
+    table_rows: list[list[object]] = []
+    for _key, table_result in sorted(result.tables.items()):
+        schema = table_result.schema_name
+        name = table_result.table_name
+        row_count_metric = _metric_lookup(result.metrics, "row_count", schema=schema, table=name)
+        row_count = (
+            int(row_count_metric.value)
+            if row_count_metric and row_count_metric.value is not None
+            else "n/a"
+        )
+        column_scores = [
+            metric.score
+            for metric in result.metrics
+            if metric.dimension == "completeness"
+            and metric.schema_name == schema
+            and metric.table_name == name
+            and metric.column_name is not None
+            and metric.score is not None
+        ]
+        average = sum(column_scores) / len(column_scores) if column_scores else 1.0
+        issue_count = sum(
+            1 for issue in result.issues if issue.schema_name == schema and issue.table_name == name
+        )
+        table_rows.append(
+            [
+                _ident(schema, language),
+                _ident(name, language),
+                row_count,
+                _score_badge(average),
+                issue_count,
+            ]
+        )
+    return table_rows
+
+
+def _sample_row_blocks(result: PipelineResult, language: Language) -> list[object]:
+    """Build the sample-rows sections for issues that opted into carrying them.
+
+    Split out of :func:`_render` so the assembly function reads as assembly
+    and the per-issue sample extraction lives in one place (S3776). Only
+    rules that opted in carry samples, so a run without them renders exactly
+    the issues table it always did.
+
+    Args:
+        result: The completed run.
+        language: The report's language.
+
+    Returns:
+        One section per issue with ``sample_rows`` evidence, in issue order;
+        empty when no rule opted in.
+
+    Example:
+        blocks = _sample_row_blocks(result, "en")
+    """
+    sample_blocks: list[object] = []
+    for issue in result.issues:
+        evidence = issue.evidence if isinstance(issue.evidence, dict) else {}
+        samples = evidence.get("sample_rows")
+        if not isinstance(samples, list) or not samples:
+            continue
+        columns = list(samples[0].keys())
+        label = issue.rule_name or issue.table_name or "issue"
+        where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
+        suffix = f"{label}{where}"
+        sample_blocks.append(
+            element(
+                "section",
+                element(
+                    "h3",
+                    translate("sample_rows_label", language),
+                    " — ",
+                    _ident(suffix, language),
+                ),
+                table(
+                    ["#"] + columns,
+                    [
+                        [index + 1] + [row.get(column) for column in columns]
+                        for index, row in enumerate(samples)
+                    ],
+                ),
+            )
+        )
+    return sample_blocks
+
+
 def _render(result: PipelineResult, language: Language = "en") -> str:
     """Assemble the whole report.
 
@@ -1106,38 +1209,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
         ],
     )
 
-    table_rows: list[list[object]] = []
-    for _key, table_result in sorted(result.tables.items()):
-        schema = table_result.schema_name
-        name = table_result.table_name
-        row_count_metric = _metric_lookup(result.metrics, "row_count", schema=schema, table=name)
-        row_count = (
-            int(row_count_metric.value)
-            if row_count_metric and row_count_metric.value is not None
-            else "n/a"
-        )
-        column_scores = [
-            metric.score
-            for metric in result.metrics
-            if metric.dimension == "completeness"
-            and metric.schema_name == schema
-            and metric.table_name == name
-            and metric.column_name is not None
-            and metric.score is not None
-        ]
-        average = sum(column_scores) / len(column_scores) if column_scores else 1.0
-        issue_count = sum(
-            1 for issue in result.issues if issue.schema_name == schema and issue.table_name == name
-        )
-        table_rows.append(
-            [
-                _ident(schema, language),
-                _ident(name, language),
-                row_count,
-                _score_badge(average),
-                issue_count,
-            ]
-        )
+    table_rows = _table_summary_rows(result, language)
 
     # Built from the shared rows, decorated here. The renderer owns the
     # badge; what a report describes is decided once, in column_rows.
@@ -1172,34 +1244,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
     # Sample failing rows (Phase 1.6b): the evidence's sample_rows, rendered
     # under the issues table. Only rules that opted in carry them, so a run
     # without samples renders exactly the issues table it always did.
-    sample_blocks: list[object] = []
-    for issue in result.issues:
-        evidence = issue.evidence if isinstance(issue.evidence, dict) else {}
-        samples = evidence.get("sample_rows")
-        if not isinstance(samples, list) or not samples:
-            continue
-        columns = list(samples[0].keys())
-        label = issue.rule_name or issue.table_name or "issue"
-        where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
-        suffix = f"{label}{where}"
-        sample_blocks.append(
-            element(
-                "section",
-                element(
-                    "h3",
-                    translate("sample_rows_label", language),
-                    " — ",
-                    _ident(suffix, language),
-                ),
-                table(
-                    ["#"] + columns,
-                    [
-                        [index + 1] + [row.get(column) for column in columns]
-                        for index, row in enumerate(samples)
-                    ],
-                ),
-            )
-        )
+    sample_blocks = _sample_row_blocks(result, language)
 
     issue_children: list[object] = [element("h2", translate("issues", language))]
     if issue_rows:
