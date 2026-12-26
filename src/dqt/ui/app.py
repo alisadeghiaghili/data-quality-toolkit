@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 try:
     from fastapi import FastAPI, HTTPException, Query
@@ -139,9 +139,11 @@ def health() -> dict[str, Any]:
 
 @app.get("/runs", tags=["runs"])
 def get_runs(
-    connection_id: str | None = Query(None, description="Filter by connection ID"),
-    status: str | None = Query(None, description="Filter by status: success|failed|partial"),
-    limit: int = Query(50, ge=1, le=500, description="Max rows returned"),
+    connection_id: Annotated[str | None, Query(description="Filter by connection ID")] = None,
+    status: Annotated[
+        str | None, Query(description="Filter by status: success|failed|partial")
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Max rows returned")] = 50,
 ) -> list[dict[str, Any]]:
     """List recent pipeline runs, newest first.
 
@@ -231,8 +233,10 @@ def get_tables(
 @app.get("/runs/{run_id}/metrics", tags=["metrics"])
 def get_metrics(
     run_id: str,
-    table_name: str | None = Query(None, description="Filter by table name"),
-    dimension: str | None = Query(None, description="Filter by DQ dimension, e.g. completeness"),
+    table_name: Annotated[str | None, Query(description="Filter by table name")] = None,
+    dimension: Annotated[
+        str | None, Query(description="Filter by DQ dimension, e.g. completeness")
+    ] = None,
 ) -> list[dict[str, Any]]:
     """Return the metrics a run recorded.
 
@@ -264,10 +268,10 @@ def get_metrics(
 @app.get("/runs/{run_id}/issues", tags=["issues"])
 def get_issues(
     run_id: str,
-    severity: str | None = Query(
-        None, description="Filter by severity: info|warning|error|critical"
-    ),
-    table_name: str | None = Query(None, description="Filter by table name"),
+    severity: Annotated[
+        str | None, Query(description="Filter by severity: info|warning|error|critical")
+    ] = None,
+    table_name: Annotated[str | None, Query(description="Filter by table name")] = None,
 ) -> list[dict[str, Any]]:
     """Return the issues a run found.
 
