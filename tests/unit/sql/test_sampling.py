@@ -115,8 +115,9 @@ class TestTheDialectBuildsTheSampledTable:
         Accepting the parameter and quietly producing an unseeded sample is
         precisely the failure `1.0.2` documented.
         """
+        dialect = get_dialect_by_name(name)
         with pytest.raises(ValueError, match="seed"):
-            get_dialect_by_name(name).sampled_table_expression('"t"', "random", 10, 42)
+            dialect.sampled_table_expression('"t"', "random", 10, 42)
 
     @pytest.mark.parametrize("name", ["sqlite", "postgresql", "sqlserver"])
     def test_a_seed_is_harmless_when_the_sample_is_not_random(self, name: str) -> None:

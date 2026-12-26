@@ -95,8 +95,9 @@ class TestRunStoreStrictness:
         store.init_schema()
         store.save_run(_mk_result(["completeness", "validity"]))
         before = _store_counts(store_path)
+        result = _mk_result(["completeness", "accuracy"])
         with pytest.raises(sqlite3.IntegrityError):
-            store.save_run(_mk_result(["completeness", "accuracy"]))
+            store.save_run(result)
         assert _store_counts(store_path) == before, "a refused save persists nothing"
         connection = sqlite3.connect(store_path)
         try:

@@ -279,9 +279,7 @@ class TestDeprecationIsEnforcedNotOnlyDocumented:
 
         config = ConnectionConfig(id="t", dsn="sqlite:///:memory:", read_only=True)
 
-        with (
-            warnings.catch_warnings(),
-            pytest.raises(Exception),  # noqa: B017
-        ):
+        with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            cleanse_plan(config, [], store=None)
+            with pytest.raises(Exception):  # noqa: B017
+                cleanse_plan(config, [], store=None)
