@@ -1604,6 +1604,43 @@ def _compile_freshness(
     )
 
 
+def _validate_row_count_range(minimum: Any, maximum: Any) -> None:
+    """Validate a ROW_COUNT rule's min/max bounds, or raise naming the problem.
+
+    Split out of :func:`_compile_row_count` so the compile function stays a
+    compile function and the bound discipline — an integer >= 0 or absent, at
+    least one bound, an empty range refused — lives in one place (S3776).
+
+    Args:
+        minimum: The rule's ``params.min``, or None.
+        maximum: The rule's ``params.max``, or None.
+
+    Raises:
+        RuleEvaluationError: If neither bound is given (a range rule that
+            checks nothing is a false clean bill), a bound is not an integer
+            >= 0, or the range is empty.
+
+    Example:
+        _validate_row_count_range(0, 100)
+    """
+    for name, value in (("min", minimum), ("max", maximum)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise RuleEvaluationError(
+                f"ROW_COUNT params.{name} must be an integer >= 0 (or absent), got {value!r}."
+            )
+    if minimum is None and maximum is None:
+        raise RuleEvaluationError(
+            "ROW_COUNT requires params.min and/or params.max: a range rule with "
+            "neither bound checks nothing, and checks nothing is a false clean bill."
+        )
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise RuleEvaluationError(
+            f"ROW_COUNT min ({minimum}) is above max ({maximum}); the range is empty."
+        )
+
+
 def _compile_row_count(
     run_id: str,
     rule: RuleConfig,
@@ -1637,22 +1674,7 @@ def _compile_row_count(
     """
     minimum = rule.params.get("min")
     maximum = rule.params.get("max")
-    for name, value in (("min", minimum), ("max", maximum)):
-        if value is not None and (
-            isinstance(value, bool) or not isinstance(value, int) or value < 0
-        ):
-            raise RuleEvaluationError(
-                f"ROW_COUNT params.{name} must be an integer >= 0 (or absent), got {value!r}."
-            )
-    if minimum is None and maximum is None:
-        raise RuleEvaluationError(
-            "ROW_COUNT requires params.min and/or params.max: a range rule with "
-            "neither bound checks nothing, and checks nothing is a false clean bill."
-        )
-    if minimum is not None and maximum is not None and minimum > maximum:
-        raise RuleEvaluationError(
-            f"ROW_COUNT min ({minimum}) is above max ({maximum}); the range is empty."
-        )
+    _validate_row_count_range(minimum, maximum)
 
     qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
 
