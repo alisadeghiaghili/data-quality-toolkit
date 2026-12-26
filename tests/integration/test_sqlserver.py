@@ -447,8 +447,10 @@ class TestCleansingRoundTripsOnSqlServer:
             )
         ]
 
+        config = _writable()
+        store = _NullStore()
         with pytest.raises(ValueError, match="primary key"):
-            cleanse_plan(_writable(), configs, store=_NullStore())
+            cleanse_plan(config, configs, store=store)
 
 
 class TestTheApproximateDistinctOptionRunsHere:

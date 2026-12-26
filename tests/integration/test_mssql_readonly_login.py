@@ -175,11 +175,12 @@ class TestReadOnlyLoginIsVerified:
             config = ConnectionConfig(id="ro", dsn=_ro_dsn(username, password), read_only=True)
             connection = get_connection(config)
             try:
+                cursor = connection.cursor()
                 with pytest.raises(Exception) as excinfo:  # noqa: B017,PT011
                     # pyodbc's error classes are not importable here: the
                     # driver-boundary rule keeps driver imports inside
                     # dialects/. The message, not the class, is the claim.
-                    connection.cursor().execute(f"INSERT INTO {table} (id) VALUES (1)")
+                    cursor.execute(f"INSERT INTO {table} (id) VALUES (1)")
                 assert "permission" in str(excinfo.value).lower()
             finally:
                 connection.close()

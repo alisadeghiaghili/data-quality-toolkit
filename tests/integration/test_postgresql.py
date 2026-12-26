@@ -134,10 +134,9 @@ class TestReadOnlyIsActuallyEnforced:
         read_only = ConnectionConfig(id="pg-ro", dsn=str(POSTGRES_DSN), read_only=True)
         connection = get_connection(read_only)
         try:
+            cursor = connection.cursor()
             with pytest.raises(Exception, match="read-only|read only"):
-                cursor = connection.cursor()
                 cursor.execute(f"UPDATE {seeded_table} SET email = 'x' WHERE id = 1")
-                connection.commit()
         finally:
             connection.close()
 
@@ -336,8 +335,9 @@ class TestRowIdentityOnPostgresql:
                 )
             ]
 
+            store = _NullStore()
             with pytest.raises(ValueError, match="primary key"):
-                cleanse_plan(writable, configs, store=_NullStore())
+                cleanse_plan(writable, configs, store=store)
         finally:
             connection = get_connection(writable)
             try:
