@@ -7,15 +7,43 @@ arithmetic by hand before trusting a green run.
 
 Port of the 2026-12-15 scratch verification (58/58 checks) into the repo's
 permanent acceptance facet — same numbers, same derivations, pytest-shaped.
+
+**Time-invariance fix, 2026-12-26.** The original port seeded ``orders`` with
+fixed December dates, and ``FRESHNESS(order_date, 7 day)`` — which the
+manifest expects to PASS — compares them against *now*. The fixture was
+therefore a time bomb: fresh on the day it was written, stale a week later,
+and red on every run after that (it first failed on 2026-12-23, seven days
+past the newest seeded date). The order dates are now anchored to the run
+day, keeping the exact relative structure (offsets 0/-1/-2/-3 with the same
+multiplicities), so the freshness verdict is the same at any hour of any
+day. Everything else stays fixed on purpose, and each fixed date is
+time-invariant by construction: ``daily_events`` feeds DATE_GAP, which walks
+the column's own MIN..MAX span rather than now; ``customers.shipped_at``
+feeds a NULL-presence condition; ``junk_events`` holds an unparseable value
+whose finding names the value, not an age. The manifest's hand-derived
+verdicts and evidence are unchanged.
 """
 
 from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+#: The run day the order dates are anchored to. Verdict-invariant by design:
+#: the newest order is always today, so FRESHNESS(max_age=7) passes at any
+#: hour — the anchor moves with the clock, the verdict does not.
+_TODAY = datetime.now(UTC).date()
+
+
+def _order_date(offset_days: int) -> str:
+    """An order date *offset_days* before the run day, as ISO text."""
+    return (_TODAY - timedelta(days=offset_days)).isoformat()
+
 
 # ---------------------------------------------------------------------------
 # The database seed
 # ---------------------------------------------------------------------------
 
-SEED_SQL = """
+SEED_SQL = f"""
 CREATE TABLE customers (
     id INTEGER PRIMARY KEY, name TEXT, email TEXT, status TEXT,
     balance REAL, shipped_at TEXT
@@ -34,23 +62,23 @@ CREATE TABLE orders (
     id INTEGER PRIMARY KEY, customer_id INTEGER, amount REAL, order_date TEXT
 );
 INSERT INTO orders (id, customer_id, amount, order_date) VALUES
-    (1, 1,  100.0, '2026-12-14'),
-    (2, 2,  250.0, '2026-12-14'),
-    (3, 99,  75.0, '2026-12-15'),
-    (4, 4,  300.0, '2026-12-13'),
-    (5, 5,  50.0,  '2026-12-15'),
-    (6, 6,  120.0, '2026-12-12');
+    (1, 1,  100.0, '{_order_date(1)}'),
+    (2, 2,  250.0, '{_order_date(1)}'),
+    (3, 99,  75.0, '{_order_date(0)}'),
+    (4, 4,  300.0, '{_order_date(2)}'),
+    (5, 5,  50.0,  '{_order_date(0)}'),
+    (6, 6,  120.0, '{_order_date(3)}');
 
 CREATE TABLE orders_snapshot (
     id INTEGER PRIMARY KEY, customer_id INTEGER, amount REAL, order_date TEXT
 );
 INSERT INTO orders_snapshot (id, customer_id, amount, order_date) VALUES
-    (1, 1,  90.0, '2026-12-14'),
-    (2, 2, 250.0, '2026-12-14'),
-    (3, 99, 75.0, '2026-12-15'),
-    (4, 4, 300.0, '2026-12-13'),
-    (5, 5, 50.0,  '2026-12-15'),
-    (6, 6, 120.0, '2026-12-12');
+    (1, 1,  90.0, '{_order_date(1)}'),
+    (2, 2, 250.0, '{_order_date(1)}'),
+    (3, 99, 75.0, '{_order_date(0)}'),
+    (4, 4, 300.0, '{_order_date(2)}'),
+    (5, 5, 50.0,  '{_order_date(0)}'),
+    (6, 6, 120.0, '{_order_date(3)}');
 
 CREATE TABLE orders_missing (id INTEGER PRIMARY KEY, customer_id INTEGER);
 
@@ -83,7 +111,9 @@ INSERT INTO junk_events (id, day) VALUES (1, 'not-a-date');
 # orders (6 rows, one orphan):
 #   REFERENCE(customer_id->customers.id) -> 1 (orphan 99)
 #   FOREIGN_KEY same                     -> 1 (orphan 99)
-#   FRESHNESS(order_date, 7 day)         -> PASS (newest 2026-12-15)
+#   FRESHNESS(order_date, 7 day)         -> PASS (newest order is the run
+#                                  day; age < 1 day < 7 at any hour — the
+#                                  anchor moves, the verdict does not)
 #   ROW_COUNT(1..10)                     -> PASS (6 rows)
 #   SCHEMA_MATCH vs orders_snapshot      -> PASS (identical columns)
 #   SCHEMA_MATCH vs orders_missing       -> FAIL (reference lacks 2 columns)
