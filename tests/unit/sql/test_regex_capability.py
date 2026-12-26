@@ -156,22 +156,25 @@ class TestProbeMechanics:
         this) must not earn the native predicate and must not be cached —
         a plausible-but-different capability is worse than none."""
         fake = _FakePyodbc(row=(0, 1))
+        config = _config()
         with pytest.raises(RuleEvaluationError, match="REGEXP_LIKE"):
-            _probe_regexp_like(_config(), pyodbc_module=fake)
+            _probe_regexp_like(config, pyodbc_module=fake)
         assert DSN not in sqlserver_module._REGEXP_LIKE_CACHE
 
     def test_a_partial_answer_is_refused_loudly(self) -> None:
         """One assertion true, the other false: still a semantics surprise."""
         fake = _FakePyodbc(row=(1, 1))
+        config = _config()
         with pytest.raises(RuleEvaluationError, match="REGEXP_LIKE"):
-            _probe_regexp_like(_config(), pyodbc_module=fake)
+            _probe_regexp_like(config, pyodbc_module=fake)
 
     def test_connectivity_failure_is_not_a_capability_answer(self) -> None:
         """A probe that cannot reach the server says so — it must not
         cache "absent" for a network problem."""
         fake = _FakePyodbc(connect_error=_FakePyodbcError("login failed"))
+        config = _config()
         with pytest.raises(RuleEvaluationError, match="probe"):
-            _probe_regexp_like(_config(), pyodbc_module=fake)
+            _probe_regexp_like(config, pyodbc_module=fake)
         assert DSN not in sqlserver_module._REGEXP_LIKE_CACHE
 
     def test_the_answer_is_cached_per_dsn(self) -> None:
@@ -233,8 +236,10 @@ class TestSqlServerPredicateBranches:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(sqlserver_module, "_probe_regexp_like", lambda config: False)
+        dialect = SqlServerDialect()
+        config = _config()
         with pytest.raises(RuleEvaluationError, match="no regular-expression"):
-            SqlServerDialect().regex_not_matching_predicate("[e]", "^a", _config())
+            dialect.regex_not_matching_predicate("[e]", "^a", config)
 
     def test_without_a_dsn_the_refusal_stands_and_no_probe_runs(
         self, monkeypatch: pytest.MonkeyPatch
@@ -248,16 +253,19 @@ class TestSqlServerPredicateBranches:
             raise AssertionError("the probe must not run without a DSN")
 
         monkeypatch.setattr(sqlserver_module, "_probe_regexp_like", _never)
+        dialect = SqlServerDialect()
         with pytest.raises(RuleEvaluationError, match="no regular-expression"):
-            SqlServerDialect().regex_not_matching_predicate("[e]", "^a")
+            dialect.regex_not_matching_predicate("[e]", "^a")
 
     def test_a_loud_probe_refusal_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def _mismatch(_config: ConnectionConfig) -> bool:
             raise RuleEvaluationError("the server answered the REGEXP_LIKE probe unexpectedly")
 
         monkeypatch.setattr(sqlserver_module, "_probe_regexp_like", _mismatch)
+        dialect = SqlServerDialect()
+        config = _config()
         with pytest.raises(RuleEvaluationError, match="REGEXP_LIKE"):
-            SqlServerDialect().regex_not_matching_predicate("[e]", "^a", _config())
+            dialect.regex_not_matching_predicate("[e]", "^a", config)
 
 
 class TestProtocolSymmetry:
@@ -335,16 +343,20 @@ class TestEngineThreading:
 
     def test_an_absent_server_still_gets_the_named_refusal_at_compile(self) -> None:
         sqlserver_module._REGEXP_LIKE_CACHE[DSN] = False
+        rule = _regex_rule()
+        table = _table()
+        dialect = SqlServerDialect()
+        config = _config()
         with pytest.raises(RuleEvaluationError, match="no regular-expression"):
             _compile_check(
                 "run-1",
-                _regex_rule(),
+                rule,
                 0,
-                _table(),
+                table,
                 "email",
-                SqlServerDialect(),
-                [_table()],
-                _config(),
+                dialect,
+                [table],
+                config,
             )
 
     def test_the_sample_path_gets_the_same_predicate(self) -> None:
