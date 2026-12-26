@@ -82,12 +82,14 @@ class TestModelLayerRejectsNonNumericBounds:
         }
 
     def test_rejects_review_payload_as_max(self):
+        kwargs = self._rule_kwargs({"max": REVIEW_PAYLOAD})
         with pytest.raises(ValidationError, match="must be an int or float"):
-            RuleConfig(**self._rule_kwargs({"max": REVIEW_PAYLOAD}))
+            RuleConfig(**kwargs)
 
     def test_rejects_review_payload_as_min(self):
+        kwargs = self._rule_kwargs({"min": REVIEW_PAYLOAD})
         with pytest.raises(ValidationError, match="must be an int or float"):
-            RuleConfig(**self._rule_kwargs({"min": REVIEW_PAYLOAD}))
+            RuleConfig(**kwargs)
 
     def test_accepts_numeric_bounds(self):
         # Numeric bounds are unaffected by the new validator.
@@ -98,8 +100,9 @@ class TestModelLayerRejectsNonNumericBounds:
         # bool is a subclass of int in Python; explicitly excluded so a
         # stray `true`/`false` in a YAML rule file cannot silently become
         # a range bound of 1 or 0.
+        kwargs = self._rule_kwargs({"max": True})
         with pytest.raises(ValidationError, match="must be an int or float"):
-            RuleConfig(**self._rule_kwargs({"max": True}))
+            RuleConfig(**kwargs)
 
 
 class TestParameterizationPreventsExecution:
