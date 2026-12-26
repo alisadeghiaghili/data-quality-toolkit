@@ -323,7 +323,7 @@ class DQTPipeline:
         # only stage that reads real values.
         semantic_types = _settle(
             "classify_columns",
-            lambda: self.classify_columns(profiled_tables),
+            lambda: self.classify_columns(),
             no_semantic_types,
         )
         validity_issues, validity_metrics = _settle(
@@ -930,9 +930,7 @@ class DQTPipeline:
                     )
         return issues, metrics
 
-    def classify_columns(
-        self, profiled_tables: list[TableProfile]
-    ) -> dict[tuple[str, str, str], ClassificationResult]:
+    def classify_columns(self) -> dict[tuple[str, str, str], ClassificationResult]:
         """Infer a semantic type per column, when classification is enabled.
 
         Returns an empty mapping when it is not, and issues no query in that
@@ -941,11 +939,9 @@ class DQTPipeline:
         read, not that something was read and discarded.
 
         One bounded query per table, reusing a single connection across all
-        of them.
-
-        Args:
-            profiled_tables: Tables already profiled, reused here so the
-                stage does not rediscover the schema.
+        of them. The stage discovers the schema itself; the run's profiled
+        tables are not an input, because a stored profile carries row counts
+        and column profiles, not the column metadata the classifier reads.
 
         Returns:
             ``(schema, table, column)`` to the classifier's whole result.
