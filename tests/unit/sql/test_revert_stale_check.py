@@ -317,8 +317,11 @@ class TestNullPlannedValueBranch:
         """The column no longer holds the planned NULL: refuse."""
         config, _, database = cleansing
         dialect = get_dialect_for(config)
-        with sqlite3.connect(database) as connection, pytest.raises(CleansingError):
-            _assert_untouched_since_apply(connection.cursor(), dialect, [self._entry(None)])
+        entry = self._entry(None)
+        with sqlite3.connect(database) as connection:
+            cursor = connection.cursor()
+            with pytest.raises(CleansingError):
+                _assert_untouched_since_apply(cursor, dialect, [entry])
 
     def test_a_null_planned_value_rejects_a_deleted_row(
         self, cleansing: tuple[ConnectionConfig, RunStore, Path]
@@ -327,8 +330,11 @@ class TestNullPlannedValueBranch:
         config, _, database = cleansing
         _execute(database, "DELETE FROM people WHERE id = 1")
         dialect = get_dialect_for(config)
-        with sqlite3.connect(database) as connection, pytest.raises(CleansingError):
-            _assert_untouched_since_apply(connection.cursor(), dialect, [self._entry(None)])
+        entry = self._entry(None)
+        with sqlite3.connect(database) as connection:
+            cursor = connection.cursor()
+            with pytest.raises(CleansingError):
+                _assert_untouched_since_apply(cursor, dialect, [entry])
 
     def test_an_untouched_deduplicate_reverts_exactly(
         self, cleansing: tuple[ConnectionConfig, RunStore, Path]
