@@ -1340,6 +1340,164 @@ def _compile_table_check(
 _RECONCILIATION_AGGREGATES = ("SUM", "AVG", "MIN", "MAX", "COUNT")
 
 
+def _reconciliation_measure(
+    rule: RuleConfig, table: DiscoveredTable, dialect: Dialect, expression: str
+) -> tuple[str | None, str, str, str]:
+    """Determine the measure a reconciliation compares, and its label.
+
+    Split out of :func:`_compile_reconciliation` so the measure discipline —
+    ROW_COUNT_MATCH measures ``COUNT(*)``; AGGREGATE_MATCH validates its
+    column, its aggregate against the closed set, and the dialect's support
+    for that aggregate over the column's type — lives in one place (S3776).
+
+    Args:
+        rule: The rule to compile.
+        table: The target table.
+        dialect: Resolved dialect.
+        expression: ``ROW_COUNT_MATCH`` or ``AGGREGATE_MATCH``.
+
+    Returns:
+        The reconciled column (None for ROW_COUNT_MATCH), the aggregate, the
+        SQL measure, and the human label.
+
+    Raises:
+        RuleEvaluationError: If the params do not describe a runnable measure.
+
+    Example:
+        column, aggregate, measure, label = _reconciliation_measure(
+            rule, table, dialect, "AGGREGATE_MATCH"
+        )
+    """
+    if expression == "ROW_COUNT_MATCH":
+        return None, "", _COUNT_STAR_SQL, _COUNT_STAR_SQL
+    columns = _require_columns(rule, "column", table)
+    if len(columns) != 1:
+        raise RuleEvaluationError(
+            f"AGGREGATE_MATCH takes exactly one column in params.column, got {len(columns)}."
+        )
+    column = columns[0]
+    raw_aggregate = rule.params.get("aggregate")
+    aggregate = raw_aggregate.strip().upper() if isinstance(raw_aggregate, str) else ""
+    if aggregate not in _RECONCILIATION_AGGREGATES:
+        allowed = ", ".join(_RECONCILIATION_AGGREGATES)
+        raise RuleEvaluationError(
+            f"AGGREGATE_MATCH requires params.aggregate from the closed set ({allowed}), "
+            f"got {raw_aggregate!r}."
+        )
+    data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
+    if aggregate in ("SUM", "AVG") and not dialect.supports_mean(data_type):
+        raise RuleEvaluationError(
+            f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
+            "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
+            "this type supports."
+        )
+    if aggregate in ("MIN", "MAX") and not dialect.supports_min_max(data_type):
+        raise RuleEvaluationError(
+            f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
+            "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
+            "this type supports."
+        )
+    return (
+        column,
+        aggregate,
+        f"{aggregate}({dialect.quote_identifier(column)})",
+        f"{aggregate}({column})",
+    )
+
+
+def _reconciliation_decode(
+    values: Sequence[Any],
+    run_id: str,
+    rule: RuleConfig,
+    table: DiscoveredTable,
+    column: str | None,
+    aggregate: str,
+    expression: str,
+    measure_label: str,
+    reference_name: str,
+    tolerance: float | None,
+    tolerance_percent: float | None,
+) -> list[DQIssue]:
+    """Turn one reconciliation row into issues: the two sides' values, compared.
+
+    Split out of :func:`_compile_reconciliation` so the decode lives in one
+    place and the compiler reads as the compile it is (S3776). The NULL
+    agreements, the one-sided NULL, the tolerance comparison, and the evidence
+    fields are the settled NEW-P semantics, unchanged.
+
+    Args:
+        values: The primary and reference aggregate values, in order.
+        run_id: The current run.
+        rule: The rule being compiled.
+        table: The target table.
+        column: The reconciled column, or None for ROW_COUNT_MATCH.
+        aggregate: The aggregate, or "" for ROW_COUNT_MATCH.
+        expression: The expression keyword, for the message.
+        measure_label: The human label of the measure.
+        reference_name: The reference table's name, for the message.
+        tolerance: The absolute tolerance, or None.
+        tolerance_percent: The percent tolerance, or None.
+
+    Returns:
+        The issues: empty when the two sides agree within tolerance.
+
+    Example:
+        issues = _reconciliation_decode(values, "run-1", rule, table, None, "",
+                                        "ROW_COUNT_MATCH", "COUNT(*)", "ref", 0.0, None)
+    """
+    primary, reference = values[0], values[1]
+    evidence: dict[str, Any] = {
+        "primary_table": table.table_name,
+        "reference_table": reference_name,
+        "primary_value": _json_safe_evidence_value(primary),
+        "reference_value": _json_safe_evidence_value(reference),
+        "tolerance": tolerance,
+        "tolerance_percent": tolerance_percent,
+    }
+    if column is not None:
+        evidence["column"] = column
+        evidence["aggregate"] = aggregate
+    if primary is None and reference is None:
+        # Both sides agree there is no value: SUM over an all-NULL
+        # column on both tables. Agreeing on nothing is agreement.
+        return []
+    if primary is None or reference is None:
+        present = reference if primary is None else primary
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"{expression}: {measure_label} on '{table.table_name}' is NULL "
+                    f"but on reference '{reference_name}' it is {present} — one side "
+                    "has no value to compare."
+                ),
+                evidence=evidence | {"difference": None},
+            )
+        ]
+    difference = abs(primary - reference)
+    if _within_tolerance(difference, reference, tolerance, tolerance_percent):
+        return []
+    return [
+        _issue(
+            run_id,
+            rule,
+            table,
+            column,
+            message=(
+                f"{expression}: {measure_label} on '{table.table_name}' is "
+                f"{_json_safe_evidence_value(primary)} but "
+                f"{_json_safe_evidence_value(reference)} on reference "
+                f"'{reference_name}' (difference "
+                f"{_json_safe_evidence_value(difference)})."
+            ),
+            evidence=evidence | {"difference": _json_safe_evidence_value(difference)},
+        )
+    ]
+
+
 def _compile_reconciliation(
     run_id: str,
     rule: RuleConfig,
@@ -1398,41 +1556,9 @@ def _compile_reconciliation(
     )
     qualified_primary = dialect.qualified_identifier(table.schema_name, table.table_name)
 
-    column: str | None = None
-    aggregate = ""
-    if expression == "ROW_COUNT_MATCH":
-        measure = _COUNT_STAR_SQL
-        measure_label = _COUNT_STAR_SQL
-    else:
-        columns = _require_columns(rule, "column", table)
-        if len(columns) != 1:
-            raise RuleEvaluationError(
-                f"AGGREGATE_MATCH takes exactly one column in params.column, got {len(columns)}."
-            )
-        column = columns[0]
-        raw_aggregate = rule.params.get("aggregate")
-        aggregate = raw_aggregate.strip().upper() if isinstance(raw_aggregate, str) else ""
-        if aggregate not in _RECONCILIATION_AGGREGATES:
-            allowed = ", ".join(_RECONCILIATION_AGGREGATES)
-            raise RuleEvaluationError(
-                f"AGGREGATE_MATCH requires params.aggregate from the closed set ({allowed}), "
-                f"got {raw_aggregate!r}."
-            )
-        data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
-        if aggregate in ("SUM", "AVG") and not dialect.supports_mean(data_type):
-            raise RuleEvaluationError(
-                f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
-                "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
-                "this type supports."
-            )
-        if aggregate in ("MIN", "MAX") and not dialect.supports_min_max(data_type):
-            raise RuleEvaluationError(
-                f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
-                "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
-                "this type supports."
-            )
-        measure = f"{aggregate}({dialect.quote_identifier(column)})"
-        measure_label = f"{aggregate}({column})"
+    column, aggregate, measure, measure_label = _reconciliation_measure(
+        rule, table, dialect, expression
+    )
 
     tolerance = _reconciliation_tolerance(rule, "tolerance")
     tolerance_percent = _reconciliation_tolerance(rule, "tolerance_percent")
@@ -1444,57 +1570,19 @@ def _compile_reconciliation(
     expressions = ("dqt_primary.dqt_value", "dqt_reference.dqt_value")
 
     def decode_reconciliation(values: Sequence[Any]) -> list[DQIssue]:
-        primary, reference = values[0], values[1]
-        evidence: dict[str, Any] = {
-            "primary_table": table.table_name,
-            "reference_table": reference_name,
-            "primary_value": _json_safe_evidence_value(primary),
-            "reference_value": _json_safe_evidence_value(reference),
-            "tolerance": tolerance,
-            "tolerance_percent": tolerance_percent,
-        }
-        if column is not None:
-            evidence["column"] = column
-            evidence["aggregate"] = aggregate
-        if primary is None and reference is None:
-            # Both sides agree there is no value: SUM over an all-NULL
-            # column on both tables. Agreeing on nothing is agreement.
-            return []
-        if primary is None or reference is None:
-            present = reference if primary is None else primary
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"{expression}: {measure_label} on '{table.table_name}' is NULL "
-                        f"but on reference '{reference_name}' it is {present} — one side "
-                        "has no value to compare."
-                    ),
-                    evidence=evidence | {"difference": None},
-                )
-            ]
-        difference = abs(primary - reference)
-        if _within_tolerance(difference, reference, tolerance, tolerance_percent):
-            return []
-        return [
-            _issue(
-                run_id,
-                rule,
-                table,
-                column,
-                message=(
-                    f"{expression}: {measure_label} on '{table.table_name}' is "
-                    f"{_json_safe_evidence_value(primary)} but "
-                    f"{_json_safe_evidence_value(reference)} on reference "
-                    f"'{reference_name}' (difference "
-                    f"{_json_safe_evidence_value(difference)})."
-                ),
-                evidence=evidence | {"difference": _json_safe_evidence_value(difference)},
-            )
-        ]
+        return _reconciliation_decode(
+            values,
+            run_id,
+            rule,
+            table,
+            column,
+            aggregate,
+            expression,
+            measure_label,
+            reference_name,
+            tolerance,
+            tolerance_percent,
+        )
 
     return _CompiledCheck(
         rule_index, table, column, from_clause, expressions, (), decode_reconciliation
