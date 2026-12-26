@@ -796,6 +796,258 @@ def quarantine_ddl(dialect: Dialect, source: DiscoveredTable, destination_name: 
     return ";\n".join(statements) + ";"
 
 
+def _checked_column(
+    rule: dict[str, Any], key: str, known_columns: set[str], table_name: str
+) -> str:
+    """Read one column from a quarantine rule and check it exists on the table.
+
+    A typo'd column is a configuration mistake named as one here, before any
+    SQL is built, rather than a driver error discovered mid-move (S3776
+    support for the per-expression quarantine compilers).
+
+    Args:
+        rule: The rule sub-config.
+        key: The param key holding the column name (``column`` or
+            ``when_column``).
+        known_columns: The source table's column names.
+        table_name: The source table's name, for the error message.
+
+    Returns:
+        The column name.
+
+    Raises:
+        ValueError: If the key is missing/empty or names a column the table
+            does not have.
+
+    Example:
+        _checked_column(rule, "column", {"email"}, "orders")
+    """
+    raw = rule.get(key)
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"quarantine rule requires params.rule.{key}.")
+    if raw not in known_columns:
+        raise ValueError(
+            f"quarantine rule column {raw!r} is not a column of {table_name!r}. "
+            f"Known columns: {sorted(known_columns)}."
+        )
+    return raw
+
+
+def _quarantine_not_null(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a NOT NULL quarantine: the column IS NULL, no join.
+
+    Split out of :func:`_quarantine_predicate` so each expression's shape
+    lives in one place (S3776).
+
+    Args:
+        rule: The rule sub-config.
+        dialect: Dialect supplying quoting.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the ``IS NULL`` predicate, no binds.
+
+    Example:
+        suffix, where, binds = _quarantine_not_null(rule, dialect, cols, "orders")
+    """
+    column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    return "", f"{column} IS NULL", ()
+
+
+def _quarantine_range_predicate(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a RANGE quarantine: outside [min, max], NULL excluded.
+
+    Split out of :func:`_quarantine_predicate` (S3776). The bounds are bound
+    parameters; a NULL never moves (the rule's own count never saw it).
+
+    Args:
+        rule: The rule sub-config (``min``/``max``).
+        dialect: Dialect supplying quoting and the placeholder.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the out-of-range predicate, the bound values.
+
+    Raises:
+        ValueError: If a bound is not a number, or neither bound is given.
+
+    Example:
+        suffix, where, binds = _quarantine_range_predicate(rule, dialect, cols, "orders")
+    """
+    quoted = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    minimum = rule.get("min")
+    maximum = rule.get("max")
+    for name, value in (("min", minimum), ("max", maximum)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int | float)):
+            raise ValueError(f"quarantine RANGE {name} must be a number, got {value!r}.")
+    if minimum is None and maximum is None:
+        raise ValueError("quarantine RANGE requires at least one of min / max.")
+    conditions: list[str] = []
+    binds: list[Any] = []
+    if minimum is not None:
+        conditions.append(f"{quoted} < {dialect.parameter_placeholder}")
+        binds.append(minimum)
+    if maximum is not None:
+        conditions.append(f"{quoted} > {dialect.parameter_placeholder}")
+        binds.append(maximum)
+    return (
+        "",
+        f"{quoted} IS NOT NULL AND ({' OR '.join(conditions)})",
+        tuple(binds),
+    )
+
+
+def _quarantine_conditional_not_null(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a CONDITIONAL_NOT_NULL quarantine: then IS NULL when = X.
+
+    Split out of :func:`_quarantine_predicate` (S3776). The key-presence check
+    mirrors the rule engine's.
+
+    Args:
+        rule: The rule sub-config (``column``, ``when_column``, ``when_equals``).
+        dialect: Dialect supplying quoting and the placeholder.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the conditional predicate, the bound value.
+
+    Raises:
+        ValueError: If ``when_equals`` is absent.
+
+    Example:
+        suffix, where, binds = _quarantine_conditional_not_null(rule, dialect, cols, "orders")
+    """
+    column = _checked_column(rule, "column", known_columns, table_name)
+    when_column = _checked_column(rule, "when_column", known_columns, table_name)
+    if "when_equals" not in rule:
+        raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
+    quoted_column = dialect.quote_identifier(column)
+    quoted_when = dialect.quote_identifier(when_column)
+    return (
+        "",
+        f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
+        (rule["when_equals"],),
+    )
+
+
+def _quarantine_unique(
+    rule: dict[str, Any],
+    source: DiscoveredTable,
+    table_name: str,
+    dialect: Dialect,
+    known_columns: set[str],
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a UNIQUE quarantine: every member of a duplicate group.
+
+    Split out of :func:`_quarantine_predicate` (S3776). Keeping "the first"
+    member would be an arbitrary choice about which row survives a destructive
+    operation; the moved set is what the DBA can reason about. NULLs never move.
+
+    Args:
+        rule: The rule sub-config.
+        source: The discovered source table.
+        table_name: The source table's name.
+        dialect: Dialect supplying quoting.
+        known_columns: The source table's column names.
+
+    Returns:
+        Empty FROM suffix, the duplicate-group membership predicate, no binds.
+
+    Example:
+        suffix, where, binds = _quarantine_unique(rule, source, "orders", dialect, cols)
+    """
+    column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    qualified = dialect.qualified_identifier(source.schema_name, table_name)
+    return (
+        "",
+        f"{column} IN (SELECT {column} FROM {qualified} "
+        f"GROUP BY {column} HAVING COUNT(*) > 1) AND {column} IS NOT NULL",
+        (),
+    )
+
+
+def _quarantine_reference(
+    rule: dict[str, Any],
+    source: DiscoveredTable,
+    table_name: str,
+    dialect: Dialect,
+    known_columns: set[str],
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a REFERENCE quarantine: the rule fragment's own condition.
+
+    Split out of :func:`_quarantine_predicate` (S3776). Built by the same
+    function the rule engine counts with, so the moved set is the counted set
+    *by construction*, not by a second reading that could drift.
+
+    Args:
+        rule: The rule sub-config (the reference set + ``normalize_persian``).
+        source: The discovered source table.
+        table_name: The source table's name.
+        dialect: Dialect supplying the fragment builder.
+        known_columns: The source table's column names.
+
+    Returns:
+        The fragment's join clause, violation condition, and binds.
+
+    Example:
+        suffix, where, binds = _quarantine_reference(rule, source, "orders", dialect, cols)
+    """
+    reference = reference_set_from_params(rule)
+    normalized = bool(rule.get("normalize_persian", False))
+    fragment = unmatched_count_fragment(
+        dialect,
+        source.schema_name,
+        table_name,
+        _checked_column(rule, "column", known_columns, table_name),
+        reference,
+        normalize_persian=normalized,
+    )
+    return (
+        fragment.join_clause or "",
+        fragment.violation_condition,
+        fragment.binds,
+    )
+
+
+def _quarantine_regex(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a REGEX quarantine: the dialect's own match predicate.
+
+    Split out of :func:`_quarantine_predicate` (S3776). A dialect with no
+    regex support raises here, at plan time, exactly as the rule engine refuses.
+
+    Args:
+        rule: The rule sub-config (``pattern``).
+        dialect: Dialect supplying the match predicate.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the not-matching predicate, the bound pattern.
+
+    Raises:
+        ValueError: If ``pattern`` is missing or empty.
+
+    Example:
+        suffix, where, binds = _quarantine_regex(rule, dialect, cols, "orders")
+    """
+    pattern = rule.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("quarantine REGEX requires params.rule.pattern.")
+    column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    return "", dialect.regex_not_matching_predicate(column, pattern), (pattern,)
+
+
 def _quarantine_predicate(
     rule: dict[str, Any],
     source: DiscoveredTable,
@@ -863,96 +1115,17 @@ def _quarantine_predicate(
 
     known_columns = {c.column_name for c in source.columns}
 
-    def checked_column(key: str) -> str:
-        raw = rule.get(key)
-        if not isinstance(raw, str) or not raw:
-            raise ValueError(f"quarantine rule requires params.rule.{key}.")
-        if raw not in known_columns:
-            raise ValueError(
-                f"quarantine rule column {raw!r} is not a column of {table_name!r}. "
-                f"Known columns: {sorted(known_columns)}."
-            )
-        return raw
-
     if expression == "NOT NULL":
-        column = dialect.quote_identifier(checked_column("column"))
-        return "", f"{column} IS NULL", ()
-
+        return _quarantine_not_null(rule, dialect, known_columns, table_name)
     if expression == "RANGE":
-        quoted = dialect.quote_identifier(checked_column("column"))
-        minimum = rule.get("min")
-        maximum = rule.get("max")
-        for name, value in (("min", minimum), ("max", maximum)):
-            if value is not None and (
-                isinstance(value, bool) or not isinstance(value, int | float)
-            ):
-                raise ValueError(f"quarantine RANGE {name} must be a number, got {value!r}.")
-        if minimum is None and maximum is None:
-            raise ValueError("quarantine RANGE requires at least one of min / max.")
-        conditions: list[str] = []
-        binds: list[Any] = []
-        if minimum is not None:
-            conditions.append(f"{quoted} < {dialect.parameter_placeholder}")
-            binds.append(minimum)
-        if maximum is not None:
-            conditions.append(f"{quoted} > {dialect.parameter_placeholder}")
-            binds.append(maximum)
-        return (
-            "",
-            f"{quoted} IS NOT NULL AND ({' OR '.join(conditions)})",
-            tuple(binds),
-        )
-
-    # CONDITIONAL_NOT_NULL — the key-presence check mirrors the rule engine's.
+        return _quarantine_range_predicate(rule, dialect, known_columns, table_name)
     if expression == "CONDITIONAL_NOT_NULL":
-        column = checked_column("column")
-        when_column = checked_column("when_column")
-        if "when_equals" not in rule:
-            raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
-        quoted_column = dialect.quote_identifier(column)
-        quoted_when = dialect.quote_identifier(when_column)
-        return (
-            "",
-            f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
-            (rule["when_equals"],),
-        )
-
+        return _quarantine_conditional_not_null(rule, dialect, known_columns, table_name)
     if expression == "UNIQUE":
-        column = dialect.quote_identifier(checked_column("column"))
-        qualified = dialect.qualified_identifier(source.schema_name, table_name)
-        return (
-            "",
-            f"{column} IN (SELECT {column} FROM {qualified} "
-            f"GROUP BY {column} HAVING COUNT(*) > 1) AND {column} IS NOT NULL",
-            (),
-        )
-
+        return _quarantine_unique(rule, source, table_name, dialect, known_columns)
     if expression == "REFERENCE":
-        # The fragment the rule engine counts with — the moved set is the
-        # counted set by construction, NULL in the reference side included.
-        reference = reference_set_from_params(rule)
-        normalized = bool(rule.get("normalize_persian", False))
-        fragment = unmatched_count_fragment(
-            dialect,
-            source.schema_name,
-            table_name,
-            checked_column("column"),
-            reference,
-            normalize_persian=normalized,
-        )
-        return (
-            fragment.join_clause or "",
-            fragment.violation_condition,
-            fragment.binds,
-        )
-
-    # REGEX — the dialect's own predicate; a dialect with no regex support
-    # raises here, at plan time, exactly as the rule engine refuses.
-    pattern = rule.get("pattern")
-    if not isinstance(pattern, str) or not pattern:
-        raise ValueError("quarantine REGEX requires params.rule.pattern.")
-    column = dialect.quote_identifier(checked_column("column"))
-    return "", dialect.regex_not_matching_predicate(column, pattern), (pattern,)
+        return _quarantine_reference(rule, source, table_name, dialect, known_columns)
+    return _quarantine_regex(rule, dialect, known_columns, table_name)
 
 
 def _move_row_to_quarantine(
