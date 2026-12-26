@@ -73,7 +73,11 @@ def _collect_diagnostics(missingly: Any, frame: Any) -> tuple[dict[str, Any], tu
     if mcar_test is not None:
         try:
             diagnostics["mcar_test"] = mcar_test(frame)
-        except Exception as exc:  # noqa: BLE001 - the analyser's failure, not ours
+        except Exception as exc:
+            # The analyser's failure is recorded, not ours: a bridge that
+            # crashes because a third-party statistician did is a bridge
+            # that failed its own contract. The broad catch is the
+            # containment boundary, and the note is the audit trail.
             notes.append(f"mcar_test could not be computed on this sample: {exc}")
     return diagnostics, tuple(notes)
 

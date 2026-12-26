@@ -39,14 +39,18 @@ def monitor(metrics: list[DQMetric], store: Any = None) -> list[DQMetric]:
             or None to skip the comparison entirely.
 
     Returns:
-        The same metrics, with ``previous_score`` and ``delta`` added to the
-        metadata of any that have a prior observation.
+        A new list holding the same metric objects, annotated with
+        ``previous_score`` and ``delta`` where a prior observation exists.
+        The metrics are annotated in place, so a caller that ignores the
+        return value still sees the change; the list itself is a copy so
+        the return value says what it did instead of being the caller's
+        own object handed back (Sonar S3516).
 
     Example:
         annotated = monitor(metrics, store=store)
     """
     if store is None:
-        return metrics
+        return list(metrics)
 
     for metric in metrics:
         if metric.score is None:
@@ -72,7 +76,7 @@ def monitor(metrics: list[DQMetric], store: Any = None) -> list[DQMetric]:
         metric.metadata["previous_score"] = previous
         metric.metadata["delta"] = round(metric.score - previous, 10)
 
-    return metrics
+    return list(metrics)
 
 
 def drift_issues(
