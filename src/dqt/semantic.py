@@ -160,30 +160,24 @@ def _duplicate_key(rule: RuleConfig) -> tuple[Any, ...]:
     )
 
 
-def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
-    """Find what a rule file says that deserves a second look.
+def _duplicate_name_findings(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find rule names shared by more than one rule, enabled or not.
 
-    Pure: no database, no dialect, no I/O — the findings are a function of
-    the rule list alone, in a stable order (duplicate names first, then
-    duplicate rules, then conflicting ranges, each in first-found order).
+    Split out of :func:`validate_rules` so each detection is its own function
+    and the validator reads as the ordered list it is (S3776). The run summary
+    names disabled rules too (with zero targets), so two rules sharing one name
+    merge their verdicts whatever their enabled flags say.
 
     Args:
         rules: The loaded rules, in file order.
 
     Returns:
-        One :class:`SemanticFinding` per detection; empty when the file is
-        individually sound and together consistent.
+        One finding per duplicated name, in first-duplicated order.
 
     Example:
-        findings = validate_rules(load_rules("rules.yaml"))
-        assert all(f.kind in {"duplicate_rule_name", "duplicate_rule", "conflicting_range"}
-                   for f in findings)
+        findings = _duplicate_name_findings(rules)
     """
     findings: list[SemanticFinding] = []
-
-    # 1. Duplicate names — across every rule, enabled or not: the run summary
-    # names disabled rules too (with zero targets), so two rules sharing one
-    # name merge their verdicts whatever their enabled flags say.
     name_counts: dict[str, int] = {}
     for rule in rules:
         name_counts[rule.name] = name_counts.get(rule.name, 0) + 1
@@ -200,10 +194,26 @@ def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
                     rule_names=(name, name),
                 )
             )
+    return findings
 
-    active = [rule for rule in rules if rule.enabled]
 
-    # 2. Duplicate rules — same check identity, both enabled.
+def _duplicate_rule_findings(active: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find enabled rules that check the same thing.
+
+    Split out of :func:`validate_rules` (S3776). Same check identity —
+    expression, scope and parameters — means the second rule adds a second
+    verdict for the same evidence.
+
+    Args:
+        active: The enabled rules, in file order.
+
+    Returns:
+        One finding per duplicate pair, in first-found order.
+
+    Example:
+        findings = _duplicate_rule_findings(active)
+    """
+    findings: list[SemanticFinding] = []
     for i, first in enumerate(active):
         for second in active[i + 1 :]:
             if _duplicate_key(first) == _duplicate_key(second):
@@ -219,10 +229,27 @@ def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
                         rule_names=(first.name, second.name),
                     )
                 )
+    return findings
 
-    # 3. Conflicting ranges — two enabled RANGE rules over one scope whose
-    # intersection is empty. A filter on either side changes the population
-    # the overlap question is about, so filtered rules are not analysed.
+
+def _conflicting_range_findings(active: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find enabled RANGE rules over one scope whose ranges cannot both pass.
+
+    Split out of :func:`validate_rules` (S3776). Two enabled RANGE rules over
+    one scope whose intersection is empty mean every row fails at least one of
+    them. A filter on either side changes the population the overlap question
+    is about, so filtered rules are not analysed.
+
+    Args:
+        active: The enabled rules, in file order.
+
+    Returns:
+        One finding per conflicting pair, in first-found order.
+
+    Example:
+        findings = _conflicting_range_findings(active)
+    """
+    findings: list[SemanticFinding] = []
     ranges = [rule for rule in active if rule.expression.strip().upper() == "RANGE"]
     for i, first in enumerate(ranges):
         first_interval = _bounds(first)
@@ -256,5 +283,31 @@ def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
                         rule_names=(first.name, second.name),
                     )
                 )
+    return findings
 
+
+def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find what a rule file says that deserves a second look.
+
+    Pure: no database, no dialect, no I/O — the findings are a function of
+    the rule list alone, in a stable order (duplicate names first, then
+    duplicate rules, then conflicting ranges, each in first-found order).
+
+    Args:
+        rules: The loaded rules, in file order.
+
+    Returns:
+        One :class:`SemanticFinding` per detection; empty when the file is
+        individually sound and together consistent.
+
+    Example:
+        findings = validate_rules(load_rules("rules.yaml"))
+        assert all(f.kind in {"duplicate_rule_name", "duplicate_rule", "conflicting_range"}
+                   for f in findings)
+    """
+    findings: list[SemanticFinding] = []
+    findings.extend(_duplicate_name_findings(rules))
+    active = [rule for rule in rules if rule.enabled]
+    findings.extend(_duplicate_rule_findings(active))
+    findings.extend(_conflicting_range_findings(active))
     return findings
