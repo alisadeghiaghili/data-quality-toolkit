@@ -90,7 +90,7 @@ import fnmatch
 import math
 import re
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -3252,6 +3252,105 @@ def _run_alone(
 # ---------------------------------------------------------------------------
 
 
+def _rule_targets(
+    rule: RuleConfig, table_level: bool, discovered_tables: list[DiscoveredTable]
+) -> Iterator[tuple[DiscoveredTable, str | None]]:
+    """Yield every (table, column) target a rule applies to, in order.
+
+    A table-scoped rule has one target per table (``None`` column), whatever
+    the column count; a column-scoped rule has one per column. Split out of
+    :func:`apply_rules` so the compile loop is one loop, not three nested
+    ones (S3776).
+
+    Args:
+        rule: The rule to compile.
+        table_level: Whether the rule is table-scoped.
+        discovered_tables: The run's discovered tables.
+
+    Yields:
+        Each (table, column_name) pair the rule applies to.
+
+    Example:
+        for table, column in _rule_targets(rule, False, tables):
+            ...
+    """
+    for table in discovered_tables:
+        columns: list[str | None] = (
+            [None] if table_level else [c.column_name for c in table.columns]
+        )
+        for column_name in columns:
+            yield table, column_name
+
+
+def _compile_all_checks(
+    run_id: str,
+    rules: list[RuleConfig],
+    discovered_tables: list[DiscoveredTable],
+    dialect: Dialect,
+    connection_config: ConnectionConfig,
+) -> tuple[list[_CompiledCheck], dict[int, list[DQIssue]], list[int], list[int]]:
+    """Compile every rule's matching targets into shareable checks.
+
+    Split out of :func:`apply_rules` so the compile phase — compile first,
+    connect second, because a misconfigured rule is a configuration mistake
+    that costs no database work — lives in one place, and the runner reads as
+    compile, run, summarize (S3776).
+
+    Args:
+        run_id: Pipeline run identifier.
+        rules: The validated rules, in file order.
+        discovered_tables: The run's discovered tables.
+        dialect: Resolved dialect.
+        connection_config: The DSN passed to capability-probing dialects.
+
+    Returns:
+        The compiled checks, the per-rule issue lists, the per-rule checked
+        counts, and the per-rule compile-error counts.
+
+    Example:
+        compiled, by_rule, checked, errored = _compile_all_checks(
+            "run-1", rules, tables, dialect, config
+        )
+    """
+    compiled: list[_CompiledCheck] = []
+    issues_by_rule: dict[int, list[DQIssue]] = {index: [] for index in range(len(rules))}
+    targets_checked = [0] * len(rules)
+    targets_error = [0] * len(rules)
+
+    for rule_index, rule in enumerate(rules):
+        if not rule.enabled:
+            # The summary still names this rule, with zero targets: a disabled
+            # rule is a decision the rule file recorded, and the run report
+            # showing it did nothing is where that decision stays visible.
+            # Silence would repeat NEW-Q.
+            continue
+        table_level = rule.expression.strip().upper() in TABLE_LEVEL_EXPRESSIONS
+        for table, column_name in _rule_targets(rule, table_level, discovered_tables):
+            if not _matches_scope(table, column_name, rule):
+                continue
+            targets_checked[rule_index] += 1
+            try:
+                compiled.append(
+                    _compile_check(
+                        run_id,
+                        rule,
+                        rule_index,
+                        table,
+                        column_name,
+                        dialect,
+                        discovered_tables,
+                        connection_config,
+                    )
+                )
+            except Exception as error:  # noqa: BLE001
+                issues_by_rule[rule_index].append(
+                    _evaluation_error_issue(run_id, rule, table, column_name, error)
+                )
+                targets_error[rule_index] += 1
+
+    return compiled, issues_by_rule, targets_checked, targets_error
+
+
 def apply_rules(
     run_id: str,
     connection_config: ConnectionConfig | None = None,
@@ -3301,51 +3400,9 @@ def apply_rules(
         return [], []
 
     dialect = get_dialect_for(connection_config)
-    compiled: list[_CompiledCheck] = []
-    issues_by_rule: dict[int, list[DQIssue]] = {index: [] for index in range(len(rules))}
-    targets_checked = [0] * len(rules)
-    targets_error = [0] * len(rules)
-
-    # Compile first, connect second. A rule whose parameters cannot describe a
-    # check is a configuration mistake, and finding it costs no database work.
-    for rule_index, rule in enumerate(rules):
-        if not rule.enabled:
-            # The summary below still names this rule, with zero targets: a
-            # disabled rule is a decision the rule file recorded, and the run
-            # report showing it did nothing is where that decision stays
-            # visible. Silence would repeat NEW-Q.
-            continue
-        table_level = rule.expression.strip().upper() in TABLE_LEVEL_EXPRESSIONS
-        for table in discovered_tables:
-            # A table-scoped rule has one target per table, whatever the
-            # column count. Compiling it per column would evaluate the same
-            # check once for every column and report the table as failing
-            # once per column with it.
-            targets: list[str | None] = (
-                [None] if table_level else [c.column_name for c in table.columns]
-            )
-            for column_name in targets:
-                if not _matches_scope(table, column_name, rule):
-                    continue
-                targets_checked[rule_index] += 1
-                try:
-                    compiled.append(
-                        _compile_check(
-                            run_id,
-                            rule,
-                            rule_index,
-                            table,
-                            column_name,
-                            dialect,
-                            discovered_tables,
-                            connection_config,
-                        )
-                    )
-                except Exception as error:  # noqa: BLE001
-                    issues_by_rule[rule_index].append(
-                        _evaluation_error_issue(run_id, rule, table, column_name, error)
-                    )
-                    targets_error[rule_index] += 1
+    compiled, issues_by_rule, targets_checked, targets_error = _compile_all_checks(
+        run_id, rules, discovered_tables, dialect, connection_config
+    )
 
     # Checks reading the same table reference share one scan. That is the
     # whole point: `AGENTS.md` "Performance rules" asks for a table to be read once, not
