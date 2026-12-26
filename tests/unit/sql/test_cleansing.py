@@ -409,6 +409,34 @@ class TestApplyCleansing:
         assert len(result.errors) == 1
         assert "foobar" in result.errors[0]
 
+    def test_standardize_without_a_column_is_recorded_as_error(self, users_db):
+        """A standardize config with no column names the problem, not crashes."""
+        cfg = CleansingConfig(
+            table_name="users",
+            column_name=None,
+            operation="standardize",
+            params={"trim": True},
+        )
+        result = apply_cleansing("run-err-s", _conn_cfg(users_db), [cfg], dry_run=True)
+        assert len(result.errors) == 1
+        assert "standardize requires column_name" in result.errors[0]
+
+    def test_lookup_correct_without_a_column_is_recorded_as_error(self, lookup_db):
+        """A lookup_correct config with no column names the problem, not crashes."""
+        cfg = CleansingConfig(
+            table_name="orders",
+            column_name=None,
+            operation="lookup_correct",
+            params={
+                "lookup_table": "status_map",
+                "from_column": "from_value",
+                "to_column": "to_value",
+            },
+        )
+        result = apply_cleansing("run-err-l", _conn_cfg(lookup_db), [cfg], dry_run=True)
+        assert len(result.errors) == 1
+        assert "lookup_correct requires column_name" in result.errors[0]
+
     def test_multiple_operations_applied_in_order(self, users_db):
         cfgs = [
             CleansingConfig(
