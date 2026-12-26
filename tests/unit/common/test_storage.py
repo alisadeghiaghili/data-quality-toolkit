@@ -277,8 +277,9 @@ class TestSaveRunIsStrictAboutConstraints:
         self, store: RunStore, simple_result: PipelineResult
     ) -> None:
         """The row the CHECK refuses must surface, not disappear."""
+        result = self._result_with_bad_issue(simple_result)
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
-            store.save_run(self._result_with_bad_issue(simple_result))
+            store.save_run(result)
 
     def test_a_refused_save_persists_nothing(
         self, store: RunStore, simple_result: PipelineResult
@@ -290,8 +291,9 @@ class TestSaveRunIsStrictAboutConstraints:
         holding a run with no issues, when the run had issues, is the silent
         corruption NEW-Y exists to end.
         """
+        result = self._result_with_bad_issue(simple_result)
         with pytest.raises(sqlite3.IntegrityError):
-            store.save_run(self._result_with_bad_issue(simple_result))
+            store.save_run(result)
 
         assert store.load_runs() == []
         assert store.load_issues("run-001") == []
