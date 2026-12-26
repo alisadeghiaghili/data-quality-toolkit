@@ -66,8 +66,9 @@ class TestReadOnlyIsEnforcedOnEveryPath:
         missing = tmp_path / "absent_profiling.db"
         config = ConnectionConfig(id="t", dsn=f"sqlite:///{missing}")
 
+        profiler = SqlProfiler(config)
         with pytest.raises(sqlite3.OperationalError):
-            SqlProfiler(config).profile_tables([])
+            profiler.profile_tables([])
         assert not missing.exists()
 
     def test_connection_from_the_authority_rejects_writes_when_read_only(self, seeded_database):
@@ -76,7 +77,6 @@ class TestReadOnlyIsEnforcedOnEveryPath:
         try:
             with pytest.raises(sqlite3.OperationalError, match="readonly database"):
                 connection.execute("INSERT INTO t VALUES (2, 'y')")
-                connection.commit()
         finally:
             connection.close()
 
