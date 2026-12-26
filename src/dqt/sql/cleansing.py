@@ -1768,6 +1768,72 @@ def _reinsert_deleted_row(
     )
 
 
+def _entry_staleness_problem(cursor: Any, dialect: Dialect, entry: dict[str, Any]) -> str | None:
+    """Return one log entry's staleness problem, or None when it is untouched.
+
+    Split out of :func:`_assert_untouched_since_apply` so the two shapes of
+    staleness — a moved row that exists again, an edited value — are each
+    checked in their own place, and the walk over the entries stays a walk
+    (S3776). The SQL and the bind discipline are unchanged: this is the same
+    check, per entry.
+
+    Args:
+        cursor: Open DBAPI cursor, before any write has been issued.
+        dialect: Dialect supplying quoting and the bind placeholder.
+        entry: One plan log entry.
+
+    Returns:
+        The problem description, or None when the entry still matches the data.
+
+    Example:
+        problem = _entry_staleness_problem(cursor, dialect, entry)
+    """
+    table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
+    identity = _identity_from_row_key(entry["row_key"], dialect)
+    where = identity.where_clause(dialect)
+    binds = identity.bind_values(entry["row_key"])
+
+    if entry["operation"] in ("deduplicate", "quarantine"):
+        # A moved or deleted row that exists again would be inserted a
+        # second time by the undo — the same exposure, whichever operation
+        # emptied the row.
+        verb = "moved" if entry["operation"] == "quarantine" else "deleted"
+        cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
+        if cursor.fetchone() is not None:
+            return (
+                f"{entry['table_name']} row {entry['row_key']!r}: the plan "
+                f"{verb} this row and it exists again; reverting would "
+                "insert a second copy"
+            )
+        return None
+
+    column = dialect.quote_identifier(str(entry["column_name"]))
+    # One comparison, at most one bind, and the bind always sits next to
+    # the column so its type is inferable. The first version of this
+    # check bound the value twice — once for `= ?`, once for `? IS NULL`
+    # — and PostgreSQL refused the second position outright: the live
+    # CI failed the cleansing round trip with IndeterminateDatatype on
+    # $3, where SQLite and SQL Server do not care. A NULL planned value
+    # needs no parameter at all; the column-side IS NULL says it.
+    if entry["after_value"] is None:
+        cursor.execute(
+            f"SELECT 1 FROM {table} WHERE {where} AND {column} IS NULL",
+            binds,
+        )
+    else:
+        cursor.execute(
+            f"SELECT 1 FROM {table} WHERE {where} AND {column} = {dialect.parameter_placeholder}",
+            (*binds, entry["after_value"]),
+        )
+    if cursor.fetchone() is None:
+        return (
+            f"{entry['table_name']}.{entry['column_name']} row "
+            f"{entry['row_key']!r}: the value is no longer what the plan "
+            "wrote (it was edited, or the row is gone)"
+        )
+    return None
+
+
 def _assert_untouched_since_apply(
     cursor: Any,
     dialect: Dialect,
@@ -1813,50 +1879,9 @@ def _assert_untouched_since_apply(
     """
     problems: list[str] = []
     for entry in entries:
-        table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
-        identity = _identity_from_row_key(entry["row_key"], dialect)
-        where = identity.where_clause(dialect)
-        binds = identity.bind_values(entry["row_key"])
-
-        if entry["operation"] in ("deduplicate", "quarantine"):
-            # A moved or deleted row that exists again would be inserted a
-            # second time by the undo — the same exposure, whichever operation
-            # emptied the row.
-            verb = "moved" if entry["operation"] == "quarantine" else "deleted"
-            cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
-            if cursor.fetchone() is not None:
-                problems.append(
-                    f"{entry['table_name']} row {entry['row_key']!r}: the plan "
-                    f"{verb} this row and it exists again; reverting would "
-                    "insert a second copy"
-                )
-            continue
-
-        column = dialect.quote_identifier(str(entry["column_name"]))
-        # One comparison, at most one bind, and the bind always sits next to
-        # the column so its type is inferable. The first version of this
-        # check bound the value twice — once for `= ?`, once for `? IS NULL`
-        # — and PostgreSQL refused the second position outright: the live
-        # CI failed the cleansing round trip with IndeterminateDatatype on
-        # $3, where SQLite and SQL Server do not care. A NULL planned value
-        # needs no parameter at all; the column-side IS NULL says it.
-        if entry["after_value"] is None:
-            cursor.execute(
-                f"SELECT 1 FROM {table} WHERE {where} AND {column} IS NULL",
-                binds,
-            )
-        else:
-            cursor.execute(
-                f"SELECT 1 FROM {table} WHERE {where} "
-                f"AND {column} = {dialect.parameter_placeholder}",
-                (*binds, entry["after_value"]),
-            )
-        if cursor.fetchone() is None:
-            problems.append(
-                f"{entry['table_name']}.{entry['column_name']} row "
-                f"{entry['row_key']!r}: the value is no longer what the plan "
-                "wrote (it was edited, or the row is gone)"
-            )
+        problem = _entry_staleness_problem(cursor, dialect, entry)
+        if problem is not None:
+            problems.append(problem)
 
     if problems:
         shown = "; ".join(problems[:5])
