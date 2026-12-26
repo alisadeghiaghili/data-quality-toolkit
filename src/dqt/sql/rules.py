@@ -2742,6 +2742,480 @@ def _validate_sample_request(rule: RuleConfig, expression: str) -> None:
         )
 
 
+def _compile_not_null_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a NOT NULL check: count the column's NULL values.
+
+    Split out of :func:`_compile_check` so each column-level expression's
+    compile lives in one place (S3776). The fragment, the sample, and the
+    decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the condition's.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_not_null_check("run-1", rule, 0, table, "email", dialect, qc, et, ())
+    """
+    expressions, binds = _fragment_not_null(quoted_column)
+    # The sample's placeholder order mirrors the statement's: the derived
+    # table's filter binds come from the FROM clause, ahead of the condition's.
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, f"{quoted_column} IS NULL", filter_binds
+    )
+
+    def decode_not_null(values: Sequence[Any]) -> list[DQIssue]:
+        total, null_count = int(values[0]), int(values[1])
+        if null_count == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{null_count} NULL value(s) out of {total} total rows."
+            ),
+            evidence={"null_count": null_count, "total_rows": total},
+        )
+        return _apply_thresholds(
+            [issue],
+            count=null_count,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_not_null,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_unique_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a UNIQUE check: count the duplicate group's "extra" rows.
+
+    Split out of :func:`_compile_check` (S3776). The sample keeps every member
+    of a duplicate group whose rank is > 1, so the sampled rows match the
+    count; NULLs are excluded because the aggregate's COUNT(col) never saw
+    them. The fragment, window, sample, and decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_unique_check("run-1", rule, 0, table, "email", dialect, qc, et, ())
+    """
+    expressions, binds, used_approximation = _fragment_unique(
+        quoted_column,
+        dialect,
+        approximate=bool(rule.params.get("approximate", False)),
+    )
+
+    # The sample extraction (parity 1.6c). The count is the number of "extra"
+    # rows — COUNT(col) - COUNT(DISTINCT col). The window numbers each group's
+    # members and the outer read keeps rank > 1, so the sampled rows match the
+    # count in size. NULLs are excluded because the aggregate never saw them.
+    projected = [dialect.quote_identifier(c.column_name) for c in table.columns]
+    rank = dialect.quote_identifier("dqt_dup_rank")
+    window_alias = dialect.quote_identifier("dqt_duplicates")
+    ranked = (
+        f"(SELECT {', '.join(projected)}, "
+        f"ROW_NUMBER() OVER (PARTITION BY {quoted_column} "
+        f"ORDER BY {quoted_column}) AS {rank} "
+        f"FROM {effective_table} WHERE {quoted_column} IS NOT NULL) "
+        f"AS {window_alias}"
+    )
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        ranked,
+        f"{window_alias}.{rank} > 1",
+        filter_binds,
+        columns=projected,
+    )
+
+    def decode_unique(values: Sequence[Any]) -> list[DQIssue]:
+        total, duplicate_extra = int(values[0]), int(values[1] or 0)
+        if duplicate_extra == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{duplicate_extra} extra duplicate value(s) "
+                "(violates uniqueness)."
+            ),
+            evidence={
+                "duplicate_extra_rows": duplicate_extra,
+                "total_rows": total,
+                # Present whether or not the caller asked, so a reader never
+                # has to guess which kind of number this is.
+                "approximate": used_approximation,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=duplicate_extra,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_unique,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_range_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a RANGE check: count the values outside [min, max].
+
+    Split out of :func:`_compile_check` (S3776). The bounds are bound
+    parameters; the fragment, sample, and decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the range's.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_range_check("run-1", rule, 0, table, "age", dialect, qc, et, ())
+    """
+    min_val = rule.params.get("min")
+    max_val = rule.params.get("max")
+    expressions, binds = _fragment_range(quoted_column, dialect, min_val, max_val)
+    range_condition, range_binds = _range_condition(quoted_column, dialect, min_val, max_val)
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, range_condition, filter_binds + range_binds
+    )
+
+    def decode_range(values: Sequence[Any]) -> list[DQIssue]:
+        total, out_of_range = int(values[0]), int(values[1] or 0)
+        if out_of_range == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{out_of_range} value(s) outside range "
+                f"[{min_val}, {max_val}] out of {total} total rows."
+            ),
+            evidence={
+                "out_of_range_count": out_of_range,
+                "total_rows": total,
+                "min": min_val,
+                "max": max_val,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=out_of_range,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_range,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_regex_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+    connection_config: ConnectionConfig | None,
+) -> _CompiledCheck:
+    """Compile a REGEX check: count the values not matching the pattern.
+
+    Split out of :func:`_compile_check` (S3776). The dialect's own match
+    predicate is asked twice with the same inputs — the aggregate's CASE wraps
+    it, the sample's WHERE is it — so the two cannot drift. The fragment,
+    sample, and decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the pattern's.
+        connection_config: The DSN for capability-probing dialects.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Raises:
+        RuleEvaluationError: If ``params.pattern`` is missing or empty.
+
+    Example:
+        check = _compile_regex_check("run-1", rule, 0, table, "email", dialect, qc, et, (), cfg)
+    """
+    pattern = rule.params.get("pattern")
+    if not pattern:
+        raise RuleEvaluationError("regex rule requires params.pattern.")
+    expressions, binds = _fragment_regex(quoted_column, dialect, str(pattern), connection_config)
+    # The sample extraction (parity 1.6c): the dialect's own match predicate,
+    # asked of the dialect twice with the same inputs. The placeholder order
+    # mirrors the statement: the filtered derived table's binds come from the
+    # FROM clause, ahead of the predicate's.
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        effective_table,
+        dialect.regex_not_matching_predicate(quoted_column, str(pattern), connection_config),
+        filter_binds + (str(pattern),),
+    )
+
+    def decode_regex(values: Sequence[Any]) -> list[DQIssue]:
+        total, non_matching = int(values[0]), int(values[1] or 0)
+        if non_matching == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{non_matching} value(s) not matching pattern "
+                f"'{pattern}' out of {total} total rows."
+            ),
+            evidence={
+                "non_matching_count": non_matching,
+                "total_rows": total,
+                "pattern": pattern,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=non_matching,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_regex,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_reference_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a REFERENCE check: count the values absent from a reference set.
+
+    Split out of :func:`_compile_check` (S3776). The fragment is the rule
+    engine's own ``unmatched_count_fragment``, so the moved set is the counted
+    set by construction. A joined check pays its own scan (the join changes
+    which rows the other aggregates would see). The fragment, sample, and
+    decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
+
+    Returns:
+        The compiled check, with its sample and the join's FROM.
+
+    Example:
+        check = _compile_reference_check("run-1", rule, 0, table, "city", dialect, qt)
+    """
+    reference = reference_set_from_params(rule.params)
+    normalized = bool(rule.params.get("normalize_persian", False))
+    fragment = unmatched_count_fragment(
+        dialect,
+        table.schema_name,
+        table.table_name,
+        column_name,
+        reference,
+        normalize_persian=normalized,
+    )
+
+    def decode_reference(values: Sequence[Any]) -> list[DQIssue]:
+        checked_rows, unmatched = int(values[0]), int(values[1] or 0)
+        if unmatched == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{unmatched} value(s) absent from its reference set, "
+                f"out of {checked_rows} non-NULL value(s) checked."
+            ),
+            evidence={
+                "unmatched_count": unmatched,
+                "checked_rows": checked_rows,
+                # Present whether or not folding was asked for, so a reader
+                # never has to guess whether two spellings of one word were
+                # treated as one value.
+                "normalized": normalized,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            # REFERENCE's denominator is the non-NULL checked count, not the
+            # table's rows: NULLs are not checked, so they are not in the
+            # population a percent of means.
+            count=unmatched,
+            total_rows=checked_rows,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    # The sample extraction (parity 1.6c): the fragment carries the violation
+    # condition it was built with, so the sampled rows and the counted rows
+    # cannot drift apart. The projection is explicit because a table reference's
+    # join carries the reference value column, and ``*`` would smuggle it in.
+    sample_columns = [dialect.quote_identifier(c.column_name) for c in table.columns]
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        f"{qualified_table}{fragment.join_clause or ''}",
+        fragment.violation_condition,
+        fragment.binds,
+        columns=sample_columns,
+    )
+
+    # A joined check cannot share a query: the join changes which rows the
+    # other aggregates would see. It pays its own scan, and says so.
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        f"{qualified_table}{fragment.join_clause or ''}",
+        fragment.expressions,
+        fragment.binds,
+        decode_reference,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+    )
+
+
 def _compile_check(
     run_id: str,
     rule: RuleConfig,
@@ -2827,318 +3301,61 @@ def _compile_check(
     quoted_column = dialect.quote_identifier(column_name)
 
     if expression == _NOT_NULL_EXPRESSION:
-        expressions, binds = _fragment_not_null(quoted_column)
-        # The sample's placeholder order mirrors the statement's: the
-        # derived table's filter binds come from the FROM clause, ahead of
-        # the condition's own binds.
-        sample_statement, sample_binds = _maybe_sample(
-            rule, dialect, effective_table, f"{quoted_column} IS NULL", filter_binds
-        )
-
-        def decode_not_null(values: Sequence[Any]) -> list[DQIssue]:
-            total, null_count = int(values[0]), int(values[1])
-            if null_count == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{null_count} NULL value(s) out of {total} total rows."
-                ),
-                evidence={"null_count": null_count, "total_rows": total},
-            )
-            return _apply_thresholds(
-                [issue],
-                count=null_count,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
+        return _compile_not_null_check(
+            run_id,
+            rule,
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_not_null,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
         )
 
     if expression == "UNIQUE":
-        expressions, binds, used_approximation = _fragment_unique(
-            quoted_column,
-            dialect,
-            approximate=bool(rule.params.get("approximate", False)),
-        )
-
-        # The sample extraction (parity 1.6c). The count is the number of
-        # "extra" rows — COUNT(col) - COUNT(DISTINCT col), every duplicate
-        # group contributing its members minus one. The window below numbers
-        # each group's members and the outer read keeps rank > 1, so the
-        # sampled rows match the count in size: one arbitrary member of each
-        # group stays behind, and which one is not promised — no ordering is
-        # claimed anywhere in the sample contract. NULLs are excluded here
-        # because the aggregate's COUNT(col) never saw them either. With
-        # ``approximate`` the count is an estimate; the sample is always
-        # real rows — the evidence carries ``approximate`` for the count's
-        # kind.
-        projected = [dialect.quote_identifier(c.column_name) for c in table.columns]
-        rank = dialect.quote_identifier("dqt_dup_rank")
-        window_alias = dialect.quote_identifier("dqt_duplicates")
-        ranked = (
-            f"(SELECT {', '.join(projected)}, "
-            f"ROW_NUMBER() OVER (PARTITION BY {quoted_column} "
-            f"ORDER BY {quoted_column}) AS {rank} "
-            f"FROM {effective_table} WHERE {quoted_column} IS NOT NULL) "
-            f"AS {window_alias}"
-        )
-        sample_statement, sample_binds = _maybe_sample(
+        return _compile_unique_check(
+            run_id,
             rule,
-            dialect,
-            ranked,
-            f"{window_alias}.{rank} > 1",
-            filter_binds,
-            columns=projected,
-        )
-
-        def decode_unique(values: Sequence[Any]) -> list[DQIssue]:
-            total, duplicate_extra = int(values[0]), int(values[1] or 0)
-            if duplicate_extra == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{duplicate_extra} extra duplicate value(s) "
-                    "(violates uniqueness)."
-                ),
-                evidence={
-                    "duplicate_extra_rows": duplicate_extra,
-                    "total_rows": total,
-                    # Present whether or not the caller asked, so a reader
-                    # never has to guess which kind of number this is.
-                    "approximate": used_approximation,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=duplicate_extra,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_unique,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
         )
 
     if expression == "RANGE":
-        min_val = rule.params.get("min")
-        max_val = rule.params.get("max")
-        expressions, binds = _fragment_range(quoted_column, dialect, min_val, max_val)
-        range_condition, range_binds = _range_condition(quoted_column, dialect, min_val, max_val)
-        sample_statement, sample_binds = _maybe_sample(
-            rule, dialect, effective_table, range_condition, filter_binds + range_binds
-        )
-
-        def decode_range(values: Sequence[Any]) -> list[DQIssue]:
-            total, out_of_range = int(values[0]), int(values[1] or 0)
-            if out_of_range == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{out_of_range} value(s) outside range "
-                    f"[{min_val}, {max_val}] out of {total} total rows."
-                ),
-                evidence={
-                    "out_of_range_count": out_of_range,
-                    "total_rows": total,
-                    "min": min_val,
-                    "max": max_val,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=out_of_range,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
+        return _compile_range_check(
+            run_id,
+            rule,
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_range,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
         )
 
     if expression == "REGEX":
-        pattern = rule.params.get("pattern")
-        if not pattern:
-            raise RuleEvaluationError("regex rule requires params.pattern.")
-        expressions, binds = _fragment_regex(
-            quoted_column, dialect, str(pattern), connection_config
-        )
-        # The sample extraction (parity 1.6c): the dialect's own match
-        # predicate, asked of the dialect twice with the same inputs — the
-        # aggregate's CASE wraps it, the sample's WHERE is it. Same pure
-        # function, same arguments, so the two cannot drift; whether a NULL
-        # reaches the operator stays the dialect's business on both sides.
-        # The placeholder order mirrors the statement: the filtered derived
-        # table's binds come from the FROM clause, ahead of the predicate's.
-        sample_statement, sample_binds = _maybe_sample(
+        return _compile_regex_check(
+            run_id,
             rule,
-            dialect,
-            effective_table,
-            dialect.regex_not_matching_predicate(quoted_column, str(pattern), connection_config),
-            filter_binds + (str(pattern),),
-        )
-
-        def decode_regex(values: Sequence[Any]) -> list[DQIssue]:
-            total, non_matching = int(values[0]), int(values[1] or 0)
-            if non_matching == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{non_matching} value(s) not matching pattern "
-                    f"'{pattern}' out of {total} total rows."
-                ),
-                evidence={
-                    "non_matching_count": non_matching,
-                    "total_rows": total,
-                    "pattern": pattern,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=non_matching,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_regex,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
+            connection_config,
         )
 
     if expression == "REFERENCE":
-        reference = reference_set_from_params(rule.params)
-        normalized = bool(rule.params.get("normalize_persian", False))
-        fragment = unmatched_count_fragment(
-            dialect,
-            table.schema_name,
-            table.table_name,
-            column_name,
-            reference,
-            normalize_persian=normalized,
-        )
-
-        def decode_reference(values: Sequence[Any]) -> list[DQIssue]:
-            checked_rows, unmatched = int(values[0]), int(values[1] or 0)
-            if unmatched == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{unmatched} value(s) absent from its reference set, "
-                    f"out of {checked_rows} non-NULL value(s) checked."
-                ),
-                evidence={
-                    "unmatched_count": unmatched,
-                    "checked_rows": checked_rows,
-                    # Present whether or not folding was asked for, so a
-                    # reader never has to guess whether two spellings of
-                    # one word were treated as one value.
-                    "normalized": normalized,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                # REFERENCE's denominator is the non-NULL checked count, not
-                # the table's rows: NULLs are not checked, so they are not in
-                # the population a percent of means.
-                count=unmatched,
-                total_rows=checked_rows,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        # The sample extraction (parity 1.6c): the fragment carries the
-        # violation condition it was built with, so the sampled rows and the
-        # counted rows cannot drift apart — the 1.6b lesson applied to the
-        # joined shape. The projection is explicit because a table
-        # reference's join carries the reference value column, and ``*``
-        # would smuggle it into the evidence as if it were data.
-        sample_columns = [dialect.quote_identifier(c.column_name) for c in table.columns]
-        sample_statement, sample_binds = _maybe_sample(
-            rule,
-            dialect,
-            f"{qualified_table}{fragment.join_clause or ''}",
-            fragment.violation_condition,
-            fragment.binds,
-            columns=sample_columns,
-        )
-
-        # A joined check cannot share a query: the join changes which rows the
-        # other aggregates would see. It pays its own scan, and says so.
-        return _CompiledCheck(
-            rule_index,
-            table,
-            column_name,
-            f"{qualified_table}{fragment.join_clause or ''}",
-            fragment.expressions,
-            fragment.binds,
-            decode_reference,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
+        return _compile_reference_check(
+            run_id, rule, rule_index, table, column_name, dialect, qualified_table
         )
 
     def decode_unknown(_: Sequence[Any]) -> list[DQIssue]:
