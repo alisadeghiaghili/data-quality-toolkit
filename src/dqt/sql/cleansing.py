@@ -331,6 +331,39 @@ def _read_row_key(row: dict[str, Any], identity: RowIdentity) -> dict[str, Any]:
     return {name: row[name] for name in identity.key_names()}
 
 
+def _apply_standardization(value: str, trim: bool, normalize_spaces: bool, case: str | None) -> str:
+    """Apply the standardization operations to one value, in order.
+
+    Split out of :func:`_standardize` so the transformation chain — trim,
+    collapse spaces, case — lives in one place and the row loop stays a row
+    loop (S3776). The operations apply in the documented order; each is
+    independent, and together they are idempotent on the result.
+
+    Args:
+        value: The original string value.
+        trim: Strip leading and trailing whitespace.
+        normalize_spaces: Collapse runs of spaces into one.
+        case: ``"upper"``, ``"lower"``, ``"title"``, or None.
+
+    Returns:
+        The standardized value.
+
+    Example:
+        _apply_standardization("  A  B ", True, False, "lower") == "a b"
+    """
+    if trim:
+        value = value.strip()
+    if normalize_spaces:
+        value = re.sub(r" +", " ", value)
+    if case == "upper":
+        value = value.upper()
+    elif case == "lower":
+        value = value.lower()
+    elif case == "title":
+        value = value.title()
+    return value
+
+
 def _standardize(
     cursor: Any,
     run_id: str,
@@ -400,18 +433,7 @@ def _standardize(
     for page in pages:
         for row in page:
             original: str = str(row[column_name])
-            value = original
-
-            if trim:
-                value = value.strip()
-            if normalize_spaces:
-                value = re.sub(r" +", " ", value)
-            if case == "upper":
-                value = value.upper()
-            elif case == "lower":
-                value = value.lower()
-            elif case == "title":
-                value = value.title()
+            value = _apply_standardization(original, trim, normalize_spaces, case)
 
             if value != original:
                 if not dry_run:
