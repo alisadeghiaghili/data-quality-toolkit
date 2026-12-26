@@ -384,26 +384,57 @@ def _audit_function(
             out.append(v("missing-returns", "a property must document what it returns"))
         return out
 
-    params = _params_of(node)
-    if params:
-        if not _has(doc, "params", cfg.style):
-            out.append(v("missing-params", f"documents none of: {', '.join(params)}"))
-        else:
-            undocumented = [p for p in params if not re.search(rf"^\s*[*]{{0,2}}{re.escape(p)}\s*[:(]", doc, re.M)]
-            if undocumented:
-                out.append(v("undocumented-param", f"not described: {', '.join(undocumented)}"))
+    out += [v(rule, detail) for rule, detail in _param_section_gaps(node, doc, cfg)]
 
     if _returns_something(node) and not _has(doc, "returns", cfg.style):
         out.append(v("missing-returns", "annotated to return a value but has no Returns section"))
 
     raised = _raised_types(node)
     if raised and not _has(doc, "raises", cfg.style):
-        out.append(v("missing-raises", f"raises {', '.join(sorted(raised))} but has no Raises section"))
+        out.append(
+            v("missing-raises", f"raises {', '.join(sorted(raised))} but has no Raises section")
+        )
 
     if cfg.require_example and kind != "method" and not _has(doc, "example", cfg.style):
         out.append(v("missing-example", "public function requires a runnable Example"))
 
     return out
+
+
+def _param_section_gaps(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, doc: str, cfg: AuditConfig
+) -> list[tuple[str, str]]:
+    """Return the ``(rule, detail)`` pair for a function's Params-section gap.
+
+    Extracted from :func:`_audit_function` to keep its cognitive complexity
+    within bounds (S3776). A function that takes parameters must document them.
+
+    Parameters
+    ----------
+    node : ast.FunctionDef or ast.AsyncFunctionDef
+        The function whose parameters are checked.
+    doc : str
+        Its docstring; the caller has already handled the missing-docstring case.
+    cfg : AuditConfig
+        Repository configuration.
+
+    Returns
+    -------
+    list[tuple[str, str]]
+        Zero or one ``(rule, detail)`` pair, empty when the function has no
+        parameters or its Params section is complete.
+    """
+    params = _params_of(node)
+    if not params:
+        return []
+    if not _has(doc, "params", cfg.style):
+        return [("missing-params", f"documents none of: {', '.join(params)}")]
+    undocumented = [
+        p for p in params if not re.search(rf"^\s*[*]{{0,2}}{re.escape(p)}\s*[:(]", doc, re.M)
+    ]
+    if undocumented:
+        return [("undocumented-param", f"not described: {', '.join(undocumented)}")]
+    return []
 
 
 def audit(cfg: AuditConfig) -> list[Violation]:
@@ -441,43 +472,111 @@ def audit(cfg: AuditConfig) -> list[Violation]:
 
     violations: list[Violation] = []
     for f in sorted(base.rglob("*.py")):
-        rel = str(f.relative_to(cfg.root))
-        if any(f.match(pat) for pat in cfg.exclude):
-            continue
-        try:
-            tree = ast.parse(f.read_text(encoding="utf-8"))
-        except SyntaxError as exc:  # pragma: no cover - malformed source
-            violations.append(Violation(rel, exc.lineno or 1, f.stem, "module", "syntax-error", str(exc)))
-            continue
-        except UnicodeDecodeError as exc:  # pragma: no cover - non-UTF-8 source
-            # Surfaced as a violation rather than crashing the gate: a file that
-            # cannot be read cannot be audited, and silently skipping it would
-            # be exactly the false all-clear ENGINEERING-STANDARDS.md §1.6 forbids.
-            violations.append(Violation(rel, 1, f.stem, "module", "undecodable-source", str(exc)))
-            continue
-
-        if not ast.get_docstring(tree) and f.name != "__init__.py":
-            violations.append(Violation(rel, 1, f.stem, "module", "missing-docstring", "module has no docstring"))
-
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_public(node.name):
-                violations += _audit_function(node, rel, node.name, "function", cfg)
-            elif isinstance(node, ast.ClassDef) and _is_public(node.name):
-                cdoc = ast.get_docstring(node)
-                if not cdoc:
-                    violations.append(
-                        Violation(rel, node.lineno, node.name, "class", "missing-docstring", "no docstring")
-                    )
-                elif cfg.require_example and not _has(cdoc, "example", cfg.style):
-                    violations.append(
-                        Violation(rel, node.lineno, node.name, "class", "missing-example", "public class requires an Example")
-                    )
-                for sub in node.body:
-                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_public(sub.name):
-                        kind = "property" if _is_property(sub) else "method"
-                        violations += _audit_function(sub, rel, f"{node.name}.{sub.name}", kind, cfg)
-
+        violations += _audit_file(f, cfg)
     return sorted(violations, key=lambda x: (x.path, x.line))
+
+
+def _audit_file(f: pathlib.Path, cfg: AuditConfig) -> list[Violation]:
+    """Parse one source file and audit its module docstring and public symbols.
+
+    Parameters
+    ----------
+    f : pathlib.Path
+        The file to audit.
+    cfg : AuditConfig
+        Repository configuration.
+
+    Returns
+    -------
+    list[Violation]
+        Violations for this file, in source order. Empty when excluded.
+    """
+    rel = str(f.relative_to(cfg.root))
+    if any(f.match(pat) for pat in cfg.exclude):
+        return []
+    try:
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+    except SyntaxError as exc:  # pragma: no cover - malformed source
+        return [Violation(rel, exc.lineno or 1, f.stem, "module", "syntax-error", str(exc))]
+    except UnicodeDecodeError as exc:  # pragma: no cover - non-UTF-8 source
+        # Surfaced as a violation rather than crashing the gate: a file that
+        # cannot be read cannot be audited, and silently skipping it would
+        # be exactly the false all-clear ENGINEERING-STANDARDS.md §1.6 forbids.
+        return [Violation(rel, 1, f.stem, "module", "undecodable-source", str(exc))]
+
+    violations: list[Violation] = []
+    if not ast.get_docstring(tree) and f.name != "__init__.py":
+        violations.append(
+            Violation(rel, 1, f.stem, "module", "missing-docstring", "module has no docstring")
+        )
+    for node in tree.body:
+        violations += _audit_top_level_node(node, rel, cfg)
+    return violations
+
+
+def _audit_top_level_node(node: ast.stmt, rel: str, cfg: AuditConfig) -> list[Violation]:
+    """Audit one top-level statement: a public function or class, else nothing.
+
+    Parameters
+    ----------
+    node : ast.stmt
+        A statement from a module body.
+    rel : str
+        Repo-relative file path, used in the report.
+    cfg : AuditConfig
+        Repository configuration.
+
+    Returns
+    -------
+    list[Violation]
+        Violations for this symbol; empty when it is not a public function/class.
+    """
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_public(node.name):
+        return _audit_function(node, rel, node.name, "function", cfg)
+    if isinstance(node, ast.ClassDef) and _is_public(node.name):
+        return _audit_class(node, rel, cfg)
+    return []
+
+
+def _audit_class(node: ast.ClassDef, rel: str, cfg: AuditConfig) -> list[Violation]:
+    """Audit a public class: its docstring, Example requirement, and methods.
+
+    Parameters
+    ----------
+    node : ast.ClassDef
+        The class definition to audit.
+    rel : str
+        Repo-relative file path, used in the report.
+    cfg : AuditConfig
+        Repository configuration.
+
+    Returns
+    -------
+    list[Violation]
+        Violations for the class and its public methods, in source order.
+    """
+    violations: list[Violation] = []
+    cdoc = ast.get_docstring(node)
+    if not cdoc:
+        violations.append(
+            Violation(rel, node.lineno, node.name, "class", "missing-docstring", "no docstring")
+        )
+    elif cfg.require_example and not _has(cdoc, "example", cfg.style):
+        violations.append(
+            Violation(
+                rel,
+                node.lineno,
+                node.name,
+                "class",
+                "missing-example",
+                "public class requires an Example",
+            )
+        )
+    for sub in node.body:
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_public(sub.name):
+            kind = "property" if _is_property(sub) else "method"
+            violations += _audit_function(sub, rel, f"{node.name}.{sub.name}", kind, cfg)
+    return violations
 
 
 # --------------------------------------------------------------------------
@@ -530,7 +629,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     p.add_argument("--style", choices=["google", "numpy"], default="numpy")
     p.add_argument("--require-example", action="store_true", default=False)
     p.add_argument("--baseline", default=None, help="JSON file of accepted existing violations.")
-    p.add_argument("--write-baseline", action="store_true", help="Rewrite the baseline from current state.")
+    p.add_argument(
+        "--write-baseline", action="store_true", help="Rewrite the baseline from current state."
+    )
     p.add_argument("--summary-only", action="store_true")
     args = p.parse_args(list(argv) if argv is not None else None)
 
@@ -544,11 +645,13 @@ def main(argv: Iterable[str] | None = None) -> int:
         found = audit(cfg)
     except SystemExit as exc:
         print(exc, file=sys.stderr)
-        return 2
+        raise SystemExit(2) from exc
 
     baseline_path = pathlib.Path(args.baseline) if args.baseline else None
     if args.write_baseline and baseline_path:
-        baseline_path.write_text(json.dumps(sorted(v.key() for v in found), indent=2), encoding="utf-8")
+        baseline_path.write_text(
+            json.dumps(sorted(v.key() for v in found), indent=2), encoding="utf-8"
+        )
         print(f"doc_audit: baseline written with {len(found)} entries -> {baseline_path}")
         return 0
 
@@ -559,7 +662,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     for v in found:
         by_rule[v.rule] = by_rule.get(v.rule, 0) + 1
 
-    print(f"doc_audit: {len(found)} violation(s) total, {len(new)} new (baseline accepts {len(accepted)})")
+    print(
+        f"doc_audit: {len(found)} violation(s) total, {len(new)} new (baseline accepts {len(accepted)})"
+    )
     for rule, n in sorted(by_rule.items(), key=lambda kv: -kv[1]):
         print(f"  {n:5}  {rule}")
     if new and not args.summary_only:

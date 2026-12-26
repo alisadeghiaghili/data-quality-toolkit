@@ -256,34 +256,60 @@ def _conflicting_range_findings(active: Sequence[RuleConfig]) -> list[SemanticFi
         if first_interval is None or first.filter is not None:
             continue
         for second in ranges[i + 1 :]:
-            # Both are RANGE, so the normalized keys differ only in their
-            # scope: equality of the full key is equality of the scope.
-            if _normalized_scope_key(first) != _normalized_scope_key(second):
-                continue
-            if second.filter is not None:
-                continue
-            second_interval = _bounds(second)
-            if second_interval is None:
-                continue
-            low = max(first_interval[0], second_interval[0])
-            high = min(first_interval[1], second_interval[1])
-            if low > high:
-                scope = first.scope
-                where = scope.column_pattern or scope.table_pattern or "the table"
-                findings.append(
-                    SemanticFinding(
-                        kind="conflicting_range",
-                        message=(
-                            f"Rules {first.name!r} and {second.name!r} cannot both "
-                            f"pass: their ranges on '{where}' do not overlap, so "
-                            "every row fails at least one of them. Merge them into "
-                            "one range, or check a set of allowed values "
-                            "(REFERENCE) instead."
-                        ),
-                        rule_names=(first.name, second.name),
-                    )
-                )
+            finding = _conflicting_range_pair(first, second, first_interval)
+            if finding is not None:
+                findings.append(finding)
     return findings
+
+
+def _conflicting_range_pair(
+    first: RuleConfig, second: RuleConfig, first_interval: tuple[float, float]
+) -> SemanticFinding | None:
+    """Return the conflicting-range finding for one rule pair, or ``None``.
+
+    Extracted from :func:`_conflicting_range_findings` to keep that function's
+    cognitive complexity within bounds (S3776). Both rules are RANGE, so their
+    normalized keys differ only in scope: equal keys mean equal scope. Two
+    same-scope RANGE rules conflict when their intervals do not overlap --
+    every row then fails at least one of them. A filtered rule is skipped,
+    because its filter changes the population the overlap question is about.
+
+    Args:
+        first: The outer rule of the pair, already known to be unfiltered.
+        second: The inner rule of the pair.
+        first_interval: ``first``'s resolved bounds, computed once by the caller.
+
+    Returns:
+        The :class:`SemanticFinding` when the pair's ranges cannot both pass,
+        otherwise ``None``.
+
+    Example:
+        finding = _conflicting_range_pair(first, second, first_interval)
+    """
+    if _normalized_scope_key(first) != _normalized_scope_key(second):
+        return None
+    if second.filter is not None:
+        return None
+    second_interval = _bounds(second)
+    if second_interval is None:
+        return None
+    low = max(first_interval[0], second_interval[0])
+    high = min(first_interval[1], second_interval[1])
+    if low > high:
+        scope = first.scope
+        where = scope.column_pattern or scope.table_pattern or "the table"
+        return SemanticFinding(
+            kind="conflicting_range",
+            message=(
+                f"Rules {first.name!r} and {second.name!r} cannot both "
+                f"pass: their ranges on '{where}' do not overlap, so "
+                "every row fails at least one of them. Merge them into "
+                "one range, or check a set of allowed values "
+                "(REFERENCE) instead."
+            ),
+            rule_names=(first.name, second.name),
+        )
+    return None
 
 
 def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
