@@ -1994,6 +1994,200 @@ def _date_gap_walk(
     return business, excluded
 
 
+def _parse_date_gap_exclusions(rule: RuleConfig) -> tuple[bool, set[date]]:
+    """Read and validate DATE_GAP's exclusion params.
+
+    Split out of :func:`_compile_date_gap` so the param discipline lives in
+    one place and the compiler reads as the check it is (S3776).
+    ``exclude_weekends`` must be a boolean; ``exclude_dates`` must be a
+    bounded list of strict ISO-8601 days, ASCII digits — a Persian-digit
+    date is refused by name, not misread.
+
+    Args:
+        rule: The rule to compile.
+
+    Returns:
+        The exclude-weekends flag and the parsed holiday set.
+
+    Raises:
+        RuleEvaluationError: If either param is malformed.
+
+    Example:
+        weekends, holidays = _parse_date_gap_exclusions(rule)
+    """
+    raw_weekends = rule.params.get("exclude_weekends", False)
+    if not isinstance(raw_weekends, bool):
+        raise RuleEvaluationError(
+            f"DATE_GAP params.exclude_weekends must be a boolean (got {raw_weekends!r})."
+        )
+
+    exclude_dates: set[date] = set()
+    raw_dates = rule.params.get("exclude_dates")
+    if raw_dates is not None:
+        if not isinstance(raw_dates, list | tuple) or len(raw_dates) > _DATE_GAP_MAX_EXCLUDE_DATES:
+            raise RuleEvaluationError(
+                f"DATE_GAP params.exclude_dates must be a list of at most "
+                f"{_DATE_GAP_MAX_EXCLUDE_DATES} ISO-8601 dates (got {raw_dates!r})."
+            )
+        for item in raw_dates:
+            holiday = _parse_iso_day(item)
+            if holiday is None:
+                raise RuleEvaluationError(
+                    f"DATE_GAP params.exclude_dates: {item!r} is not an ISO-8601 "
+                    "date (YYYY-MM-DD, ASCII digits, Gregorian calendar)."
+                )
+            exclude_dates.add(holiday)
+    return raw_weekends, exclude_dates
+
+
+def _date_gap_verdict(
+    rows: Sequence[Any],
+    run_id: str,
+    rule: RuleConfig,
+    table: DiscoveredTable,
+    column: str,
+    exclude_weekends: bool,
+    exclude_dates: set[date],
+) -> list[DQIssue]:
+    """Compute the DATE_GAP issues from the fetched distinct days.
+
+    Split out of :func:`_compile_date_gap` so the compiler reads as the check
+    it is and the day-walk verdict lives in one place (S3776). The guards
+    (empty, over-cap, non-date, span-cap) and the missing-day computation are
+    the settled parity-1.3b semantics, unchanged.
+
+    Args:
+        rows: The distinct non-NULL day values, as fetched.
+        run_id: The current run.
+        rule: The rule being compiled.
+        table: The target table.
+        column: The target column.
+        exclude_weekends: Drop Saturday and Sunday from the business-day count.
+        exclude_dates: Named holidays to drop.
+
+    Returns:
+        The issues: empty when coverage is complete, one per guard or the
+        missing-day finding.
+
+    Example:
+        issues = _date_gap_verdict(rows, "run-1", rule, table, "day", True, set())
+    """
+    if not rows:
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"DATE_GAP: '{table.table_name}.{column}' has no date values "
+                    "(empty table or all NULL) -- coverage cannot be judged."
+                ),
+                evidence={"column": column},
+            )
+        ]
+    if len(rows) > _DATE_GAP_MAX_SPAN_DAYS:
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"DATE_GAP: '{table.table_name}.{column}' holds more distinct "
+                    f"dates than the bounded-walk cap of "
+                    f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
+                    "grinding an unbounded span."
+                ),
+                evidence={"column": column},
+                severity="error",
+            )
+        ]
+    parsed: list[date] = []
+    for row in rows:
+        day = _parse_date_gap_value(row[0])
+        if day is None:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"DATE_GAP: '{table.table_name}.{column}' holds "
+                        f"{row[0]!r}, which is not a date on this dialect; "
+                        "coverage cannot be judged."
+                    ),
+                    evidence={"column": column},
+                    severity="error",
+                )
+            ]
+        parsed.append(day)
+    first, last = min(parsed), max(parsed)
+    span_days = (last - first).days + 1
+    if span_days > _DATE_GAP_MAX_SPAN_DAYS:
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"DATE_GAP: '{table.table_name}.{column}' spans "
+                    f"{span_days} days ({first.isoformat()} .. "
+                    f"{last.isoformat()}), beyond the bounded-walk cap of "
+                    f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
+                    "walking an unbounded span."
+                ),
+                evidence={"column": column, "span_days": span_days},
+                severity="error",
+            )
+        ]
+    present = set(parsed)
+    business, excluded = _date_gap_walk(first, last, exclude_weekends, exclude_dates)
+    missing = [entry for entry in business if entry not in present]
+    if not missing:
+        return []
+    preview = [entry.isoformat() for entry in missing[:_DATE_GAP_PREVIEW_LIMIT]]
+    shown = ", ".join(preview)
+    if len(missing) > len(preview):
+        shown += f", +{len(missing) - len(preview)} more"
+    issue = _issue(
+        run_id,
+        rule,
+        table,
+        column,
+        message=(
+            f"DATE_GAP: {len(missing)} business day(s) missing from "
+            f"'{table.table_name}.{column}' coverage between "
+            f"{first.isoformat()} and {last.isoformat()} (span {span_days} days, "
+            f"{len(present)} present, {excluded} excluded). Earliest missing: "
+            f"{shown}."
+        ),
+        evidence={
+            "column": column,
+            "span_start": first.isoformat(),
+            "span_end": last.isoformat(),
+            "span_days": span_days,
+            "present_days": len(present),
+            "excluded_days": excluded,
+            "missing_business_days": len(missing),
+            "missing_preview": preview,
+        },
+    )
+    return _apply_thresholds(
+        [issue],
+        count=len(missing),
+        # The denominator is the business days in the span: the one
+        # table-level count expression that has one, so percent bounds
+        # were never refused for this expression. Zero business days
+        # means zero missing days, which returned before this call.
+        total_rows=len(business),
+        thresholds=rule.thresholds,
+        base_severity=rule.severity,
+    )
+
+
 def _compile_date_gap(
     run_id: str,
     rule: RuleConfig,
@@ -2045,28 +2239,7 @@ def _compile_date_gap(
         )
     column = columns[0]
 
-    raw_weekends = rule.params.get("exclude_weekends", False)
-    if not isinstance(raw_weekends, bool):
-        raise RuleEvaluationError(
-            f"DATE_GAP params.exclude_weekends must be a boolean (got {raw_weekends!r})."
-        )
-
-    exclude_dates: set[date] = set()
-    raw_dates = rule.params.get("exclude_dates")
-    if raw_dates is not None:
-        if not isinstance(raw_dates, list | tuple) or len(raw_dates) > _DATE_GAP_MAX_EXCLUDE_DATES:
-            raise RuleEvaluationError(
-                f"DATE_GAP params.exclude_dates must be a list of at most "
-                f"{_DATE_GAP_MAX_EXCLUDE_DATES} ISO-8601 dates (got {raw_dates!r})."
-            )
-        for item in raw_dates:
-            holiday = _parse_iso_day(item)
-            if holiday is None:
-                raise RuleEvaluationError(
-                    f"DATE_GAP params.exclude_dates: {item!r} is not an ISO-8601 "
-                    "date (YYYY-MM-DD, ASCII digits, Gregorian calendar)."
-                )
-            exclude_dates.add(holiday)
+    raw_weekends, exclude_dates = _parse_date_gap_exclusions(rule)
 
     data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
     if not dialect.supports_date_gap(data_type):
@@ -2088,120 +2261,7 @@ def _compile_date_gap(
     )
 
     def verdict(rows: Sequence[Any]) -> list[DQIssue]:
-        if not rows:
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"DATE_GAP: '{table.table_name}.{column}' has no date values "
-                        "(empty table or all NULL) -- coverage cannot be judged."
-                    ),
-                    evidence={"column": column},
-                )
-            ]
-        if len(rows) > _DATE_GAP_MAX_SPAN_DAYS:
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"DATE_GAP: '{table.table_name}.{column}' holds more distinct "
-                        f"dates than the bounded-walk cap of "
-                        f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
-                        "grinding an unbounded span."
-                    ),
-                    evidence={"column": column},
-                    severity="error",
-                )
-            ]
-        parsed: list[date] = []
-        for row in rows:
-            day = _parse_date_gap_value(row[0])
-            if day is None:
-                return [
-                    _issue(
-                        run_id,
-                        rule,
-                        table,
-                        column,
-                        message=(
-                            f"DATE_GAP: '{table.table_name}.{column}' holds "
-                            f"{row[0]!r}, which is not a date on this dialect; "
-                            "coverage cannot be judged."
-                        ),
-                        evidence={"column": column},
-                        severity="error",
-                    )
-                ]
-            parsed.append(day)
-        first, last = min(parsed), max(parsed)
-        span_days = (last - first).days + 1
-        if span_days > _DATE_GAP_MAX_SPAN_DAYS:
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"DATE_GAP: '{table.table_name}.{column}' spans "
-                        f"{span_days} days ({first.isoformat()} .. "
-                        f"{last.isoformat()}), beyond the bounded-walk cap of "
-                        f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
-                        "walking an unbounded span."
-                    ),
-                    evidence={"column": column, "span_days": span_days},
-                    severity="error",
-                )
-            ]
-        present = set(parsed)
-        business, excluded = _date_gap_walk(first, last, raw_weekends, exclude_dates)
-        missing = [entry for entry in business if entry not in present]
-        if not missing:
-            return []
-        preview = [entry.isoformat() for entry in missing[:_DATE_GAP_PREVIEW_LIMIT]]
-        shown = ", ".join(preview)
-        if len(missing) > len(preview):
-            shown += f", +{len(missing) - len(preview)} more"
-        issue = _issue(
-            run_id,
-            rule,
-            table,
-            column,
-            message=(
-                f"DATE_GAP: {len(missing)} business day(s) missing from "
-                f"'{table.table_name}.{column}' coverage between "
-                f"{first.isoformat()} and {last.isoformat()} (span {span_days} days, "
-                f"{len(present)} present, {excluded} excluded). Earliest missing: "
-                f"{shown}."
-            ),
-            evidence={
-                "column": column,
-                "span_start": first.isoformat(),
-                "span_end": last.isoformat(),
-                "span_days": span_days,
-                "present_days": len(present),
-                "excluded_days": excluded,
-                "missing_business_days": len(missing),
-                "missing_preview": preview,
-            },
-        )
-        return _apply_thresholds(
-            [issue],
-            count=len(missing),
-            # The denominator is the business days in the span: the one
-            # table-level count expression that has one, so percent bounds
-            # were never refused for this expression. Zero business days
-            # means zero missing days, which returned before this call.
-            total_rows=len(business),
-            thresholds=rule.thresholds,
-            base_severity=rule.severity,
-        )
+        return _date_gap_verdict(rows, run_id, rule, table, column, raw_weekends, exclude_dates)
 
     return _CompiledCheck(
         rule_index,
