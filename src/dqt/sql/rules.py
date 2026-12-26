@@ -2660,6 +2660,88 @@ def _fragment_conditional_not_null(
     )
 
 
+def _filter_derived_table(
+    rule: RuleConfig,
+    expression: str,
+    qualified_table: str,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build the filtered derived table a row filter runs the aggregates in.
+
+    Split out of :func:`_compile_check` so the filter discipline — refuse a
+    filter on an expression whose shape cannot carry one, before the
+    table-level dispatch misroutes it — lives in one place (S3776).
+
+    Args:
+        rule: The rule to compile.
+        expression: The normalised expression keyword.
+        qualified_table: The pre-qualified target table.
+        table: The target table.
+        dialect: Resolved dialect.
+
+    Returns:
+        The effective FROM (the derived table, or the plain table when there
+        is no filter) and the filter's binds.
+
+    Raises:
+        RuleEvaluationError: If the expression does not take a filter in v1.
+
+    Example:
+        effective, binds = _filter_derived_table(rule, "NOT NULL", qt, table, dialect)
+    """
+    if rule.filter is None:
+        return qualified_table, ()
+    if expression not in _FILTERABLE_EXPRESSIONS:
+        raise RuleEvaluationError(
+            f"{expression} does not take a filter in v1: the filter runs a "
+            "rule's aggregates inside a filtered derived table, and this "
+            "expression's shape does not carry one (the table-level shapes "
+            "need per-fragment integration; REFERENCE compares through "
+            "qualified references a derived table does not carry). Supported "
+            "with a filter in v1: NOT NULL, UNIQUE, RANGE, REGEX."
+        )
+    predicate, filter_binds = _filter_predicate(rule.filter, table, dialect)
+    alias = dialect.quote_identifier("dqt_filtered")
+    return f"(SELECT * FROM {qualified_table} WHERE {predicate}) AS {alias}", filter_binds
+
+
+def _validate_sample_request(rule: RuleConfig, expression: str) -> None:
+    """Validate params.sample_rows before the dispatch, by name.
+
+    Split out of :func:`_compile_check` (S3776). ``sample_rows`` must be a
+    boolean when given, and only the expressions whose violating rows are a
+    single portable WHERE clause carry one; a table-level expression asking
+    for samples is refused by name rather than misrouted.
+
+    Args:
+        rule: The rule to compile.
+        expression: The normalised expression keyword.
+
+    Raises:
+        RuleEvaluationError: If ``sample_rows`` is not a boolean, or the
+            expression does not support samples.
+
+    Example:
+        _validate_sample_request(rule, "NOT NULL")
+    """
+    wants_samples = rule.params.get("sample_rows")
+    if wants_samples is None:
+        return
+    if not isinstance(wants_samples, bool):
+        raise RuleEvaluationError(
+            "params.sample_rows must be a boolean when given: the rule file "
+            f"says true or it says nothing (got {wants_samples!r})."
+        )
+    if wants_samples and expression not in _SAMPLEABLE_EXPRESSIONS:
+        raise RuleEvaluationError(
+            f"{expression} does not support params.sample_rows: its verdict "
+            "is about a table, not about rows, so there is no failing-row "
+            "set to sample. Supported: NOT NULL, RANGE, "
+            "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX."
+        )
+
+
 def _compile_check(
     run_id: str,
     rule: RuleConfig,
@@ -2716,43 +2798,14 @@ def _compile_check(
     # A row filter runs the rule's aggregates inside a filtered derived
     # table. The refusal is checked before the table-level dispatch, so a
     # table-level expression with a filter is refused by name rather than
-    # misrouted; the derived-table construction below serves the four
-    # column-level branches, which quote columns bare and run unchanged
-    # inside it.
-    effective_table = qualified_table
-    filter_binds: tuple[Any, ...] = ()
-    if rule.filter is not None:
-        if expression not in _FILTERABLE_EXPRESSIONS:
-            raise RuleEvaluationError(
-                f"{expression} does not take a filter in v1: the filter runs a "
-                "rule's aggregates inside a filtered derived table, and this "
-                "expression's shape does not carry one (the table-level shapes "
-                "need per-fragment integration; REFERENCE compares through "
-                "qualified references a derived table does not carry). Supported "
-                "with a filter in v1: NOT NULL, UNIQUE, RANGE, REGEX."
-            )
-        predicate, filter_binds = _filter_predicate(rule.filter, table, dialect)
-        alias = dialect.quote_identifier("dqt_filtered")
-        effective_table = f"(SELECT * FROM {qualified_table} WHERE {predicate}) AS {alias}"
+    # misrouted; the derived-table construction serves the column-level
+    # branches, which quote columns bare and run unchanged inside it.
+    effective_table, filter_binds = _filter_derived_table(
+        rule, expression, qualified_table, table, dialect
+    )
 
-    # params.sample_rows is a boolean, and only the expressions whose
-    # violating rows are a single portable WHERE clause carry one. Both are
-    # checked here, before the dispatch, so a table-level expression asking
-    # for samples is refused by name rather than misrouted.
-    wants_samples = rule.params.get("sample_rows")
-    if wants_samples is not None:
-        if not isinstance(wants_samples, bool):
-            raise RuleEvaluationError(
-                "params.sample_rows must be a boolean when given: the rule file "
-                f"says true or it says nothing (got {wants_samples!r})."
-            )
-        if wants_samples and expression not in _SAMPLEABLE_EXPRESSIONS:
-            raise RuleEvaluationError(
-                f"{expression} does not support params.sample_rows: its verdict "
-                "is about a table, not about rows, so there is no failing-row "
-                "set to sample. Supported: NOT NULL, RANGE, "
-                "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX."
-            )
+    # params.sample_rows is checked before the dispatch, by name.
+    _validate_sample_request(rule, expression)
 
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
