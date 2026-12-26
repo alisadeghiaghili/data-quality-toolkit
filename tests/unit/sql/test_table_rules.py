@@ -271,6 +271,35 @@ class TestForeignKeyRule:
 
         assert "2" not in issues[0].message  # type: ignore[attr-defined]
 
+    def test_a_foreign_key_without_a_reference_table_is_refused(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """FOREIGN_KEY must know what it references; refuse by name, at compile."""
+        issues, runs = _run(
+            make_sqlite_db,
+            "fk-no-ref-table.db",
+            _rule("FOREIGN_KEY", {"columns": ["customer_id"]}),
+        )
+        assert runs[0].targets_error == 1  # type: ignore[attr-defined]
+        assert len(issues) == 1  # type: ignore[attr-defined]
+        assert "references_table" in issues[0].message  # type: ignore[attr-defined]
+
+    def test_a_foreign_key_without_reference_columns_is_refused(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """A reference table with no columns to match is not a check."""
+        issues, runs = _run(
+            make_sqlite_db,
+            "fk-no-ref-cols.db",
+            _rule(
+                "FOREIGN_KEY",
+                {"columns": ["customer_id"], "references_table": "customers"},
+            ),
+        )
+        assert runs[0].targets_error == 1  # type: ignore[attr-defined]
+        assert len(issues) == 1  # type: ignore[attr-defined]
+        assert "references_columns" in issues[0].message  # type: ignore[attr-defined]
+
 
 class TestConditionalNotNull:
     """The shape most real conditional constraints take."""
