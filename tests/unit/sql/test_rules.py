@@ -216,10 +216,9 @@ class TestEvalRange:
 
     def test_no_bounds_raises(self, sqlite_conn):
         cursor = sqlite_conn.cursor()
+        dialect = get_dialect_by_name("sqlite")
         with pytest.raises(ValueError, match="range rule requires"):
-            eval_range(
-                cursor, None, "users", "age", None, None, dialect=get_dialect_by_name("sqlite")
-            )
+            eval_range(cursor, None, "users", "age", None, None, dialect=dialect)
 
 
 # ---------------------------------------------------------------------------
@@ -694,15 +693,9 @@ class TestEvalRegexMalformedPattern:
             # plain sqlite3 connection here isolates the assertion to
             # _eval_regex's own pattern handling, independent of whether
             # the connection has REGEXP registered.
+            dialect = get_dialect_by_name("sqlite")
             with pytest.raises(ValueError):
-                eval_regex(
-                    cursor,
-                    None,
-                    "users",
-                    "email",
-                    "(unbalanced",
-                    dialect=get_dialect_by_name("sqlite"),
-                )
+                eval_regex(cursor, None, "users", "email", "(unbalanced", dialect=dialect)
 
             # The defect this guards against: total rows must never be
             # silently reported as the non-matching count for a pattern
