@@ -77,6 +77,10 @@ from dqt.suggest import render_rules, suggest_rules, suggest_rules_from_store
 _err = Console(stderr=True)
 _out = Console()
 
+#: The default RunStore filename, shared by every ``--store`` default and the
+#: fallback path construction (S1192: one definition, not several).
+_DEFAULT_STORE_FILENAME = "dqt_runs.db"
+
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -200,7 +204,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument(
         "--store",
-        default="dqt_runs.db",
+        default=_DEFAULT_STORE_FILENAME,
         help="Path to the RunStore SQLite file the dashboard reads.",
     )
     serve.add_argument(
@@ -275,7 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     suggest.add_argument(
         "--store",
-        default="dqt_runs.db",
+        default=_DEFAULT_STORE_FILENAME,
         metavar="PATH",
         help="RunStore path for --from-store (default: dqt_runs.db).",
     )
@@ -573,7 +577,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     connection_config = _build_connection_config(args)
     pipeline_config = _build_pipeline_config(args, file_cfg)
     report_dir = Path(args.report_dir) if args.report_dir else Path.cwd()
-    store_path = Path(args.store) if args.store else Path.cwd() / "dqt_runs.db"
+    store_path = Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
 
     pipeline = DQTPipeline(
         connection_config=connection_config,

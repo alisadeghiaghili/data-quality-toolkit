@@ -29,6 +29,10 @@ from dqt.exceptions import ConfigurationError
 from dqt.i18n import Language, is_rtl, ltr_span, translate
 from dqt.viz import Chart, bar_chart, scorecard, severity_indicator
 
+#: The UTC timestamp format the report stamps its run times with
+#: (S1192: one definition, not three).
+_UTC_STAMP_FORMAT = "%Y-%m-%d %H:%M:%S UTC"
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -1048,10 +1052,8 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
     Example:
         html = _render(result)
     """
-    started_str = (
-        result.started_at.strftime("%Y-%m-%d %H:%M:%S UTC") if result.started_at else "n/a"
-    )
-    ended_str = result.ended_at.strftime("%Y-%m-%d %H:%M:%S UTC") if result.ended_at else "n/a"
+    started_str = result.started_at.strftime(_UTC_STAMP_FORMAT) if result.started_at else "n/a"
+    ended_str = result.ended_at.strftime(_UTC_STAMP_FORMAT) if result.ended_at else "n/a"
 
     summary = table(
         [translate("field", language), translate("value", language)],
@@ -1181,7 +1183,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
     issue_children.extend(sample_blocks)
     issue_section = element("section", *issue_children)
 
-    generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    generated_at = datetime.now(UTC).strftime(_UTC_STAMP_FORMAT)
     body = element(
         "div",
         element("h1", translate("report_h1", language)),
