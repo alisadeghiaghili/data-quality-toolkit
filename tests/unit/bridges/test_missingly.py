@@ -191,8 +191,9 @@ def test_absent_missingly_names_the_extra_that_installs_it(
     """
     monkeypatch.setitem(sys.modules, "missingly", None)
 
+    frame = pd.DataFrame({"a": [1]})
     with pytest.raises(ImportError, match=r"dqt\[bridges\]"):
-        run_missingly(pd.DataFrame({"a": [1]}), table_name="t")
+        run_missingly(frame, table_name="t")
 
 
 def test_the_bridge_satisfies_the_generic_protocol(fake_missingly: ModuleType) -> None:

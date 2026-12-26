@@ -242,7 +242,6 @@ class TestConnect:
         try:
             with pytest.raises(sqlite3.OperationalError, match="readonly database"):
                 connection.execute("INSERT INTO t VALUES (2)")
-                connection.commit()
         finally:
             connection.close()
 

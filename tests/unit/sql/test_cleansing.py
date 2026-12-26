@@ -522,8 +522,9 @@ class TestSchemaScopedIdentity:
             )
         ]
 
+        dialect = get_dialect_for(cfg)
         with pytest.raises(ValueError, match="reporting"):
-            _resolve_identities(cfg, configs, get_dialect_for(cfg))
+            _resolve_identities(cfg, configs, dialect)
 
     def test_an_unqualified_config_still_matches_any_schema(self, make_sqlite_db):
         """No schema named means "wherever it is", which is what that means."""

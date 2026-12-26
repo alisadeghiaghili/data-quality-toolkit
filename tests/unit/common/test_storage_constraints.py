@@ -205,8 +205,9 @@ class TestStaleStoreIsDetected:
         finally:
             connection.close()
 
+        store = RunStore(db_path=db)
         with pytest.raises(RuntimeError, match="recreate|out of date"):
-            RunStore(db_path=db).init_schema()
+            store.init_schema()
 
     def test_a_fresh_store_initialises_without_complaint(self, tmp_path: Path) -> None:
         """The guard must not fire on a new store, or on a current one twice.

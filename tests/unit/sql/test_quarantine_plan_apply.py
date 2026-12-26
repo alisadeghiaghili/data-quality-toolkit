@@ -408,22 +408,17 @@ class TestPlanTimeValidation:
         config = ConnectionConfig(id="q", dsn=f"sqlite:///{database}", read_only=False)
         store = RunStore(db_path=tmp_path / "runs.db")
         store.init_schema()
+        cfg = CleansingConfig(
+            table_name="logs",
+            column_name=None,
+            operation="quarantine",
+            params={
+                "rule": {"expression": "NOT NULL", "column": "msg"},
+                "reason": "x",
+            },
+        )
         with pytest.raises(ValueError, match="primary key"):
-            cleanse_plan(
-                config,
-                [
-                    CleansingConfig(
-                        table_name="logs",
-                        column_name=None,
-                        operation="quarantine",
-                        params={
-                            "rule": {"expression": "NOT NULL", "column": "msg"},
-                            "reason": "x",
-                        },
-                    )
-                ],
-                store=store,
-            )
+            cleanse_plan(config, [cfg], store=store)
 
 
 class TestThePredicateSubset:
