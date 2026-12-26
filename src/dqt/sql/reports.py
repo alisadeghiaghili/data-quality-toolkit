@@ -739,6 +739,42 @@ def _metric_lookup(
     return None
 
 
+def _external_table_rows(tables: dict[str, Any]) -> str:
+    """Build the ``<tr>`` rows for one analyser's tables.
+
+    Split out of :func:`_external_section` so the section renderer stays a
+    renderer and the row-building loops live in one place — the nesting here
+    belongs to the rows, not to the section assembly (S3776).
+
+    Args:
+        tables: One analyser's table payloads, keyed by qualified name.
+
+    Returns:
+        The concatenated ``<tr>`` markup, empty when there is nothing to show.
+
+    Example:
+        rows = _external_table_rows(tables)
+    """
+    rows = ""
+    for qualified_name, payload in sorted(tables.items()):
+        sampled = payload.get("sampled_rows", "n/a")
+        for column in payload.get("columns", []):
+            ratio = column.get("missing_ratio")
+            pct = f"{ratio * 100:.0f}%" if isinstance(ratio, int | float) else "n/a"
+            rows += (
+                "<tr>"
+                f"<td>{html.escape(str(qualified_name))}</td>"
+                f"<td>{html.escape(str(column.get('column_name', '')))}</td>"
+                f"<td>{html.escape(str(column.get('missing_count', 'n/a')))}</td>"
+                f"<td>{html.escape(pct)}</td>"
+                f"<td>{html.escape(str(sampled))}</td>"
+                "</tr>"
+            )
+        for note in payload.get("notes", []):
+            rows += f'<tr><td colspan="5">{html.escape(str(note))}</td></tr>'
+    return rows
+
+
 def _external_section(result: PipelineResult, language: Language = "en") -> str:
     """Render findings contributed by sibling analysers, or nothing.
 
@@ -769,24 +805,7 @@ def _external_section(result: PipelineResult, language: Language = "en") -> str:
 
     blocks: list[str] = []
     for analyzer, tables in sorted(result.external_analyses.items()):
-        rows = ""
-        for qualified_name, payload in sorted(tables.items()):
-            sampled = payload.get("sampled_rows", "n/a")
-            for column in payload.get("columns", []):
-                ratio = column.get("missing_ratio")
-                pct = f"{ratio * 100:.0f}%" if isinstance(ratio, int | float) else "n/a"
-                rows += (
-                    "<tr>"
-                    f"<td>{html.escape(str(qualified_name))}</td>"
-                    f"<td>{html.escape(str(column.get('column_name', '')))}</td>"
-                    f"<td>{html.escape(str(column.get('missing_count', 'n/a')))}</td>"
-                    f"<td>{html.escape(pct)}</td>"
-                    f"<td>{html.escape(str(sampled))}</td>"
-                    "</tr>"
-                )
-            for note in payload.get("notes", []):
-                rows += f'<tr><td colspan="5">{html.escape(str(note))}</td></tr>'
-
+        rows = _external_table_rows(tables)
         if not rows:
             continue
         header = (
