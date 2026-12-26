@@ -664,7 +664,7 @@ def classify_column(
     if max_sample_values <= 0:
         raise ValueError(f"max_sample_values must be positive, got {max_sample_values!r}.")
 
-    match_counts: dict[str, int] = {semantic_type: 0 for semantic_type, _ in _DETECTORS}
+    match_counts: dict[str, int] = dict.fromkeys((name for name, _ in _DETECTORS), 0)
     considered_count = 0
     iterator = iter(sample_values)
     for _ in range(max_sample_values):
