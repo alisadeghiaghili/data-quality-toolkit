@@ -1019,16 +1019,20 @@ def _apply_thresholds(
     ]
 
 
-def _compile_table_check(
+def _compile_unique_together(
     run_id: str,
     rule: RuleConfig,
     rule_index: int,
     table: DiscoveredTable,
     dialect: Dialect,
-    expression: str,
-    discovered: Sequence[DiscoveredTable],
+    qualified_table: str,
 ) -> _CompiledCheck:
-    """Compile a check that is about a table rather than a column.
+    """Compile a UNIQUE_TOGETHER check: is the column combination unique?
+
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher and each table-level expression's compile lives in one place
+    (S3776). The aggregate, the decode, and the "no denominator" total_rows
+    are unchanged.
 
     Args:
         run_id: The current run.
@@ -1036,145 +1040,166 @@ def _compile_table_check(
         rule_index: Its position in the rule list.
         table: The target table.
         dialect: Resolved dialect.
-        expression: The already-normalised expression keyword.
-        discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
-            resolve its reference without a query.
+        qualified_table: The pre-qualified target table.
 
     Returns:
-        The compiled check, with ``column_name`` set to None.
+        The compiled check.
 
     Raises:
-        RuleEvaluationError: If the rule's parameters do not describe a
-            runnable check.
+        RuleEvaluationError: If params.columns is missing or not a column set.
 
     Example:
-        check = _compile_table_check(
-            run_id, rule, 0, table, dialect, "UNIQUE_TOGETHER", discovered
-        )
+        check = _compile_unique_together("run-1", rule, 0, table, dialect, qt)
     """
-    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+    columns = _require_columns(rule, "columns", table)
+    from_clause, expressions, binds = _fragment_unique_together(qualified_table, columns, dialect)
+    combination = ", ".join(columns)
 
-    # The table-level aggregates do not compute the table's row count, so a
-    # percent threshold has no denominator here. Count thresholds need no
-    # denominator and are fine.
-    if (
-        rule.thresholds is not None
-        and expression in _TABLE_LEVEL_COUNT_EXPRESSIONS
-        and (
-            rule.thresholds.warn_percent_at is not None
-            or rule.thresholds.fail_percent_at is not None
+    def decode_unique_together(values: Sequence[Any]) -> list[DQIssue]:
+        duplicated = int(values[0])
+        if duplicated == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"({combination}) is not unique in '{table.table_name}': "
+                f"{duplicated} combination(s) appear more than once."
+            ),
+            evidence={"columns": list(columns), "duplicated_combinations": duplicated},
         )
-    ):
+        return _apply_thresholds(
+            [issue],
+            # total_rows 0: this aggregate has no row count, and percent
+            # thresholds were refused at compile time — the 0 is the
+            # honest "no denominator", never used.
+            count=duplicated,
+            total_rows=0,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index, table, None, from_clause, expressions, binds, decode_unique_together
+    )
+
+
+def _compile_foreign_key(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a FOREIGN_KEY check: do child rows point at existing parents?
+
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher and each table-level expression's compile lives in one place
+    (S3776). The reference validation, the fragment, and the decode are
+    unchanged.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
+
+    Returns:
+        The compiled check.
+
+    Raises:
+        RuleEvaluationError: If the reference params are missing or malformed.
+
+    Example:
+        check = _compile_foreign_key("run-1", rule, 0, table, dialect, qt)
+    """
+    columns = _require_columns(rule, "columns", table)
+    parent_name = rule.params.get("references_table")
+    if not isinstance(parent_name, str) or not parent_name:
+        raise RuleEvaluationError("FOREIGN_KEY requires params.references_table.")
+    raw_parent_columns = rule.params.get("references_columns")
+    if not isinstance(raw_parent_columns, list | tuple) or not raw_parent_columns:
         raise RuleEvaluationError(
-            f"{expression} does not compute the table's row count, so a percent "
-            "threshold has no denominator here. Use count bounds (warn_at/fail_at), "
-            "or a column-level expression (NOT NULL, UNIQUE, RANGE, REGEX, "
-            "REFERENCE), whose aggregates include the row count."
+            "FOREIGN_KEY requires params.references_columns as a non-empty list."
+        )
+    parent_columns = tuple(str(item) for item in raw_parent_columns)
+    parent_table = dialect.qualified_identifier(
+        rule.params.get("references_schema") or table.schema_name, parent_name
+    )
+    from_clause, expressions, binds = _fragment_foreign_key(
+        qualified_table, columns, parent_table, parent_columns, dialect
+    )
+    child = ", ".join(columns)
+    parent = f"{parent_name}({', '.join(parent_columns)})"
+
+    def decode_foreign_key(values: Sequence[Any]) -> list[DQIssue]:
+        orphans = int(values[0])
+        if orphans == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"{orphans} row(s) in '{table.table_name}' reference a "
+                f"'{parent_name}' row that does not exist ({child} -> {parent})."
+            ),
+            evidence={
+                "orphan_rows": orphans,
+                "columns": list(columns),
+                "references": parent,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=orphans,
+            total_rows=0,  # no row count in this aggregate; percents refused
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
         )
 
-    if expression == "UNIQUE_TOGETHER":
-        columns = _require_columns(rule, "columns", table)
-        from_clause, expressions, binds = _fragment_unique_together(
-            qualified_table, columns, dialect
-        )
-        combination = ", ".join(columns)
+    return _CompiledCheck(
+        rule_index, table, None, from_clause, expressions, binds, decode_foreign_key
+    )
 
-        def decode_unique_together(values: Sequence[Any]) -> list[DQIssue]:
-            duplicated = int(values[0])
-            if duplicated == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                None,
-                message=(
-                    f"({combination}) is not unique in '{table.table_name}': "
-                    f"{duplicated} combination(s) appear more than once."
-                ),
-                evidence={"columns": list(columns), "duplicated_combinations": duplicated},
-            )
-            return _apply_thresholds(
-                [issue],
-                # total_rows 0: this aggregate has no row count, and percent
-                # thresholds were refused at compile time — the 0 is the
-                # honest "no denominator", never used.
-                count=duplicated,
-                total_rows=0,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
 
-        return _CompiledCheck(
-            rule_index, table, None, from_clause, expressions, binds, decode_unique_together
-        )
+def _compile_conditional_not_null(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a CONDITIONAL_NOT_NULL check: then_column when when_column = X.
 
-    if expression == "FOREIGN_KEY":
-        columns = _require_columns(rule, "columns", table)
-        parent_name = rule.params.get("references_table")
-        if not isinstance(parent_name, str) or not parent_name:
-            raise RuleEvaluationError("FOREIGN_KEY requires params.references_table.")
-        raw_parent_columns = rule.params.get("references_columns")
-        if not isinstance(raw_parent_columns, list | tuple) or not raw_parent_columns:
-            raise RuleEvaluationError(
-                "FOREIGN_KEY requires params.references_columns as a non-empty list."
-            )
-        parent_columns = tuple(str(item) for item in raw_parent_columns)
-        parent_table = dialect.qualified_identifier(
-            rule.params.get("references_schema") or table.schema_name, parent_name
-        )
-        from_clause, expressions, binds = _fragment_foreign_key(
-            qualified_table, columns, parent_table, parent_columns, dialect
-        )
-        child = ", ".join(columns)
-        parent = f"{parent_name}({', '.join(parent_columns)})"
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher and each table-level expression's compile lives in one place
+    (S3776). The fragment, the sample, and the decode are unchanged.
 
-        def decode_foreign_key(values: Sequence[Any]) -> list[DQIssue]:
-            orphans = int(values[0])
-            if orphans == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                None,
-                message=(
-                    f"{orphans} row(s) in '{table.table_name}' reference a "
-                    f"'{parent_name}' row that does not exist ({child} -> {parent})."
-                ),
-                evidence={
-                    "orphan_rows": orphans,
-                    "columns": list(columns),
-                    "references": parent,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=orphans,
-                total_rows=0,  # no row count in this aggregate; percents refused
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
 
-        return _CompiledCheck(
-            rule_index, table, None, from_clause, expressions, binds, decode_foreign_key
-        )
+    Returns:
+        The compiled check, with its sample statement.
 
-    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
-        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+    Raises:
+        RuleEvaluationError: If the when/then columns or when_equals are missing.
 
-    if expression == "FRESHNESS":
-        return _compile_freshness(run_id, rule, rule_index, table, dialect)
-
-    if expression == "ROW_COUNT":
-        return _compile_row_count(run_id, rule, rule_index, table, dialect)
-
-    if expression == "SCHEMA_MATCH":
-        return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
-
-    if expression == "DATE_GAP":
-        return _compile_date_gap(run_id, rule, rule_index, table, dialect)
-
+    Example:
+        check = _compile_conditional_not_null("run-1", rule, 0, table, dialect, qt)
+    """
     when_column = _require_columns(rule, "when_column", table)
     then_column = _require_columns(rule, "then_column", table)
     if "when_equals" not in rule.params:
@@ -1230,6 +1255,83 @@ def _compile_table_check(
         sample_statement=sample_statement,
         sample_binds=sample_binds,
     )
+
+
+def _compile_table_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    expression: str,
+    discovered: Sequence[DiscoveredTable],
+) -> _CompiledCheck:
+    """Compile a check that is about a table rather than a column.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        expression: The already-normalised expression keyword.
+        discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
+            resolve its reference without a query.
+
+    Returns:
+        The compiled check, with ``column_name`` set to None.
+
+    Raises:
+        RuleEvaluationError: If the rule's parameters do not describe a
+            runnable check.
+
+    Example:
+        check = _compile_table_check(
+            run_id, rule, 0, table, dialect, "UNIQUE_TOGETHER", discovered
+        )
+    """
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+
+    # The table-level aggregates do not compute the table's row count, so a
+    # percent threshold has no denominator here. Count thresholds need no
+    # denominator and are fine.
+    if (
+        rule.thresholds is not None
+        and expression in _TABLE_LEVEL_COUNT_EXPRESSIONS
+        and (
+            rule.thresholds.warn_percent_at is not None
+            or rule.thresholds.fail_percent_at is not None
+        )
+    ):
+        raise RuleEvaluationError(
+            f"{expression} does not compute the table's row count, so a percent "
+            "threshold has no denominator here. Use count bounds (warn_at/fail_at), "
+            "or a column-level expression (NOT NULL, UNIQUE, RANGE, REGEX, "
+            "REFERENCE), whose aggregates include the row count."
+        )
+
+    if expression == "UNIQUE_TOGETHER":
+        return _compile_unique_together(run_id, rule, rule_index, table, dialect, qualified_table)
+
+    if expression == "FOREIGN_KEY":
+        return _compile_foreign_key(run_id, rule, rule_index, table, dialect, qualified_table)
+
+    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
+        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+
+    if expression == "FRESHNESS":
+        return _compile_freshness(run_id, rule, rule_index, table, dialect)
+
+    if expression == "ROW_COUNT":
+        return _compile_row_count(run_id, rule, rule_index, table, dialect)
+
+    if expression == "SCHEMA_MATCH":
+        return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
+
+    if expression == "DATE_GAP":
+        return _compile_date_gap(run_id, rule, rule_index, table, dialect)
+
+    return _compile_conditional_not_null(run_id, rule, rule_index, table, dialect, qualified_table)
 
 
 #: The aggregate functions ``AGGREGATE_MATCH`` reconciles, a closed set for
