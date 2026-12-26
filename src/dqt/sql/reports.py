@@ -24,7 +24,7 @@ from typing import Any
 
 from dqt._html import Raw, document, element, table
 from dqt._theme import STYLESHEET
-from dqt.common.models import DQMetric, PipelineResult, get_args_of_dq_dimension
+from dqt.common.models import ColumnResult, DQMetric, PipelineResult, get_args_of_dq_dimension
 from dqt.exceptions import ConfigurationError
 from dqt.i18n import Language, is_rtl, ltr_span, translate
 from dqt.viz import Chart, bar_chart, scorecard, severity_indicator
@@ -214,6 +214,40 @@ class ColumnReportRow:
     completeness: float
 
 
+def _column_report_row(column: ColumnResult, metric: DQMetric | None) -> ColumnReportRow:
+    """Build one column's report row, applying the ``n/a`` defaults once.
+
+    Split out of :func:`column_rows` so the iteration stays an iteration and
+    the per-column defaults live in one place — the row builder's conditionals
+    belong to the row builder, not to the loop that finds the columns.
+
+    Args:
+        column: The profiled column this row describes.
+        metric: Its completeness metric, or None when none was produced.
+
+    Returns:
+        The report row, undecorated.
+
+    Example:
+        row = _column_report_row(column, metric)
+    """
+    null_count = int(metric.value) if metric and metric.value is not None else "n/a"
+    statistics = metric.metadata if metric and metric.metadata else {}
+    return ColumnReportRow(
+        schema_name=column.schema_name,
+        table_name=column.table_name,
+        column_name=column.column_name,
+        db_type=column.db_type or "n/a",
+        semantic_type=column.semantic_type or "n/a",
+        null_count=null_count,
+        distinct_count=_statistic(statistics, "distinct_count"),
+        minimum=_statistic(statistics, "min_value"),
+        maximum=_statistic(statistics, "max_value"),
+        mean=_statistic(statistics, "mean_value"),
+        completeness=(metric.score if metric and metric.score is not None else 1.0),
+    )
+
+
 def column_rows(result: PipelineResult) -> list[ColumnReportRow]:
     """Return one row per profiled column, as plain values.
 
@@ -244,23 +278,7 @@ def column_rows(result: PipelineResult) -> list[ColumnReportRow]:
                 table=column.table_name,
                 column=column.column_name,
             )
-            null_count = int(metric.value) if metric and metric.value is not None else "n/a"
-            statistics = metric.metadata if metric and metric.metadata else {}
-            rows.append(
-                ColumnReportRow(
-                    schema_name=column.schema_name,
-                    table_name=column.table_name,
-                    column_name=column.column_name,
-                    db_type=column.db_type or "n/a",
-                    semantic_type=column.semantic_type or "n/a",
-                    null_count=null_count,
-                    distinct_count=_statistic(statistics, "distinct_count"),
-                    minimum=_statistic(statistics, "min_value"),
-                    maximum=_statistic(statistics, "max_value"),
-                    mean=_statistic(statistics, "mean_value"),
-                    completeness=(metric.score if metric and metric.score is not None else 1.0),
-                )
-            )
+            rows.append(_column_report_row(column, metric))
     return rows
 
 
