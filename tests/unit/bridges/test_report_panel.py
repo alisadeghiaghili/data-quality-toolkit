@@ -121,6 +121,32 @@ def test_panel_states_that_the_figures_come_from_a_sample(tmp_path: Path) -> Non
     assert "1000" in html or "1,000" in html
 
 
+def test_panel_renders_the_analyser_notes(tmp_path: Path) -> None:
+    """The analyser's own caveats reach the page, escaped like the rest.
+
+    A missingness report can carry free-text notes (a small sample, a skipped
+    diagnostic); they are part of what the analyser said, so the panel shows
+    them — escaped, because they originated outside DQT like every other
+    value in this section.
+    """
+    result = _result()
+    attach_missingly_result(
+        result,
+        MissingnessReport(
+            analyzer="missingly",
+            schema_name=None,
+            table_name="t",
+            sampled_rows=5,
+            columns=(ColumnMissingness(column_name="a", missing_count=1, missing_ratio=0.2),),
+            notes=("sample too small for a stable estimate",),
+        ),
+    )
+
+    html = _render(result, tmp_path)
+
+    assert "sample too small for a stable estimate" in html
+
+
 def test_panel_escapes_values_from_the_analyser(tmp_path: Path) -> None:
     """External data is escaped before it reaches the page.
 
