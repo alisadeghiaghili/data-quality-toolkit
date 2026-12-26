@@ -439,6 +439,29 @@ class TestAggregateMatch:
         assert len(unknown) == 1
         assert unknown[0].severity == "error"
 
+    def test_a_multi_column_aggregate_match_is_refused(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """AGGREGATE_MATCH takes exactly one column; a list is a configuration
+        mistake, named as one at compile time."""
+        issues, _ = _run(
+            make_sqlite_db,
+            "agg_multicol.db",
+            [
+                _rule(
+                    "AGGREGATE_MATCH",
+                    {
+                        "reference_table": "orders_snapshot",
+                        "column": ["amount", "status"],
+                        "aggregate": "SUM",
+                    },
+                )
+            ],
+        )
+        assert len(issues) == 1
+        assert issues[0].severity == "error"
+        assert "exactly one column" in issues[0].message
+
     def test_a_missing_reference_table_is_refused(
         self, make_sqlite_db: Callable[[str, str], Path]
     ) -> None:
