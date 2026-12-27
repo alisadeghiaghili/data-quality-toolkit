@@ -76,6 +76,7 @@ from dqt.ui.api import (
     list_runs,
     list_tables_for_run,
 )
+from dqt.ui.auth import UITokenAuthMiddleware
 from dqt.ui.pages import (
     ISSUE_PAGE_SIZE,
     columns_page,
@@ -102,6 +103,9 @@ app = FastAPI(
     ),
     version=__version__,
 )
+
+# Optional token gate; inert unless DQT_UI_TOKEN is set (see dqt.ui.auth).
+app.add_middleware(UITokenAuthMiddleware)
 
 
 def _store_path() -> Path:
