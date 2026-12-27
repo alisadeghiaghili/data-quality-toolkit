@@ -344,6 +344,7 @@ def run_page(
     dimension_scores: Mapping[str, float | None],
     issues_by_severity: Mapping[str, int],
     score_changes: Sequence[Mapping[str, object]] = (),
+    excluded_tables: Sequence[Mapping[str, Any]] = (),
     language: Language = "en",
 ) -> str:
     """Render the explorer: which table is worst.
@@ -354,6 +355,8 @@ def run_page(
         score_changes: Dimension scores that fell since the previous run,
             worst first. Empty when there was no previous run, which renders
             no section at all rather than an empty one.
+        excluded_tables: Tables the include/exclude filters dropped, each with
+            the reason.  Empty -- the common case -- renders no section.
         dimension_scores: Score per dimension; absent means not measured.
         issues_by_severity: Issue counts by severity.
         language: Which language to render in.
@@ -414,6 +417,7 @@ def run_page(
         ),
         element("h2", translate("tables", language)),
         body,
+        _excluded_tables_section(excluded_tables, language),
         element(
             "p",
             element(
@@ -625,6 +629,51 @@ def score_changes_section(changes: Sequence[Mapping[str, object]], language: Lan
                 "Was",
                 "Now",
                 "Change",
+            ],
+            rows,
+        )
+    )
+
+
+def _excluded_tables_section(
+    excluded_tables: Sequence[Mapping[str, Any]], language: Language
+) -> Raw:
+    """Render the tables this run excluded, or nothing at all.
+
+    A run that skipped tables should say so on the explorer, the same way the
+    HTML report does.  Without this the profiled tables read as the only ones
+    there were, and a DBA cannot tell whether ``exclude_tables`` caught
+    anything.  Empty when nothing was excluded -- most runs exclude nothing,
+    and an empty panel would imply something is missing.
+
+    Args:
+        excluded_tables: Dropped tables, from ``get_run_excluded_tables``.
+        language: Which language to render in.
+
+    Returns:
+        The section markup, or empty markup when nothing was excluded.
+
+    Example:
+        section = _excluded_tables_section([], "en")
+    """
+    if not excluded_tables:
+        return Raw("")
+
+    rows: list[list[object]] = [
+        [
+            Raw(ltr_span(entry.get("schema_name") or "")),
+            Raw(ltr_span(entry.get("table_name") or "")),
+            entry.get("reason") or "",
+        ]
+        for entry in excluded_tables
+    ]
+    return Raw(
+        element("h2", translate("excluded_tables", language))
+        + table(
+            [
+                translate("schema", language),
+                translate("table", language),
+                translate("reason", language),
             ],
             rows,
         )

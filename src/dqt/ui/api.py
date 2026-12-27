@@ -236,6 +236,23 @@ def get_run_rule_results(store_path: str | Path, run_id: str) -> list[dict[str, 
     return _store(store_path).load_rule_results(run_id)
 
 
+def get_run_excluded_tables(store_path: str | Path, run_id: str) -> list[dict[str, Any]]:
+    """Return the tables one run excluded, each with the reason it did.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        run_id: The run to read.
+
+    Returns:
+        One plain dict per excluded table, in (schema, table) order, each
+        carrying ``schema_name``, ``table_name`` and ``reason``.
+
+    Example:
+        excluded = get_run_excluded_tables("dqt_runs.db", run_id="run-001")
+    """
+    return _store(store_path).load_excluded_tables(run_id)
+
+
 def get_rule_history(
     store_path: str | Path, rule_name: str, limit: int = 50
 ) -> list[dict[str, Any]]:

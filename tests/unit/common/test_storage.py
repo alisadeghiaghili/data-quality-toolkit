@@ -18,6 +18,7 @@ import pytest
 from dqt.common.models import (
     DQIssue,
     DQMetric,
+    ExcludedTable,
     PipelineResult,
     RuleRunResult,
 )
@@ -127,6 +128,29 @@ class TestSaveRun:
         assert i["severity"] == "error"
         assert i["evidence"] == {"count": 42}
         assert i["rule_name"] == "email_format_check"
+
+    def test_saves_excluded_tables(self, store: RunStore) -> None:
+        """save_run persists the excluded tables; load_excluded_tables reads them back."""
+        result = PipelineResult(
+            run_id="run-001",
+            connection_id="pg-test",
+            started_at=datetime(2026, 7, 3, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 3, 10, 5, 0, tzinfo=UTC),
+            status="success",
+            excluded_tables=[
+                ExcludedTable(
+                    schema_name="main",
+                    table_name="tmp_log",
+                    reason="table 'tmp_log' matches exclude_tables",
+                ),
+            ],
+        )
+        store.save_run(result)
+        excluded = store.load_excluded_tables("run-001")
+        assert len(excluded) == 1
+        assert excluded[0]["schema_name"] == "main"
+        assert excluded[0]["table_name"] == "tmp_log"
+        assert excluded[0]["reason"] == "table 'tmp_log' matches exclude_tables"
 
     def test_idempotent_on_duplicate_run_id(
         self, store: RunStore, simple_result: PipelineResult

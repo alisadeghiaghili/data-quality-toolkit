@@ -68,6 +68,7 @@ from dqt.ui.api import (
     get_issue_counts_by_severity,
     get_metric_score_trend,
     get_rule_history,
+    get_run_excluded_tables,
     get_run_issues,
     get_run_metrics,
     get_run_rule_results,
@@ -383,6 +384,7 @@ def screen_run(run_id: str) -> str:
         dimension_scores=dict(get_dimension_scores(store, run_id)),
         issues_by_severity=get_issue_counts_by_severity(store, run_id),
         score_changes=get_score_changes(store, run_id),
+        excluded_tables=get_run_excluded_tables(store, run_id),
     )
 
 

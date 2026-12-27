@@ -194,6 +194,30 @@ class TestTheExplorerListsTables:
 
         assert "no tables" in html.lower()
 
+    def test_the_run_page_lists_excluded_tables_with_reasons(self) -> None:
+        """Tables the filters dropped are shown on the explorer, with why.
+
+        A run that set ``exclude_tables`` should say what it skipped, the same
+        way the HTML report does -- otherwise the explorer implies the profiled
+        tables were the only ones there ever were.
+        """
+        html = run_page(
+            run=_run(),
+            tables=[{"table_name": "orders", "schema_name": "main", "issue_count": 0}],
+            dimension_scores=_SCORES,
+            issues_by_severity=_SEVERITIES,
+            excluded_tables=[
+                {
+                    "schema_name": "main",
+                    "table_name": "tmp_log",
+                    "reason": "table 'tmp_log' matches exclude_tables",
+                },
+            ],
+        )
+
+        assert "Excluded tables" in html
+        assert "tmp_log" in html
+
 
 class TestTheIssueListIsReadableAndBounded:
     """Screen 3: what is wrong, and enough context to act."""

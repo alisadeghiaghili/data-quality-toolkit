@@ -66,7 +66,11 @@ _DEFAULT_DB_PATH: Path = Path("dqt_runs.db")
 #: 3 (`NEW-U`): cleansing_log's before_value and after_value are JSON. They
 #: were written raw, which worked for the strings standardize produces and
 #: could not store the whole-row dict deduplicate produces at all.
-SCHEMA_VERSION = 3
+#:
+#: 4: added ``run_excluded_tables``, so a run persists which tables the
+#: include/exclude filters dropped and why -- the UI shows a run's exclusions
+#: instead of them vanishing into the result.
+SCHEMA_VERSION = 4
 
 
 class RunStore:
@@ -385,6 +389,19 @@ class RunStore:
             CREATE INDEX IF NOT EXISTS idx_cleansing_log_plan_id
                 ON cleansing_log(plan_id);
             """,
+            """
+            CREATE TABLE IF NOT EXISTS run_excluded_tables (
+                run_id      TEXT NOT NULL REFERENCES runs(run_id),
+                schema_name TEXT NOT NULL,
+                table_name  TEXT NOT NULL,
+                reason      TEXT NOT NULL,
+                PRIMARY KEY (run_id, schema_name, table_name)
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_run_excluded_tables_run_id
+                ON run_excluded_tables(run_id);
+            """,
         ]
         with self._transaction() as conn:
             for stmt in ddl:
@@ -403,8 +420,9 @@ class RunStore:
 
         Writes one row to ``runs``, N rows to ``run_metrics`` (one per
         :class:`~dqt.common.models.DQMetric` in *result*), and M rows to
-        ``run_issues`` (one per :class:`~dqt.common.models.DQIssue`), and one
-        row per summary to ``run_rule_results``.
+        ``run_issues`` (one per :class:`~dqt.common.models.DQIssue`), one row
+        per summary to ``run_rule_results``, and one row per excluded table to
+        ``run_excluded_tables``.
 
         Re-saving a run whose ``run_id`` is already stored is idempotent: each
         insert names its own key (``ON CONFLICT ... DO NOTHING``), so a
@@ -488,6 +506,18 @@ class RunStore:
                         summary.targets_error,
                     )
                     for summary in result.rules_run
+                ],
+            )
+            conn.executemany(
+                """
+                INSERT INTO run_excluded_tables
+                    (run_id, schema_name, table_name, reason)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(run_id, schema_name, table_name) DO NOTHING
+                """,
+                [
+                    (result.run_id, e.schema_name, e.table_name, e.reason)
+                    for e in result.excluded_tables
                 ],
             )
 
@@ -638,6 +668,31 @@ class RunStore:
                 FROM run_rule_results
                 WHERE run_id = ?
                 ORDER BY rule_name
+                """,
+                (run_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def load_excluded_tables(self, run_id: str) -> list[dict[str, Any]]:
+        """Return the tables *run_id* excluded, each with the reason it did.
+
+        Args:
+            run_id: The run to read.
+
+        Returns:
+            Plain dicts in (schema, table) order, each carrying ``schema_name``,
+            ``table_name`` and ``reason``.  Empty when the run excluded nothing.
+
+        Example:
+            excluded = store.load_excluded_tables("run-001")
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT schema_name, table_name, reason
+                FROM run_excluded_tables
+                WHERE run_id = ?
+                ORDER BY schema_name, table_name
                 """,
                 (run_id,),
             ).fetchall()
