@@ -147,6 +147,11 @@ class TestTheOverviewAnswersItsQuestion:
         assert "completeness 2" in html
         assert "validity 1" in html
 
+    def test_the_overview_links_to_the_trends_screen(self) -> None:
+        """The trends screen is one click from the hub, not only by typing its
+        URL -- the overview is where a DBA starts, so the link belongs here."""
+        assert "/ui/trends" in _overview()
+
     def test_the_connection_is_named(self) -> None:
         """A DBA with several connections needs to know which one this is."""
         assert "warehouse" in _overview()

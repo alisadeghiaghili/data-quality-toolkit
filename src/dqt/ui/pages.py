@@ -317,6 +317,10 @@ def overview_page(
         language,
         _breadcrumbs((translate("overview", language), None)),
         _run_header(run, language),
+        element(
+            "nav",
+            element("a", translate("trends", language), attrs={"href": "/ui/trends"}),
+        ),
         _dimension_cards(dimension_scores, language),
         _counts_chart(
             issues_by_dimension,
