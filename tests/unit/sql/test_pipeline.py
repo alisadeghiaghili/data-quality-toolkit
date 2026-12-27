@@ -134,6 +134,84 @@ class TestDQTPipelineRun:
         assert result.run_id in html
 
 
+class TestTableGlobFiltering:
+    """``include_tables`` / ``exclude_tables`` accept glob patterns, not only exact names.
+
+    A DBA parking scratch tables writes ``tmp_*``, not every name by hand.
+    Matching goes through :func:`fnmatch.fnmatchcase`, so a pattern without a
+    wildcard is an exact, case-sensitive name -- exactly what these filters did
+    before patterns existed.
+    """
+
+    @staticmethod
+    def _tables_after_run(dsn: str, pipe_cfg: DQPipelineConfig, tmp_path: Path) -> set[str]:
+        """Run the pipeline and return the unqualified names of the tables it kept."""
+        pipeline = DQTPipeline(
+            connection_config=ConnectionConfig(id=pipe_cfg.connection_id, dsn=dsn),
+            pipeline_config=pipe_cfg,
+            store_path=tmp_path / "glob_runs.db",
+            report_dir=tmp_path,
+        )
+        result, _ = pipeline.run()
+        return {t.split(".")[-1] for t in result.tables}
+
+    def test_exclude_glob_skips_matching_tables(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_exclude.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_log (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_audit (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["tmp_*"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "tmp_log" not in names
+        assert "tmp_audit" not in names
+        assert "orders" in names
+        assert "customers" in names
+
+    def test_include_glob_selects_matching_tables(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_include.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE orders_2024 (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", include_tables=["orders*"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "orders" in names
+        assert "orders_2024" in names
+        assert "customers" not in names
+
+    def test_exact_name_still_excludes(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_exact.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["orders"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "orders" not in names
+        assert "customers" in names
+
+    def test_glob_matching_is_case_sensitive(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_case.db",
+            """
+            CREATE TABLE tmp_log (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["TMP_*"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "tmp_log" in names
+
+
 class TestDQTPipelineStages:
     def test_discover_schema_returns_tables(self, pipeline):
         tables = pipeline.discover_schema()

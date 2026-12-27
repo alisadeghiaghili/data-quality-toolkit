@@ -31,8 +31,9 @@ in isolation for testing, scripting, or incremental pipelines.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TypeVar
 from uuid import uuid4
@@ -115,6 +116,31 @@ def _semantic_type_of(result: ClassificationResult | None) -> str | None:
         assert _semantic_type_of(None) is None
     """
     return None if result is None else str(result.semantic_type)
+
+
+def _matches_any_glob(name: str, patterns: Sequence[str]) -> bool:
+    """Return whether *name* equals or glob-matches any pattern in *patterns*.
+
+    Matching uses :func:`fnmatch.fnmatchcase`, so ``*``, ``?`` and ``[seq]``
+    act as wildcards and the comparison is case-sensitive.  A pattern carrying
+    no wildcard therefore reduces to an exact, case-sensitive name test -- the
+    very semantics the include/exclude filters had before they learned globs,
+    which keeps every existing exact-name configuration working unchanged.
+
+    Args:
+        name: The table name to test.
+        patterns: The glob patterns to match against.
+
+    Returns:
+        True when *name* matches at least one pattern, False otherwise.
+
+    Example:
+        >>> _matches_any_glob("tmp_log", ["tmp_*"])
+        True
+        >>> _matches_any_glob("orders", ["tmp_*"])
+        False
+    """
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
 
 
 class DQTPipeline:
@@ -610,6 +636,10 @@ class DQTPipeline:
     def _filter_tables(self, tables: list[DiscoveredTable]) -> list[DiscoveredTable]:
         """Apply include/exclude schema and table filters from pipeline config.
 
+        Table-name filters (``include_tables`` / ``exclude_tables``) accept glob
+        patterns such as ``tmp_*``; a pattern carrying no wildcard is an exact,
+        case-sensitive name.  Schema filters match exact names.
+
         Args:
             tables: Full list of discovered tables.
 
@@ -622,8 +652,8 @@ class DQTPipeline:
         """
         include_schemas = set(self._pipeline_config.include_schemas or [])
         exclude_schemas = set(self._pipeline_config.exclude_schemas or [])
-        include_tables = set(self._pipeline_config.include_tables or [])
-        exclude_tables = set(self._pipeline_config.exclude_tables or [])
+        include_tables = list(self._pipeline_config.include_tables or [])
+        exclude_tables = list(self._pipeline_config.exclude_tables or [])
 
         filtered: list[DiscoveredTable] = []
         for table in tables:
@@ -631,9 +661,9 @@ class DQTPipeline:
                 continue
             if table.schema_name in exclude_schemas:
                 continue
-            if include_tables and table.table_name not in include_tables:
+            if include_tables and not _matches_any_glob(table.table_name, include_tables):
                 continue
-            if table.table_name in exclude_tables:
+            if _matches_any_glob(table.table_name, exclude_tables):
                 continue
             filtered.append(table)
         return filtered
