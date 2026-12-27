@@ -16,6 +16,7 @@ import pytest
 from dqt.common.models import ConnectionConfig, DQPipelineConfig
 from dqt.common.storage import RunStore
 from dqt.sql.pipeline import DQTPipeline
+from dqt.sql.schema_discovery import DiscoveredTable
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -210,6 +211,79 @@ class TestTableGlobFiltering:
         cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["TMP_*"])
         names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
         assert "tmp_log" in names
+
+
+class TestExclusionVisibility:
+    """A run records which tables it skipped, and why.
+
+    Without this, a DBA who set ``exclude_tables: [tmp_*]`` cannot tell whether
+    the pattern caught fifty tables or none -- the excluded ones simply vanish
+    from the result.  Recording them turns a silent filter into an auditable one.
+    """
+
+    def test_excluded_tables_are_recorded_with_a_reason(self, make_sqlite_db, tmp_path) -> None:
+        """exclude_tables skips tmp_* and the run says so, per table."""
+        db = make_sqlite_db(
+            "excl_visibility.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_log (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_audit (id INTEGER PRIMARY KEY);
+            """,
+        )
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="t", dsn=f"sqlite:///{db}"),
+            DQPipelineConfig(connection_id="t", exclude_tables=["tmp_*"]),
+            store_path=tmp_path / "runs.db",
+            report_dir=tmp_path,
+        )
+        result, _ = pipeline.run()
+        excluded = {e.table_name: e.reason for e in result.excluded_tables}
+        assert "tmp_log" in excluded
+        assert "tmp_audit" in excluded
+        assert "orders" not in excluded
+        assert "customers" not in excluded
+        assert "exclude_tables" in excluded["tmp_log"]
+
+    def test_include_schemas_records_a_reason_for_each_dropped_table(self) -> None:
+        """Tables in a schema outside include_schemas are excluded, with a reason.
+
+        Driven at the filter level rather than through ``run()``: giving SQLite a
+        second schema means ATTACHing a database, and the filtering decision --
+        what to keep and what to record as dropped -- is what this pins.
+        """
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="t", dsn="sqlite:///:memory:"),
+            DQPipelineConfig(connection_id="t", include_schemas=["warehouse"]),
+        )
+        kept = pipeline._filter_tables(
+            [
+                DiscoveredTable(schema_name="warehouse", table_name="orders", columns=[]),
+                DiscoveredTable(schema_name="staging", table_name="logs", columns=[]),
+            ]
+        )
+        assert [t.table_name for t in kept] == ["orders"]
+        excluded = {e.table_name: e.reason for e in pipeline._excluded_tables}
+        assert "logs" in excluded
+        assert "include_schemas" in excluded["logs"]
+
+    def test_exclude_schemas_records_a_reason_for_each_dropped_table(self) -> None:
+        """Tables in a schema listed in exclude_schemas are excluded, with a reason."""
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="t", dsn="sqlite:///:memory:"),
+            DQPipelineConfig(connection_id="t", exclude_schemas=["staging"]),
+        )
+        kept = pipeline._filter_tables(
+            [
+                DiscoveredTable(schema_name="main", table_name="orders", columns=[]),
+                DiscoveredTable(schema_name="staging", table_name="logs", columns=[]),
+            ]
+        )
+        assert [t.table_name for t in kept] == ["orders"]
+        excluded = {e.table_name: e.reason for e in pipeline._excluded_tables}
+        assert "logs" in excluded
+        assert "exclude_schemas" in excluded["logs"]
 
 
 class TestDQTPipelineStages:

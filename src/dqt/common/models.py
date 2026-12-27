@@ -401,6 +401,26 @@ class RuleRunResult:
 
 
 @dataclass
+class ExcludedTable:
+    """A table the pipeline deliberately skipped, with the reason it did.
+
+    The pipeline filters discovered tables against the config's include/exclude
+    rules.  Recording what was dropped -- and which rule dropped it -- turns a
+    silent filter into an auditable one: a DBA can see that ``tmp_*`` caught
+    these tables, rather than wondering whether it caught any at all.
+
+    Attributes:
+        schema_name: The excluded table's schema.
+        table_name: The excluded table's name.
+        reason: Human-readable why -- the include/exclude rule that dropped it.
+    """
+
+    schema_name: str
+    table_name: str
+    reason: str
+
+
+@dataclass
 class PipelineResult:
     """Complete outcome of one DQT data-quality pipeline run.
 
@@ -418,6 +438,8 @@ class PipelineResult:
         schemas: One :class:`SchemaResult` per schema discovered and profiled.
         tables: All :class:`TableResult` objects keyed by
             ``"<schema_name>.<table_name>"``.
+        excluded_tables: Tables the include/exclude filters dropped, each with
+            the reason -- so a run records what it skipped, not only what it kept.
         metrics: Global cross-table metrics for this run.
         issues: Global list of all issues across every schema/table/column.
         rules_run: One :class:`RuleRunResult` per rule evaluated during the run.
@@ -452,6 +474,7 @@ class PipelineResult:
     dqt_version: str = ""
     external_analyses: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_errors: list[StageError] = field(default_factory=list)
+    excluded_tables: list[ExcludedTable] = field(default_factory=list)
 
 
 # ===========================================================================

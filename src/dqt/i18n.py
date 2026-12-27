@@ -109,6 +109,9 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
     # Trends screen
     "trends": {"en": "Trends", "fa": "روندها"},
     "no_trends": {"en": "No trends to show yet.", "fa": "هنوز روندی برای نمایش نیست."},
+    # Exclusion visibility (report + UI)
+    "excluded_tables": {"en": "Excluded tables", "fa": "جدول‌های مستثنی‌شده"},
+    "reason": {"en": "Reason", "fa": "دلیل"},
     # Rules screen (VIZ-6)
     "rules": {"en": "Rules", "fa": "قوانین"},
     "rule": {"en": "Rule", "fa": "قانون"},

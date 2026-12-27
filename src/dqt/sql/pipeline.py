@@ -47,6 +47,7 @@ from dqt.common.models import (
     DQIssue,
     DQMetric,
     DQPipelineConfig,
+    ExcludedTable,
     PipelineResult,
     RuleRunResult,
     SchemaResult,
@@ -214,6 +215,7 @@ class DQTPipeline:
         self._report_dir = Path(report_dir) if report_dir else Path.cwd()
         self._report_language = report_language
         self._rule_file_errors: list[StageError] = []
+        self._excluded_tables: list[ExcludedTable] = []
 
     # ------------------------------------------------------------------
     # Primary entry point
@@ -655,18 +657,36 @@ class DQTPipeline:
         include_tables = list(self._pipeline_config.include_tables or [])
         exclude_tables = list(self._pipeline_config.exclude_tables or [])
 
+        self._excluded_tables = []
         filtered: list[DiscoveredTable] = []
         for table in tables:
             if include_schemas and table.schema_name not in include_schemas:
+                self._record_excluded(
+                    table, f"schema {table.schema_name!r} is not in include_schemas"
+                )
                 continue
             if table.schema_name in exclude_schemas:
+                self._record_excluded(table, f"schema {table.schema_name!r} is in exclude_schemas")
                 continue
             if include_tables and not _matches_any_glob(table.table_name, include_tables):
+                self._record_excluded(
+                    table, f"table {table.table_name!r} does not match include_tables"
+                )
                 continue
             if _matches_any_glob(table.table_name, exclude_tables):
+                self._record_excluded(table, f"table {table.table_name!r} matches exclude_tables")
                 continue
             filtered.append(table)
         return filtered
+
+    def _record_excluded(self, table: DiscoveredTable, reason: str) -> None:
+        """Note one table the filters dropped, and the rule that dropped it.
+
+        Args:
+            table: The discovered table being excluded.
+            reason: Which include/exclude rule dropped it, for the run's record.
+        """
+        self._excluded_tables.append(ExcludedTable(table.schema_name, table.table_name, reason))
 
     def check_missingness_patterns(
         self, discovered_tables: list[DiscoveredTable], run_id: str
@@ -1125,6 +1145,7 @@ class DQTPipeline:
             metrics=profile_metrics,
             issues=issues,
             rules_run=rule_runs,
+            excluded_tables=self._excluded_tables,
             external_analyses={},
             dqt_version=__version__,
         )

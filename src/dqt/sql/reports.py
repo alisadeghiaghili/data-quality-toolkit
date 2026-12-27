@@ -870,6 +870,47 @@ def _stage_error_section(result: PipelineResult, language: Language = "en") -> s
     )
 
 
+def _excluded_section(result: PipelineResult, language: Language = "en") -> str:
+    """Render the tables the filters dropped, or nothing when none were.
+
+    A run that excludes tables should say so.  Without this section a DBA who
+    set ``exclude_tables: [tmp_*]`` cannot tell from the report whether the
+    pattern caught anything or silently matched nothing -- the dropped tables
+    simply never appear.  The reason beside each table makes the filter
+    auditable instead of assumed.
+
+    Returns nothing when nothing was excluded, the same rule the stage-error
+    panel follows: an empty section implies something is missing.
+
+    Args:
+        result: The completed run.
+        language: The report's language; the heading and column names follow
+            it.  Table names and reasons are data and stay as recorded.
+
+    Returns:
+        An HTML section, or the empty string when no table was excluded.
+
+    Example:
+        assert _excluded_section(clean_result) == ""
+    """
+    if not result.excluded_tables:
+        return ""
+
+    rows = "".join(
+        f"<tr><td>{html.escape(t.schema_name)}</td>"
+        f"<td>{html.escape(t.table_name)}</td>"
+        f"<td>{html.escape(t.reason)}</td></tr>"
+        for t in result.excluded_tables
+    )
+    return (
+        f"<h2>{html.escape(translate('excluded_tables', language))}</h2>"
+        f"<table><tr><th>{translate('schema', language)}</th>"
+        f"<th>{translate('table', language)}</th>"
+        f"<th>{translate('reason', language)}</th></tr>"
+        f"{rows}</table>"
+    )
+
+
 def _chart_block(chart: Chart) -> Raw:
     """Place a chart and its text equivalent on the page together.
 
@@ -1278,6 +1319,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
         ),
         element("h2", translate("run_summary", language)),
         summary,
+        Raw(_excluded_section(result, language)),
         Raw(_stage_error_section(result, language)),
         _rule_section(result, language),
         _dimension_section(result, language),
