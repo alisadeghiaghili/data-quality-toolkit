@@ -276,3 +276,53 @@ def test_an_unknown_run_yields_no_rule_results_rather_than_raising(
 ) -> None:
     """Consistent with the rest of this layer: absence is an answer."""
     assert get_run_rule_results(store_path, run_id="no-such-run") == []
+
+
+def test_metric_score_trend_is_chronological_for_trend_line(tmp_path: Path) -> None:
+    """get_metric_score_trend flips the store's newest-first history into the
+    oldest-first order ``viz.trend_line`` draws, and shapes each observation to
+    the ``run_id`` / ``when`` / ``score`` a chart consumer reads."""
+    from dqt.ui.api import get_metric_score_trend
+
+    db = tmp_path / "trend.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    for run_id, day, score in (
+        ("run-old", 1, 0.25),
+        ("run-mid", 2, 0.5),
+        ("run-new", 3, 1.0),
+    ):
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="conn-a",
+                started_at=datetime(2026, 9, day, 10, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 9, day, 10, 1, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        metric_name=None,
+                        score=score,
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="email",
+                        value=score,
+                        metadata={},
+                    )
+                ],
+            )
+        )
+
+    trend = get_metric_score_trend(
+        db,
+        schema_name="main",
+        table_name="orders",
+        column_name="email",
+        dimension="completeness",
+    )
+
+    assert [row["score"] for row in trend] == [0.25, 0.5, 1.0]
+    assert [row["run_id"] for row in trend] == ["run-old", "run-mid", "run-new"]
+    assert all({"run_id", "when", "score"} <= set(row) for row in trend)

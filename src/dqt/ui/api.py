@@ -407,3 +407,58 @@ def get_dimension_scores(store_path: str | Path, run_id: str) -> dict[str, float
         scores = get_dimension_scores("dqt_runs.db", run_id="run-001")
     """
     return _store(store_path).average_score_by_dimension(run_id)
+
+
+def get_metric_score_trend(
+    store_path: str | Path,
+    *,
+    schema_name: str | None,
+    table_name: str | None,
+    column_name: str | None,
+    dimension: str | None,
+    metric_name: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return one metric's score history across runs, oldest first.
+
+    ``RunStore.load_metric_history`` returns observations newest-first (to match
+    ``load_rule_history``).  A trend chart wants the opposite -- the oldest point
+    on the left -- so this reorders them and keeps the three fields a chart
+    consumer reads: ``run_id``, ``when`` (the run's ``started_at``) and ``score``.
+    Feed the result to :func:`dqt.viz.trend_line` to draw the series.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        schema_name: Schema the metric is scoped to, or None.
+        table_name: Table the metric is scoped to, or None.
+        column_name: Column the metric is scoped to, or None.
+        dimension: The quality dimension, or None for a measurement.
+        metric_name: The measurement's name, or None for a dimension.
+        limit: Most observations to return.
+
+    Returns:
+        Dicts with ``run_id``, ``when`` and ``score``, oldest first.  Empty when
+        the metric was never observed -- absence is an answer, not an error.
+
+    Example::
+
+        trend = get_metric_score_trend(
+            "dqt_runs.db",
+            schema_name="main",
+            table_name="orders",
+            column_name="email",
+            dimension="completeness",
+        )
+    """
+    history = _store(store_path).load_metric_history(
+        schema_name=schema_name,
+        table_name=table_name,
+        column_name=column_name,
+        dimension=dimension,
+        metric_name=metric_name,
+        limit=limit,
+    )
+    return [
+        {"run_id": row["run_id"], "when": row["started_at"], "score": row["score"]}
+        for row in reversed(history)
+    ]
