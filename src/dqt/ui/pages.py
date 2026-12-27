@@ -928,3 +928,63 @@ def _pass_rate(entry: Mapping[str, Any]) -> float:
         return 0.0
     bad = int(entry.get("targets_failed", 0)) + int(entry.get("targets_error", 0))
     return max(0.0, (checked - bad) / checked)
+
+
+def trends_page(
+    *,
+    metric_trends: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
+    language: Language = "en",
+) -> str:
+    """Render the trends screen: how each metric's score moved across runs.
+
+    ``dqt.ui.api.get_metric_score_trend`` returns one metric's oldest-first
+    observations; :func:`dqt.viz.trend_line` draws them.  This assembles those
+    into a page -- one chart per metric -- and stays pure like every other
+    screen here, data in and HTML out, so the whole screen is testable without
+    a server.
+
+    Args:
+        metric_trends: ``(label, observations)`` pairs.  *label* names the
+            metric (usually ``table.column``); *observations* are
+            ``get_metric_score_trend`` rows (``run_id`` / ``when`` / ``score``,
+            oldest first).
+        language: Which language to render in.  Persian lays the page out
+            right-to-left; the charts themselves do not mirror, because a
+            measurement is not text.
+
+    Returns:
+        The page HTML.  An empty *metric_trends* renders an empty state rather
+        than a blank page.
+
+    Example:
+        html = trends_page(metric_trends=[("orders.email", [
+            {"run_id": "r1", "when": "2026-09-01", "score": 0.5},
+            {"run_id": "r2", "when": "2026-09-02", "score": 0.9},
+        ])])
+    """
+    title = translate("trends", language)
+    nav = _breadcrumbs((translate("overview", language), "/ui"), (title, None))
+    if not metric_trends:
+        return _page(
+            title,
+            language,
+            nav,
+            element("h1", title),
+            element("p", translate("no_trends", language), attrs={"class": "empty"}),
+        )
+    figures = [
+        _chart_block(
+            trend_line(
+                [(str(row["when"]), float(row["score"])) for row in observations],
+                title=label,
+            )
+        )
+        for label, observations in metric_trends
+    ]
+    return _page(
+        title,
+        language,
+        nav,
+        element("h1", title),
+        *figures,
+    )

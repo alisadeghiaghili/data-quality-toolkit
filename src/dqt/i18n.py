@@ -106,6 +106,9 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
     },
     "view_issues": {"en": "View issues", "fa": "مشاهدهٔ مسائل"},
     "stage_errors": {"en": "Stage Errors", "fa": "خطاهای مرحله"},
+    # Trends screen
+    "trends": {"en": "Trends", "fa": "روندها"},
+    "no_trends": {"en": "No trends to show yet.", "fa": "هنوز روندی برای نمایش نیست."},
     # Rules screen (VIZ-6)
     "rules": {"en": "Rules", "fa": "قوانین"},
     "rule": {"en": "Rule", "fa": "قانون"},

@@ -66,6 +66,7 @@ from dqt.ui.api import (
     get_dimension_scores,
     get_issue_counts_by_dimension,
     get_issue_counts_by_severity,
+    get_metric_score_trend,
     get_rule_history,
     get_run_issues,
     get_run_metrics,
@@ -83,6 +84,7 @@ from dqt.ui.pages import (
     rule_history_page,
     rules_page,
     run_page,
+    trends_page,
 )
 
 _DEFAULT_STORE = Path(os.environ.get("DQT_STORE_PATH", "dqt_runs.db"))
@@ -501,3 +503,40 @@ def screen_rule_history(rule_name: str) -> str:
         rule_name=rule_name,
         history=get_rule_history(_store_path(), rule_name),
     )
+
+
+@app.get("/ui/trends", tags=["screens"], response_class=HTMLResponse)
+def screen_trends() -> str:
+    """Render the trends screen for the most recent successful run.
+
+    Follows each column-level completeness metric of the newest successful run
+    back through the store and draws one trend chart per metric, so a DBA sees
+    how quality has been moving -- not only where it stands today.  A store with
+    no successful run, or a run with no column metrics, renders the trends empty
+    state rather than failing.
+
+    Returns:
+        The page HTML.
+
+    Example::
+
+        GET /ui/trends
+    """
+    store = _store_path()
+    runs = list_runs(store, status="success", limit=1)
+    metric_trends: list[tuple[str, list[dict[str, Any]]]] = []
+    if runs:
+        metrics = get_run_metrics(store, run_id=runs[0]["run_id"], dimension="completeness")
+        for metric in metrics:
+            column = metric.get("column_name")
+            if not column:
+                continue
+            trend = get_metric_score_trend(
+                store,
+                schema_name=metric.get("schema_name"),
+                table_name=metric.get("table_name"),
+                column_name=column,
+                dimension="completeness",
+            )
+            metric_trends.append((f"{metric.get('table_name')}.{column}", trend))
+    return trends_page(metric_trends=metric_trends)
