@@ -464,6 +464,10 @@ def get_issues(
 # on an HTTP surface with no authentication.
 
 
+#: How often the screens that stay open refresh themselves, in seconds.
+_LIVE_SECONDS = 60
+
+
 def _screen_language(request: Request) -> Language:
     """The language this request's screens render in.
 
@@ -550,7 +554,7 @@ def _lang_switch(request: Request, language: Language) -> Raw:
     return element("div", link, toggle, attrs={"class": "lang-bar"})
 
 
-def _framed(html: str, switch: Raw, theme: str = "") -> str:
+def _framed(html: str, switch: Raw, theme: str = "", live: bool = False) -> str:
     """Insert the screen frame into a rendered page.
 
     The switch is frame, not content: the page functions in :mod:`dqt.ui.pages`
@@ -567,6 +571,11 @@ def _framed(html: str, switch: Raw, theme: str = "") -> str:
         theme: ``"dark"``, ``"light"``, or ``""`` for no preference. A valid
             theme is stamped on the ``<html>`` tag so the page opens in it
             before any script runs; the bootstrap then keeps it.
+        live: Mark the body for self-refreshing. The screens a DBA leaves
+            open on a second monitor -- the overview, the fleet -- re-fetch
+            themselves on a timer; the swap preserves scroll. Without JS the
+            pages simply stay as they are: live refresh enhances, it never
+            carries function (PLAN-VIZ-UI §2.4).
 
     Returns:
         The page with the switch at the top of the body.
@@ -576,7 +585,8 @@ def _framed(html: str, switch: Raw, theme: str = "") -> str:
     """
     if theme:
         html = html.replace("<html ", f'<html data-theme="{theme}" ', 1)
-    return html.replace("<body>", f"<body>{switch}", 1)
+    body_tag = f'<body data-live="{_LIVE_SECONDS}">' if live else "<body>"
+    return html.replace("<body>", f"{body_tag}{switch}", 1)
 
 
 @app.get("/ui", tags=["screens"], response_class=HTMLResponse)
@@ -610,6 +620,7 @@ def screen_overview(request: Request) -> str:
             ),
             switch,
             _screen_theme(request),
+            live=True,
         )
     run_id = str(latest["run_id"])
     return _framed(
@@ -623,6 +634,7 @@ def screen_overview(request: Request) -> str:
         ),
         switch,
         _screen_theme(request),
+        live=True,
     )
 
 
@@ -897,6 +909,7 @@ def screen_fleet(request: Request) -> str:
         fleet_page(fleet=get_fleet_summary(_store_path()), language=language),
         switch,
         _screen_theme(request),
+        live=True,
     )
 
 

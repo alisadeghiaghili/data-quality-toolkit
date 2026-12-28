@@ -299,6 +299,21 @@ def test_an_unknown_theme_is_ignored(client: TestClient) -> None:
     assert "<html data-theme" not in html
 
 
+def test_the_overview_and_fleet_refresh_themselves(client: TestClient) -> None:
+    """The two screens a DBA leaves open on a second monitor re-fetch
+    themselves; the script swaps the body and keeps the scroll position."""
+    assert 'data-live="60"' in client.get("/ui").text
+    assert 'data-live="60"' in client.get("/ui/fleet").text
+
+
+def test_other_screens_do_not_refresh_themselves(client: TestClient) -> None:
+    """Refresh is for the screens meant to stay open; reading a run is a
+    deliberate act and should not change under the reader. (The script
+    mentions data-live on every page -- it is the script that reads the
+    attribute -- so the assertion is on the body tag, not the string.)"""
+    assert "<body data-live" not in client.get("/ui/trends").text
+
+
 def test_every_screen_carries_a_theme_toggle_and_bootstrap(client: TestClient) -> None:
     """The toggle exists only when JS does: hidden by default, shown by the
     html.js class the pre-paint bootstrap adds. The bootstrap reads the URL,

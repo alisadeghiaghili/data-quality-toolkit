@@ -31,7 +31,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from dqt._html import Raw, document, element, table
+from dqt._html import Raw, collapsible, document, element, table
 from dqt._theme import STYLESHEET
 from dqt.common.models import get_args_of_dq_dimension
 from dqt.fonts import embedded_font_face
@@ -405,6 +405,14 @@ def run_page(
         if rows
         else element("p", translate("no_tables", language), attrs={"class": "empty"})
     )
+    # The table list folds: it is the explorer's reference material, and on
+    # a wide schema it is the longest block on the page. The summary carries
+    # the count, so a collapsed section still says how much it holds.
+    tables_block: object = (
+        collapsible(f"{translate('tables', language)} ({len(rows)})", body)
+        if rows
+        else element("div", element("h2", translate("tables", language)), body)
+    )
     heading = f"{translate('run', language)} {run['run_id']}"
 
     return _page(
@@ -431,9 +439,16 @@ def run_page(
             ),
             attrs={"class": "meta"},
         ),
-        element("h2", translate("tables", language)),
-        body,
-        _excluded_tables_section(excluded_tables, language),
+        tables_block,
+        (
+            collapsible(
+                f"{translate('excluded_tables', language)} ({len(excluded_tables)})",
+                _excluded_tables_section(excluded_tables, language),
+                open=False,
+            )
+            if excluded_tables
+            else Raw("")
+        ),
         element(
             "p",
             element(
@@ -863,6 +878,9 @@ def _excluded_tables_section(
     anything.  Empty when nothing was excluded -- most runs exclude nothing,
     and an empty panel would imply something is missing.
 
+    The heading lives in the caller's collapsible summary, which carries the
+    count; this renders the table itself.  The caller guards the empty case.
+
     Args:
         excluded_tables: Dropped tables, from ``get_run_excluded_tables``.
         language: Which language to render in.
@@ -873,9 +891,6 @@ def _excluded_tables_section(
     Example:
         section = _excluded_tables_section([], "en")
     """
-    if not excluded_tables:
-        return Raw("")
-
     rows: list[list[object]] = [
         [
             Raw(ltr_span(entry.get("schema_name") or "")),
@@ -884,16 +899,13 @@ def _excluded_tables_section(
         ]
         for entry in excluded_tables
     ]
-    return Raw(
-        element("h2", translate("excluded_tables", language))
-        + table(
-            [
-                translate("schema", language),
-                translate("table", language),
-                translate("reason", language),
-            ],
-            rows,
-        )
+    return table(
+        [
+            translate("schema", language),
+            translate("table", language),
+            translate("reason", language),
+        ],
+        rows,
     )
 
 

@@ -204,6 +204,13 @@ html.js .table-search {{
 html.js th {{ cursor: pointer; }}
 th[aria-sort="ascending"]::after {{ content: " \\25B2"; font-size: 0.7em; }}
 th[aria-sort="descending"]::after {{ content: " \\25BC"; font-size: 0.7em; }}
+/* Collapsible sections are native <details>: the fold is the browser's, so
+   keyboard access, printing and scripting-off are free. The summary is the
+   section heading, styled like one. */
+details > summary {{
+    cursor: pointer; font-weight: 600; color: var(--brand); margin: 16px 0 8px;
+}}
+details[open] > summary {{ margin-bottom: 8px; }}
 /* The wallboard: tiles per connection, coloured with the badge palette --
    one set of severity colours means one thing, in both delivery modes. */
 .wall {{

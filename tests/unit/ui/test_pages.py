@@ -232,6 +232,40 @@ class TestTheExplorerListsTables:
         assert "Excluded tables" in html
         assert "tmp_log" in html
 
+    def test_the_tables_section_is_collapsible_with_its_count(self) -> None:
+        """Folding is native <details>, and the summary carries the count so
+        a collapsed section still says how much it holds."""
+        html = run_page(
+            run=_run(),
+            tables=[{"table_name": "orders", "schema_name": "main", "issue_count": 3}],
+            dimension_scores=_SCORES,
+            issues_by_severity=_SEVERITIES,
+        )
+
+        assert "<details" in html
+        assert "Tables (1)" in html
+        assert "orders" in html
+
+    def test_excluded_tables_collapse_by_default(self) -> None:
+        """Reference material starts folded; the count in the summary is the
+        signal that something was excluded."""
+        html = run_page(
+            run=_run(),
+            tables=[],
+            dimension_scores=_SCORES,
+            issues_by_severity={},
+            excluded_tables=[
+                {
+                    "schema_name": "main",
+                    "table_name": "tmp_log",
+                    "reason": "table 'tmp_log' matches exclude_tables",
+                },
+            ],
+        )
+
+        assert "<details>" in html
+        assert "Excluded tables (1)" in html
+
 
 class TestTheFleetViewShowsEveryConnection:
     """The fleet screen: each connection's health at a glance."""
@@ -430,6 +464,13 @@ class TestSearchAndSort:
     def test_the_script_wires_sorting_and_search(self) -> None:
         assert "aria-sort" in SCREEN_SCRIPT
         assert "table-search" in SCREEN_SCRIPT
+
+    def test_the_script_swaps_bodies_on_live_pages(self) -> None:
+        """The overview and fleet re-fetch themselves; the swap keeps the
+        scroll position and re-wires the search inputs."""
+        assert "data-live" in SCREEN_SCRIPT
+        assert "DOMParser" in SCREEN_SCRIPT
+        assert "wireSearch" in SCREEN_SCRIPT
 
 
 class TestTheIssueListIsReadableAndBounded:

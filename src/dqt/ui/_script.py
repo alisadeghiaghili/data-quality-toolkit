@@ -10,9 +10,10 @@ pieces ship with every screen:
   can drive. With JS off there is no stamp, no toggle, and no flash: the
   page is already light and complete. If the bootstrap itself fails (a
   browser blocking storage), the same graceful path applies.
-- ``SCREEN_SCRIPT`` runs at the end of the body and wires the controls JS
-  owns -- today the theme toggle; sorting, search and live updates join it
-  as they land.
+- ``SCREEN_SCRIPT`` runs at the end of the body and wires everything JS
+  owns: the theme toggle, click-to-sort on every table, instant search on
+  the marked blocks, and -- on pages whose body carries ``data-live`` -- a
+  self-refresh that swaps in a re-fetched copy.
 
 Both are hand-written strings with no build step, shipped inside the page
 the way the stylesheet is: the screens stay self-contained (email, archive,
@@ -39,11 +40,17 @@ THEME_BOOTSTRAP = (
     "</script>"
 )
 
-#: End-of-body wiring for the controls JS owns. Event delegation keeps this
-#: working for controls rendered after load; the storage write is guarded
-#: for the same privacy-mode reason as the bootstrap.
+#: End-of-body wiring for the controls JS owns. Everything except the search
+#: listeners is event delegation on the document, so it survives the live
+#: swap untouched; the search inputs are re-rendered by the swap, so their
+#: wiring lives in ``wireSearch`` and runs again after each swap (the
+#: ``data-wired`` stamp keeps it idempotent). The storage writes are guarded
+#: for the same privacy-mode reason as the bootstrap; a failed refresh keeps
+#: the old content, because a screen that cannot update is still a screen
+#: that works.
 SCREEN_SCRIPT = (
     "<script>\n"
+    "(function(){"
     'document.addEventListener("click",function(ev){'
     'var b=ev.target.closest(".theme-toggle");'
     "if(!b)return;"
@@ -75,7 +82,10 @@ SCREEN_SCRIPT = (
     "});"
     "rows.forEach(function(r){tb.appendChild(r);});"
     "});"
+    "function wireSearch(){"
     'Array.prototype.forEach.call(document.querySelectorAll(".table-search"),function(inp){'
+    "if(inp.dataset.wired)return;"
+    'inp.dataset.wired="1";'
     'var blk=inp.closest(".table-block"),'
     'tb=blk&&blk.querySelector("table")&&blk.querySelector("table").tBodies[0];'
     "if(!tb)return;"
@@ -87,5 +97,21 @@ SCREEN_SCRIPT = (
     "});"
     "});"
     "});"
+    "}"
+    "wireSearch();"
+    'var live=document.body.getAttribute("data-live");'
+    "if(live){"
+    "setInterval(function(){"
+    "fetch(location.href).then(function(r){return r.text()}).then(function(html){"
+    'var doc=new DOMParser().parseFromString(html,"text/html"),'
+    "y=window.scrollY;"
+    "document.body.innerHTML=doc.body.innerHTML;"
+    "document.title=doc.title;"
+    "window.scrollTo(0,y);"
+    "wireSearch();"
+    "}).catch(function(){});"
+    "},parseInt(live,10)*1000);"
+    "}"
+    "})();"
     "</script>"
 )
