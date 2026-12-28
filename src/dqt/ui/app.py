@@ -553,7 +553,14 @@ def _lang_switch(request: Request, language: Language) -> Raw:
     )
     toggle = element(
         "button",
-        "\u25d0",
+        Raw(
+            '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" '
+            'fill="none" stroke="currentColor" stroke-width="2">'
+            '<circle cx="12" cy="12" r="9"></circle>'
+            '<path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" '
+            'stroke="none"></path>'
+            "</svg>"
+        ),
         attrs={
             "type": "button",
             "class": "theme-toggle",
@@ -584,7 +591,8 @@ def _lang_switch(request: Request, language: Language) -> Raw:
         element("button", translate("search", language), attrs={"type": "submit"}),
         attrs={"action": "/ui/search", "method": "get", "class": "search-form"},
     )
-    return element("div", form, link, toggle, attrs={"class": "lang-bar"})
+    wordmark = element("span", "DQT", attrs={"class": "wordmark"})
+    return element("div", wordmark, form, link, toggle, attrs={"class": "lang-bar"})
 
 
 def _framed(html: str, switch: Raw, theme: str = "", live: bool = False) -> str:

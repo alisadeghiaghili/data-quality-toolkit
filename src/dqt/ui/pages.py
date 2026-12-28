@@ -149,7 +149,7 @@ def _run_header(run: Mapping[str, Any], language: Language) -> Raw:
         element(
             "h1",
             f"{translate('run', language)} ",
-            Raw(ltr_span(run["run_id"])),
+            element("code", Raw(ltr_span(run["run_id"]))),
         ),
         element(
             "p",
@@ -159,7 +159,7 @@ def _run_header(run: Mapping[str, Any], language: Language) -> Raw:
             Raw(ltr_span(run.get("connection_id", ""))),
             Raw(" &middot; "),
             f"{translate('started', language)} ",
-            Raw(ltr_span(run.get("started_at", ""))),
+            _utc_time(run.get("started_at")),
             Raw(" &middot; DQT "),
             Raw(ltr_span(version)),
             attrs={"class": "meta"},
@@ -202,7 +202,7 @@ def _dimension_cards(
         )
         series = history.get(dimension, [])
         if len(series) >= 2:
-            points = [(str(point.get("when", "")), float(point["score"])) for point in series]
+            points = [(str(point.get("when", ""))[:10], float(point["score"])) for point in series]
             block = element(
                 "div",
                 block,
@@ -920,7 +920,7 @@ def dossier_page(
                             dossier={"history": [], "columns": [], "issues": []})
     """
     identity = f"{schema_name}.{table_name}" if schema_name else table_name
-    sections: list[object] = [element("h1", Raw(ltr_span(identity)))]
+    sections: list[object] = [element("h1", element("code", Raw(ltr_span(identity))))]
 
     sections.append(element("h2", translate("profiled_runs", language)))
     history = list(dossier.get("history", []))
@@ -1648,6 +1648,12 @@ def compare_page(
             (translate("overview", language), "/ui"),
             (translate("compare_runs", language), "/ui/compare"),
         ),
+        element(
+            "h1",
+            element("code", Raw(ltr_span(a_id))),
+            " vs ",
+            element("code", Raw(ltr_span(b_id))),
+        ),
         element("h2", translate("quality_by_dimension", language)),
         score_section,
         element("h2", translate("new_issues", language)),
@@ -1955,7 +1961,7 @@ def trends_page(
     figures = [
         _chart_block(
             trend_line(
-                [(str(row["when"]), float(row["score"])) for row in observations],
+                [(str(row["when"])[:10], float(row["score"])) for row in observations],
                 title=label,
             )
         )

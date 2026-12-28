@@ -99,6 +99,7 @@ CONTRAST_REQUIREMENTS: tuple[tuple[str, str, float], ...] = (
     ("err_ink", "err_bg", 4.5),
     # Graphical objects: bars against their track, marks against the page.
     ("brand", "track", 3.0),
+    ("ink", "track", 4.5),
     ("sev_info", "page", 3.0),
     ("sev_warning", "page", 3.0),
     ("sev_error", "page", 3.0),
@@ -155,20 +156,39 @@ body {{
     font-family: 'Segoe UI', Arial, sans-serif;
     background: var(--page); color: var(--ink); padding: 24px;
 }}
-h1 {{ font-size: 1.5rem; color: var(--brand); margin-bottom: 4px; }}
-h2 {{ font-size: 1.05rem; color: var(--brand); margin: 20px 0 8px; }}
-a {{ color: var(--brand); }}
+h1 {{ font-size: 1.45rem; color: var(--brand); margin-bottom: 6px; }}
+h2 {{ font-size: 1.02rem; color: var(--brand); margin: 28px 0 10px; }}
+a {{ color: var(--brand); text-underline-offset: 2px; }}
 a:focus-visible, [tabindex]:focus-visible {{
     outline: 3px solid var(--brand); outline-offset: 2px;
 }}
-nav {{ font-size: 0.85rem; margin-bottom: 12px; }}
-table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 0.88rem; }}
+nav {{ font-size: 0.83rem; margin-bottom: 14px; color: var(--muted); }}
+nav a {{ color: var(--muted); text-decoration: none; }}
+nav a:hover {{ color: var(--brand); text-decoration: underline; }}
+nav span {{ color: var(--ink); font-weight: 600; }}
+/* Tables are contained surfaces, not floating rules: one border, one
+   radius, tabular numerals so columns line up down the page. */
+table {{
+    width: 100%; border-collapse: separate; border-spacing: 0;
+    margin-bottom: 16px; font-size: 0.88rem;
+    background: var(--stripe); border: 1px solid var(--rule);
+    border-radius: 10px; overflow: hidden;
+}}
 th {{
     background: var(--brand); color: var(--on-brand);
     padding: 8px 12px; text-align: start;
 }}
-td {{ padding: 7px 12px; border-bottom: 1px solid var(--rule); }}
-tr:nth-child(even) td {{ background: var(--stripe); }}
+td {{
+    padding: 7px 12px; border-bottom: 1px solid var(--rule);
+    font-variant-numeric: tabular-nums;
+}}
+tr:last-child td {{ border-bottom: none; }}
+tr:nth-child(even) td {{ background: var(--track); }}
+code {{
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 0.86em; color: var(--ink); background: var(--track);
+    border: 1px solid var(--rule); border-radius: 5px; padding: 1px 6px;
+}}
 .badge {{
     display: inline-block; padding: 2px 8px; border-radius: 12px;
     font-size: 0.78rem; font-weight: 600;
@@ -178,27 +198,46 @@ tr:nth-child(even) td {{ background: var(--stripe); }}
 .err {{ background: var(--err-bg); color: var(--err-ink); }}
 .meta {{ font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; }}
 .empty {{ font-size: 0.9rem; color: var(--muted); padding: 8px 0; }}
-/* The language switch: frame, not content -- every page carries it, and
-   "end" flips it to the correct side under RTL without a second rule. */
-.lang-bar {{ text-align: end; margin-bottom: 6px; }}
-.lang-switch {{ font-size: 0.8rem; color: var(--muted); }}
-.search-form {{ display: inline-block; margin-inline-end: 12px; }}
-.frame-search {{
-    padding: 2px 8px; border: 1px solid var(--rule); border-radius: 8px;
-    font-size: 0.8rem; background: var(--page); color: var(--ink);
+/* The frame: one full-bleed bar carrying the wordmark and the controls --
+   search, language, theme -- instead of three controls floating in a
+   corner. "end" keeps the controls at the reading end under RTL. */
+.lang-bar {{
+    display: flex; align-items: center; gap: 10px;
+    margin: -24px -24px 20px; padding: 10px 24px;
+    background: var(--stripe); border-bottom: 1px solid var(--rule);
 }}
+.wordmark {{
+    font-weight: 800; color: var(--brand); font-size: 1rem;
+    letter-spacing: 0.02em;
+}}
+.lang-switch {{ font-size: 0.82rem; color: var(--muted); }}
+.lang-switch:hover {{ color: var(--brand); }}
+.search-form {{
+    display: inline-flex; align-items: center; gap: 6px;
+    margin-inline-start: auto;
+}}
+.frame-search {{
+    padding: 5px 10px; border: 1px solid var(--rule); border-radius: 8px;
+    font-size: 0.82rem; background: var(--page); color: var(--ink);
+}}
+.frame-search::placeholder {{ color: var(--muted); }}
 .search-form button {{
-    padding: 2px 8px; border: 1px solid var(--rule); border-radius: 8px;
-    background: none; cursor: pointer; font-size: 0.8rem; color: inherit;
+    padding: 5px 10px; border: 1px solid var(--rule); border-radius: 8px;
+    background: none; cursor: pointer; font-size: 0.82rem; color: inherit;
+}}
+.search-form button:hover, .theme-toggle:hover {{
+    border-color: var(--brand); color: var(--brand);
 }}
 /* The theme toggle exists only when the bootstrap script ran: without JS
    there is nothing to flip the theme, and a button that does nothing is a
    lie. "html.js" is the bootstrap's own stamp. */
 .theme-toggle {{ display: none; }}
 html.js .theme-toggle {{
-    display: inline-block; background: none; cursor: pointer;
-    border: 1px solid var(--rule); border-radius: 12px; padding: 1px 8px;
-    font-size: 0.85rem; color: inherit; margin-inline-start: 8px;
+    display: inline-flex; align-items: center; background: none;
+    cursor: pointer; border: 1px solid var(--rule); border-radius: 8px;
+    padding: 4px 7px; color: inherit;
+}}
+.theme-toggle svg {{ display: block; }}
 }}
 /* Instant search: the input is server-rendered (its placeholder is
    translated) and hidden until JS can wire it; sorting needs no markup --
@@ -229,6 +268,12 @@ details[open] > summary {{ margin-bottom: 8px; }}
     h1 {{ font-size: 1.2rem; }}
     table {{ font-size: 0.78rem; }}
     td, th {{ padding: 5px 6px; }}
+    .lang-bar {{
+        margin: -10px -10px 14px; padding: 8px 10px;
+        flex-wrap: wrap; row-gap: 8px;
+    }}
+    .lang-switch {{ margin-inline-start: auto; }}
+    .search-form {{ order: 2; width: 100%; margin-inline-start: 0; }}
 }}
 /* The wallboard: tiles per connection, coloured with the badge palette --
    one set of severity colours means one thing, in both delivery modes. */
@@ -236,7 +281,7 @@ details[open] > summary {{ margin-bottom: 8px; }}
     display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
     gap: 16px; margin-bottom: 16px;
 }}
-.tile {{ border-radius: 10px; padding: 18px; }}
+.tile {{ border-radius: 10px; padding: 18px; border: 1px solid var(--rule); }}
 .wall-name {{
     font-size: 1.15rem; font-weight: 700; word-break: break-all; margin-bottom: 6px;
 }}
@@ -254,16 +299,41 @@ details[open] > summary {{ margin-bottom: 8px; }}
 .dqt-scorecard, .dqt-score-bar {{ vertical-align: middle; }}
 .dqt-unmeasured {{ display: none; }}
 .dqt-bar-label, .dqt-bar-value {{ font-size: 11px; fill: var(--ink); }}
-.dqt-figure {{ margin: 0 0 12px 0; }}
+.dqt-figure {{
+    margin: 0 0 12px 0; background: var(--stripe);
+    border: 1px solid var(--rule); border-radius: 10px; padding: 14px;
+}}
 /* The text equivalent is shown, not hidden. A sighted reader gets the numbers
-   without hovering, and nothing has to be maintained twice. */
-.dqt-chart-text {{ font-size: 0.78rem; color: var(--muted); margin-top: 2px; }}
-.dqt-cards {{ display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }}
+   without hovering, and nothing has to be maintained twice. It is a caption,
+   not a headline: small, muted, quiet next to the chart it describes. */
+.dqt-chart-text {{
+    font-size: 0.74rem; color: var(--muted); margin-top: 8px; line-height: 1.45;
+}}
+/* Dimension cards: one uniform tile per dimension, chart and sparkline
+   stacked inside, on a grid that fills the width evenly. */
+.dqt-cards {{
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+    gap: 12px; margin-bottom: 16px;
+}}
+.dqt-cards > * {{
+    background: var(--stripe); border: 1px solid var(--rule);
+    border-radius: 10px; padding: 12px;
+}}
+.dqt-cards > * .dqt-figure {{ background: none; border: none; padding: 0; margin: 0; }}
+.dqt-cards > * .dqt-figure + .dqt-figure {{ margin-top: 10px; }}
 .dqt-severity {{ vertical-align: middle; margin-inline-end: 4px; }}
 .dqt-severity-info {{ fill: var(--sev-info); }}
 .dqt-severity-warning {{ fill: var(--sev-warning); }}
 .dqt-severity-error {{ fill: var(--sev-error); }}
 .dqt-severity-critical {{ fill: var(--sev-critical); }}
+/* The parts the browser draws by default still carry the design: text
+   selection, the caret, and scrollbars. */
+::selection {{ background: var(--brand); color: var(--on-brand); }}
+input, select, textarea {{ caret-color: var(--brand); }}
+* {{ scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }}
+::-webkit-scrollbar {{ width: 10px; height: 10px; }}
+::-webkit-scrollbar-thumb {{ background: var(--rule); border-radius: 5px; }}
+::-webkit-scrollbar-track {{ background: transparent; }}
 @media print {{
     body {{ background: {colour["on_brand"]}; padding: 0; }}
     th {{
