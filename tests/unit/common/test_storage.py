@@ -664,9 +664,7 @@ class TestConcurrentWriters:
             status="success",
         )
 
-    def test_a_writer_waits_out_a_locked_store_instead_of_failing(
-        self, tmp_path: Path
-    ) -> None:
+    def test_a_writer_waits_out_a_locked_store_instead_of_failing(self, tmp_path: Path) -> None:
         """An open transaction holds the write lock; a concurrent fleet run's
         writer queues behind it instead of raising "database is locked"."""
         database = tmp_path / "locked.db"
@@ -710,17 +708,13 @@ class TestConcurrentWriters:
             barrier.wait()
             RunStore(db_path=database).save_run(self._result(run_id))
 
-        threads = [
-            threading.Thread(target=save, args=(f"run-{i}",)) for i in range(count)
-        ]
+        threads = [threading.Thread(target=save, args=(f"run-{i}",)) for i in range(count)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(timeout=30)
 
-        loaded = {
-            row["run_id"] for row in RunStore(db_path=database).load_runs(limit=10)
-        }
+        loaded = {row["run_id"] for row in RunStore(db_path=database).load_runs(limit=10)}
         assert loaded == {f"run-{i}" for i in range(count)}
 
 

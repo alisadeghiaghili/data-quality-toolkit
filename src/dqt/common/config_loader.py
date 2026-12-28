@@ -414,8 +414,7 @@ def load_fleet_members(path: str | Path) -> list[Path]:
     if not isinstance(data, dict) or set(data) != {"members"}:
         shape = sorted(data) if isinstance(data, dict) else type(data).__name__
         raise ValueError(
-            f"Fleet file {source} must contain exactly one top-level key, "
-            f"'members', got {shape}."
+            f"Fleet file {source} must contain exactly one top-level key, 'members', got {shape}."
         )
     members = data["members"]
     if not isinstance(members, list) or not members:
@@ -429,8 +428,7 @@ def load_fleet_members(path: str | Path) -> list[Path]:
     # Relative members name files beside the fleet file, not files in the
     # caller's working directory: a fleet travels with its members.
     return [
-        Path(member) if Path(member).is_absolute() else source.parent / member
-        for member in members
+        Path(member) if Path(member).is_absolute() else source.parent / member for member in members
     ]
 
 
