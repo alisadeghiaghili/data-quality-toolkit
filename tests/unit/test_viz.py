@@ -33,6 +33,8 @@ import pytest
 from dqt.viz import (
     BAR_CHART_TRACK,
     SCORE_BAR_TRACK,
+    SPARK_HEIGHT,
+    SPARK_WIDTH,
     TREND_HEIGHT,
     TREND_PADDING,
     TREND_WIDTH,
@@ -41,6 +43,7 @@ from dqt.viz import (
     score_bar,
     scorecard,
     severity_indicator,
+    sparkline,
     trend_line,
 )
 
@@ -303,3 +306,32 @@ class TestManyCategoriesStayReadable:
 
         assert "no data" in chart.text.lower()
         assert "<rect" not in chart.svg
+
+
+class TestSparkline:
+    """The scorecard's mini trend: trend_line's honesty, card-sized."""
+
+    def test_two_points_draw_a_line(self) -> None:
+        chart = sparkline([("2026-09-01", 0.5), ("2026-09-02", 0.9)], title="completeness")
+
+        assert "<polyline" in chart.svg
+        assert "dqt-spark-line" in chart.svg
+        assert chart.text  # the text equivalent always rides along
+
+    def test_one_point_is_not_a_trend_either(self) -> None:
+        chart = sparkline([("2026-09-01", 0.9)], title="completeness")
+
+        assert "no data" in chart.text.lower()
+        assert "polyline" not in chart.svg
+
+    def test_scores_outside_the_unit_interval_are_refused(self) -> None:
+        with pytest.raises(ValueError, match="between 0 and 1"):
+            sparkline([("a", 1.5), ("b", 0.5)], title="t")
+
+    def test_it_is_card_sized(self) -> None:
+        """A sparkline that does not fit inside a scorecard is just a small
+        trend chart in the wrong place."""
+        chart = sparkline([("a", 0.5), ("b", 0.6)], title="t")
+
+        assert f'width="{SPARK_WIDTH}"' in chart.svg
+        assert f'height="{SPARK_HEIGHT}"' in chart.svg

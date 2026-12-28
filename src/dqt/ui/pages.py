@@ -38,7 +38,15 @@ from dqt.fonts import embedded_font_face
 from dqt.i18n import Language, ltr_span, translate
 from dqt.ui._script import SCREEN_SCRIPT, THEME_BOOTSTRAP
 from dqt.ui.health import age_hours, parse_started_at
-from dqt.viz import Chart, bar_chart, score_bar, scorecard, severity_indicator, trend_line
+from dqt.viz import (
+    Chart,
+    bar_chart,
+    score_bar,
+    scorecard,
+    severity_indicator,
+    sparkline,
+    trend_line,
+)
 
 __all__ = [
     "fleet_page",
@@ -159,16 +167,26 @@ def _run_header(run: Mapping[str, Any], language: Language) -> Raw:
     )
 
 
-def _dimension_cards(scores: Mapping[str, float | None], language: Language) -> Raw:
+def _dimension_cards(
+    scores: Mapping[str, float | None],
+    language: Language,
+    trends: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> Raw:
     """Render one scorecard per dimension, measured or not.
 
     Every dimension in the vocabulary appears, including the ones nothing
     measured. Showing only what was measured invites a reader to assume the
     rest was fine.
 
+    A dimension with history -- two or more runs, because one reading is not
+    a direction -- gets a sparkline under its scorecard: the number answers
+    "how are we", the line answers "which way are we going".
+
     Args:
         scores: Score per dimension; a missing or None entry means nothing
             measured it.
+        trends: Per-dimension score history, oldest first, from
+            ``get_dimension_score_history``; absent means no sparklines.
 
     Returns:
         The section markup.
@@ -176,10 +194,21 @@ def _dimension_cards(scores: Mapping[str, float | None], language: Language) -> 
     Example:
         cards = _dimension_cards({"completeness": 0.5})
     """
-    cards = [
-        _chart_block(scorecard(translate(dimension, language), score=scores.get(dimension)))
-        for dimension in sorted(get_args_of_dq_dimension())
-    ]
+    history = trends or {}
+    cards: list[object] = []
+    for dimension in sorted(get_args_of_dq_dimension()):
+        block: object = _chart_block(
+            scorecard(translate(dimension, language), score=scores.get(dimension))
+        )
+        series = history.get(dimension, [])
+        if len(series) >= 2:
+            points = [(str(point.get("when", "")), float(point["score"])) for point in series]
+            block = element(
+                "div",
+                block,
+                _chart_block(sparkline(points, title=translate(dimension, language))),
+            )
+        cards.append(block)
     return element(
         "section",
         element("h2", translate("quality_by_dimension", language)),
@@ -269,6 +298,7 @@ def overview_page(
     dimension_scores: Mapping[str, float | None],
     issues_by_severity: Mapping[str, int],
     issues_by_dimension: Mapping[str, int],
+    dimension_trends: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     language: Language = "en",
 ) -> str:
     """Render the overview: how is this run, and where do I look first.
@@ -279,6 +309,8 @@ def overview_page(
         dimension_scores: Score per dimension; absent means not measured.
         issues_by_severity: Issue counts by severity.
         issues_by_dimension: Issue counts by dimension.
+        dimension_trends: Per-dimension score history, oldest first, from
+            ``get_dimension_score_history``; absent means no sparklines.
         language: Which language to render in. Persian lays the page out
             right-to-left, but identifiers and numbers keep their own
             direction -- a reordered table name is wrong while still looking
@@ -337,7 +369,7 @@ def overview_page(
             " · ",
             element("a", translate("wall", language), attrs={"href": "/ui/wall"}),
         ),
-        _dimension_cards(dimension_scores, language),
+        _dimension_cards(dimension_scores, language, dimension_trends),
         _counts_chart(
             issues_by_dimension,
             title=translate("issues_by_dimension", language),
@@ -500,6 +532,28 @@ def _searchable_table(
     )
 
 
+def _fleet_score_cell(entry: Mapping[str, Any]) -> Raw:
+    """The fleet's score cell: the newest run's rollup mean, or n/a.
+
+    A number, not a bar: this column is for scanning down many connections,
+    and ``0.87`` reads faster than a rectangle at that density -- plus the
+    table's sort script needs text it can parse.
+
+    Args:
+        entry: One fleet row, from ``get_fleet_summary``.
+
+    Returns:
+        The cell markup.
+
+    Example:
+        cell = _fleet_score_cell({"latest_score": 0.87})
+    """
+    score = entry.get("latest_score")
+    if not isinstance(score, int | float):
+        return Raw("n/a")
+    return Raw(ltr_span(f"{float(score):.2f}"))
+
+
 def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en") -> str:
     """Render the fleet view: every connection's health at a glance.
 
@@ -525,6 +579,7 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
             entry.get("run_count", 0),
             entry.get("failed_count", 0),
             _status_badge(str(entry.get("latest_status", "")), language),
+            _fleet_score_cell(entry),
             element(
                 "a",
                 Raw(ltr_span(str(entry.get("latest_started_at") or ""))),
@@ -540,6 +595,7 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
                 translate("runs", language),
                 translate("failed_label", language),
                 translate("status", language),
+                translate("score", language),
                 translate("last_run", language),
             ],
             rows,

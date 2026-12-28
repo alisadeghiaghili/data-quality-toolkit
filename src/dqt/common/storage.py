@@ -854,7 +854,9 @@ class RunStore:
         Returns:
             Plain dicts ordered by ``connection_id``, each carrying
             ``connection_id``, ``run_count``, ``failed_count``,
-            ``latest_run_id``, ``latest_status`` and ``latest_started_at``.
+            ``latest_run_id``, ``latest_status``, ``latest_started_at`` and
+            ``latest_score`` (the newest run's mean run-level rollup, or
+            ``None`` when it rolled nothing up).
             Empty when no run has been stored.
 
         Example:
@@ -867,7 +869,12 @@ class RunStore:
                 latest.status        AS latest_status,
                 latest.started_at    AS latest_started_at,
                 counts.run_count     AS run_count,
-                counts.failed_count  AS failed_count
+                counts.failed_count  AS failed_count,
+                (SELECT AVG(m.score)
+                 FROM run_metrics AS m
+                 WHERE m.run_id = latest.run_id
+                   AND json_extract(m.metadata, '$.scope') = 'run'
+                )                     AS latest_score
             FROM (
                 SELECT connection_id, run_id, status, started_at,
                        ROW_NUMBER() OVER (
@@ -888,6 +895,48 @@ class RunStore:
         """
         with self._transaction() as conn:
             rows = conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def load_dimension_score_history(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Run-level dimension scores for the newest runs, oldest first.
+
+        The sparkline data: one row per (run, dimension) rollup, so a screen
+        can draw where each dimension has been moving rather than only where
+        it stands. Only ``scope == "run"`` rows qualify -- a column-level
+        score would make the line mean one column, not the run.
+
+        One round-trip: a CTE picks the newest runs by ``started_at``, then
+        their rollups are read in a single join. The cost grows with the
+        window (``limit`` runs), never with the whole store; ``runs`` is
+        small by nature -- one row per scheduled run.
+
+        Args:
+            limit: How many newest runs to include.  Defaults to ``20``.
+
+        Returns:
+            Plain dicts with ``started_at``, ``dimension`` and ``score``,
+            oldest first.  Empty when no run has been stored.
+
+        Example:
+            history = store.load_dimension_score_history(limit=10)
+        """
+        sql = """
+            WITH recent AS (
+                SELECT run_id, started_at
+                FROM runs
+                ORDER BY started_at DESC
+                LIMIT ?
+            )
+            SELECT recent.started_at AS started_at,
+                   m.dimension       AS dimension,
+                   m.score           AS score
+            FROM run_metrics AS m
+            JOIN recent ON recent.run_id = m.run_id
+            WHERE json_extract(m.metadata, '$.scope') = 'run'
+            ORDER BY recent.started_at
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     def load_metrics(

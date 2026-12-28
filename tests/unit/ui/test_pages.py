@@ -166,6 +166,36 @@ class TestTheOverviewAnswersItsQuestion:
         """The wallboard is one click from the hub, like trends and fleet."""
         assert "/ui/wall" in _overview()
 
+    def test_the_overview_draws_a_sparkline_where_history_exists(self) -> None:
+        """The dimension cards show the trend, not only the current score:
+        two or more runs make a direction, one does not."""
+        html = overview_page(
+            runs=[_RUN],
+            run=_RUN,
+            dimension_scores={"completeness": 0.9},
+            issues_by_severity={},
+            issues_by_dimension={},
+            dimension_trends={
+                "completeness": [
+                    {"when": "2026-09-01", "score": 0.5},
+                    {"when": "2026-09-02", "score": 0.9},
+                ]
+            },
+        )
+
+        assert 'class="dqt-spark"' in html
+
+    def test_a_dimension_without_history_gets_no_sparkline(self) -> None:
+        html = overview_page(
+            runs=[_RUN],
+            run=_RUN,
+            dimension_scores={"completeness": 0.9},
+            issues_by_severity={},
+            issues_by_dimension={},
+        )
+
+        assert 'class="dqt-spark"' not in html
+
     def test_the_connection_is_named(self) -> None:
         """A DBA with several connections needs to know which one this is."""
         assert "warehouse" in _overview()
@@ -293,6 +323,19 @@ class TestTheFleetViewShowsEveryConnection:
     def test_an_empty_fleet_says_so(self) -> None:
         """No runs recorded is an answer, not a blank page."""
         assert "no runs" in fleet_page(fleet=[]).lower()
+
+    def test_the_fleet_table_shows_the_latest_score(self) -> None:
+        """The score column: the newest run's rollup mean, a number a DBA
+        can scan and the table script can sort."""
+        html = fleet_page(fleet=[{**_entry("conn-a"), "latest_score": 0.87}])
+
+        assert "0.87" in html
+        assert translate("score", "en") in html
+
+    def test_a_connection_without_rollups_shows_na(self) -> None:
+        html = fleet_page(fleet=[{**_entry("conn-a"), "latest_score": None}])
+
+        assert "n/a" in html
 
 
 def _entry(

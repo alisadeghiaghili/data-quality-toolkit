@@ -280,6 +280,35 @@ def get_fleet_summary(store_path: str | Path) -> list[dict[str, Any]]:
     return _store(store_path).load_fleet_summary()
 
 
+def get_dimension_score_history(
+    store_path: str | Path, *, limit: int = 20
+) -> dict[str, list[dict[str, Any]]]:
+    """Return run-level dimension scores across recent runs, grouped per dimension.
+
+    The sparkline feed for the overview: each dimension maps to its rollup
+    scores oldest first, the order a line chart wants. A dimension with no
+    rollups in the window is simply absent -- the page draws no line rather
+    than a flat, reassuring one.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        limit: How many newest runs to include.
+
+    Returns:
+        Dimension name -> list of ``{"when", "score"}`` points, oldest first.
+
+    Example:
+        trends = get_dimension_score_history("dqt_runs.db", limit=10)
+    """
+    rows = _store(store_path).load_dimension_score_history(limit=limit)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["dimension"]), []).append(
+            {"when": row["started_at"], "score": row["score"]}
+        )
+    return grouped
+
+
 def get_rule_history(
     store_path: str | Path, rule_name: str, limit: int = 50
 ) -> list[dict[str, Any]]:

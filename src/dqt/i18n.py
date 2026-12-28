@@ -85,6 +85,7 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
     "stale": {"en": "stale", "fa": "کهنه"},
     "dark_mode": {"en": "Dark mode", "fa": "حالت تاریک"},
     "search": {"en": "Search…", "fa": "جست‌وجو…"},
+    "score": {"en": "Score", "fa": "نمره"},
     "last_run": {"en": "Last run", "fa": "آخرین اجرا"},
     "issues": {"en": "Issues", "fa": "مسائل"},
     "tables": {"en": "Tables", "fa": "جدول‌ها"},

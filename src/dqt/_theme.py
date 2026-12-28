@@ -230,6 +230,8 @@ details[open] > summary {{ margin-bottom: 8px; }}
    and the screens. */
 .dqt-track {{ fill: var(--track); }}
 .dqt-fill, .dqt-bar {{ fill: var(--brand); }}
+.dqt-trend-line {{ stroke: var(--brand); stroke-width: 2; fill: none; }}
+.dqt-spark-line {{ stroke: var(--brand); stroke-width: 2; fill: none; }}
 .dqt-scorecard, .dqt-score-bar {{ vertical-align: middle; }}
 .dqt-unmeasured {{ display: none; }}
 .dqt-bar-label, .dqt-bar-value {{ font-size: 11px; fill: var(--ink); }}

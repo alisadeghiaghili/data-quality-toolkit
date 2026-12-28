@@ -294,6 +294,109 @@ class TestFleetSummary:
         """No runs means no connections: an empty list, not an error."""
         assert store.load_fleet_summary() == []
 
+    def test_load_fleet_summary_carries_the_latest_score(self, store: RunStore) -> None:
+        """The fleet's score column: the newest run's mean run-level rollup."""
+        result = self._result("run-a1", "conn-a", 1)
+        result.metrics = [
+            DQMetric(
+                run_id="run-a1",
+                dimension="completeness",
+                score=0.8,
+                metadata={"scope": "run", "rolled_up_from": 2},
+            ),
+            DQMetric(
+                run_id="run-a1",
+                dimension="validity",
+                score=0.9,
+                metadata={"scope": "run", "rolled_up_from": 2},
+            ),
+        ]
+        store.save_run(result)
+
+        summary = store.load_fleet_summary()
+
+        assert summary[0]["latest_score"] == pytest.approx(0.85)
+
+    def test_latest_score_is_none_without_run_level_rollups(self, store: RunStore) -> None:
+        """A run that rolled nothing up has no score to show -- None, not 0."""
+        store.save_run(self._result("run-a1", "conn-a", 1))
+
+        summary = store.load_fleet_summary()
+
+        assert summary[0]["latest_score"] is None
+
+
+class TestDimensionScoreHistory:
+    """The sparkline data: run-level rollups for the newest runs."""
+
+    @staticmethod
+    def _run_with_rollups(run_id: str, day: int, scores: dict[str, float]) -> PipelineResult:
+        """A run whose metrics are run-scope rollups, as the pipeline stores them."""
+        return PipelineResult(
+            run_id=run_id,
+            connection_id="conn-a",
+            started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+            status="success",
+            metrics=[
+                DQMetric(
+                    run_id=run_id,
+                    dimension=dimension,
+                    score=score,
+                    metadata={"scope": "run", "rolled_up_from": 3},
+                )
+                for dimension, score in scores.items()
+            ],
+        )
+
+    def test_history_returns_oldest_first(self, store: RunStore) -> None:
+        store.save_run(self._run_with_rollups("run-1", 1, {"completeness": 0.5}))
+        store.save_run(self._run_with_rollups("run-2", 2, {"completeness": 0.9}))
+
+        rows = store.load_dimension_score_history()
+
+        assert [row["score"] for row in rows] == [0.5, 0.9]
+        assert {row["dimension"] for row in rows} == {"completeness"}
+        assert str(rows[0]["started_at"]).startswith("2026-07-01")
+
+    def test_limit_picks_the_newest_runs(self, store: RunStore) -> None:
+        for day in (1, 2, 3):
+            store.save_run(self._run_with_rollups(f"run-{day}", day, {"validity": 0.5}))
+
+        rows = store.load_dimension_score_history(limit=2)
+
+        assert len(rows) == 2
+        assert str(rows[0]["started_at"]).startswith("2026-07-02")
+
+    def test_an_empty_store_has_no_history(self, store: RunStore) -> None:
+        assert store.load_dimension_score_history() == []
+
+    def test_column_level_scores_are_not_history(self, store: RunStore) -> None:
+        """Only run-scope rollups feed the sparkline; a column score would
+        make the line mean one column, not the run."""
+        store.save_run(
+            PipelineResult(
+                run_id="run-1",
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id="run-1",
+                        dimension="completeness",
+                        score=0.5,
+                        schema_name="main",
+                        table_name="t",
+                        column_name="c",
+                        metadata={},
+                    )
+                ],
+            )
+        )
+
+        assert store.load_dimension_score_history() == []
+
 
 class TestSaveRunIsStrictAboutConstraints:
     """NEW-Y: a save the schema refuses raises — it never silently drops rows.

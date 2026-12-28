@@ -20,6 +20,7 @@ import pytest
 from dqt.common.models import DQIssue, DQMetric, PipelineResult, RuleRunResult
 from dqt.common.storage import RunStore
 from dqt.ui.api import (
+    get_dimension_score_history,
     get_rule_history,
     get_run_issues,
     get_run_metrics,
@@ -326,3 +327,44 @@ def test_metric_score_trend_is_chronological_for_trend_line(tmp_path: Path) -> N
     assert [row["score"] for row in trend] == [0.25, 0.5, 1.0]
     assert [row["run_id"] for row in trend] == ["run-old", "run-mid", "run-new"]
     assert all({"run_id", "when", "score"} <= set(row) for row in trend)
+
+
+def test_get_dimension_score_history_groups_per_dimension_oldest_first(tmp_path: Path) -> None:
+    """The sparkline feed: run-level rollups grouped per dimension, oldest
+    first -- the page draws the line in the order the runs happened."""
+    db = tmp_path / "history.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    for run_id, day, completeness, validity in (
+        ("run-old", 1, 0.5, 0.4),
+        ("run-new", 2, 0.9, 0.8),
+    ):
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="c",
+                started_at=datetime(2026, 7, day, 10, tzinfo=UTC),
+                ended_at=datetime(2026, 7, day, 10, 5, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        score=completeness,
+                        metadata={"scope": "run", "rolled_up_from": 2},
+                    ),
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="validity",
+                        score=validity,
+                        metadata={"scope": "run", "rolled_up_from": 2},
+                    ),
+                ],
+            )
+        )
+
+    grouped = get_dimension_score_history(db)
+
+    assert set(grouped) == {"completeness", "validity"}
+    assert [point["score"] for point in grouped["completeness"]] == [0.5, 0.9]
+    assert str(grouped["completeness"][0]["when"]).startswith("2026-07-01")

@@ -67,6 +67,7 @@ from dqt._html import Raw, element
 from dqt.i18n import Language, translate
 from dqt.ui.api import (
     get_column_details,
+    get_dimension_score_history,
     get_dimension_scores,
     get_fleet_summary,
     get_health_report,
@@ -630,6 +631,7 @@ def screen_overview(request: Request) -> str:
             dimension_scores=dict(get_dimension_scores(store, run_id)),
             issues_by_severity=get_issue_counts_by_severity(store, run_id),
             issues_by_dimension=get_issue_counts_by_dimension(store, run_id),
+            dimension_trends=get_dimension_score_history(store),
             language=language,
         ),
         switch,
