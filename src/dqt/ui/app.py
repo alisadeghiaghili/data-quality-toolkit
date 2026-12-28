@@ -64,7 +64,7 @@ except ImportError:
 
 from dqt import __version__
 from dqt._html import Raw, element
-from dqt.i18n import Language
+from dqt.i18n import Language, translate
 from dqt.ui.api import (
     get_column_details,
     get_dimension_scores,
@@ -485,6 +485,28 @@ def _screen_language(request: Request) -> Language:
     return "fa" if request.query_params.get("lang") == "fa" else "en"
 
 
+def _screen_theme(request: Request) -> str:
+    """The theme this request's screens open with: ``?theme=dark|light``.
+
+    Anything else -- missing, blank, unknown -- is no preference, and the
+    page opens in whatever the bootstrap resolves (saved preference, then
+    the OS). The theme is a query string for the same reason the language
+    is: a link to a screen is a link to that screen as it looks, scripts
+    off included.
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        ``"dark"``, ``"light"``, or ``""`` for no preference.
+
+    Example:
+        theme = _screen_theme(request)
+    """
+    theme = request.query_params.get("theme", "")
+    return theme if theme in ("dark", "light") else ""
+
+
 def _lang_switch(request: Request, language: Language) -> Raw:
     """The frame element toggling this page to the other language.
 
@@ -493,12 +515,16 @@ def _lang_switch(request: Request, language: Language) -> Raw:
     an endonym: a language switcher names itself in the language it switches
     to, so «فارسی» and «English» carry no translatable content of their own.
 
+    The theme toggle rides in the same bar: it is only *visible* when the
+    bootstrap script ran (CSS hides it otherwise), because without JS there
+    is nothing to flip the theme and a button that does nothing is a lie.
+
     Args:
         request: The incoming request.
         language: The language the page is currently in.
 
     Returns:
-        A div holding the switch link, for :func:`_framed` to insert.
+        A div holding the switch link and the theme toggle.
 
     Example:
         switch = _lang_switch(request, "en")
@@ -511,28 +537,45 @@ def _lang_switch(request: Request, language: Language) -> Raw:
         label,
         attrs={"href": f"{request.url.path}?{urlencode(params)}", "class": "lang-switch"},
     )
-    return element("div", link, attrs={"class": "lang-bar"})
+    toggle = element(
+        "button",
+        "\u25d0",
+        attrs={
+            "type": "button",
+            "class": "theme-toggle",
+            "aria-label": translate("dark_mode", language),
+            "title": translate("dark_mode", language),
+        },
+    )
+    return element("div", link, toggle, attrs={"class": "lang-bar"})
 
 
-def _framed(html: str, switch: Raw) -> str:
-    """Insert the language switch at the top of a rendered page body.
+def _framed(html: str, switch: Raw, theme: str = "") -> str:
+    """Insert the screen frame into a rendered page.
 
     The switch is frame, not content: the page functions in :mod:`dqt.ui.pages`
     stay pure and never hear about it. :func:`dqt._html.document` emits
     exactly one unescaped ``<body>`` tag per page -- every other occurrence
     inside content is escaped by the builder -- so the insertion point is
-    deterministic, and the screen tests pin the result.
+    deterministic, and the screen tests pin the result. The ``<html`` tag is
+    the same story: it carries the language and direction, nothing else, so
+    one unescaped occurrence is the theme's insertion point too.
 
     Args:
         html: The rendered page.
         switch: The frame element to insert.
+        theme: ``"dark"``, ``"light"``, or ``""`` for no preference. A valid
+            theme is stamped on the ``<html>`` tag so the page opens in it
+            before any script runs; the bootstrap then keeps it.
 
     Returns:
         The page with the switch at the top of the body.
 
     Example:
-        framed = _framed(page_html, _lang_switch(request, "en"))
+        framed = _framed(page_html, _lang_switch(request, "en"), "dark")
     """
+    if theme:
+        html = html.replace("<html ", f'<html data-theme="{theme}" ', 1)
     return html.replace("<body>", f"<body>{switch}", 1)
 
 
@@ -566,6 +609,7 @@ def screen_overview(request: Request) -> str:
                 language=language,
             ),
             switch,
+            _screen_theme(request),
         )
     run_id = str(latest["run_id"])
     return _framed(
@@ -578,6 +622,7 @@ def screen_overview(request: Request) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )
 
 
@@ -821,7 +866,11 @@ def screen_trends(request: Request) -> str:
                 dimension="completeness",
             )
             metric_trends.append((f"{metric.get('table_name')}.{column}", trend))
-    return _framed(trends_page(metric_trends=metric_trends, language=language), switch)
+    return _framed(
+        trends_page(metric_trends=metric_trends, language=language),
+        switch,
+        _screen_theme(request),
+    )
 
 
 @app.get("/ui/fleet", tags=["screens"], response_class=HTMLResponse)
@@ -844,7 +893,11 @@ def screen_fleet(request: Request) -> str:
     """
     language = _screen_language(request)
     switch = _lang_switch(request, language)
-    return _framed(fleet_page(fleet=get_fleet_summary(_store_path()), language=language), switch)
+    return _framed(
+        fleet_page(fleet=get_fleet_summary(_store_path()), language=language),
+        switch,
+        _screen_theme(request),
+    )
 
 
 @app.get("/ui/wall", tags=["screens"], response_class=HTMLResponse)

@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from dqt.i18n import translate
+from dqt.ui._script import SCREEN_SCRIPT, THEME_BOOTSTRAP
 from dqt.ui.pages import fleet_page, issues_page, overview_page, run_page, wall_page
 
 #: A fixed "now" for wall tests: staleness is a property of the clock, so
@@ -444,15 +445,21 @@ class TestEveryPageIsNavigableAndSafe:
         for html in self._pages()[1:]:
             assert 'href="/ui"' in html
 
-    def test_no_page_needs_javascript(self) -> None:
-        """Plain pages were chosen because accessibility comes for free.
+    def test_javascript_is_not_required(self) -> None:
+        """`docs/PLAN-VIZ-UI.md` §2.4: JS is not required, not absent.
 
-        That stops being true the moment something needs script to be usable,
-        so the absence is asserted rather than assumed.
+        The two enhancement scripts (theme bootstrap, control wiring) may
+        ship -- they are trusted constants, stripped here -- but nothing
+        else may: no ad-hoc script, no inline event handler. A page whose
+        function lives in script is a page that breaks for every reader
+        whose browser says no, and the rule exists for exactly those
+        readers: content, navigation and ordering all work without it.
         """
         for html in self._pages():
-            assert "<script" not in html.lower()
-            assert "onclick" not in html.lower()
+            stripped = html.replace(THEME_BOOTSTRAP, "").replace(SCREEN_SCRIPT, "")
+            assert "<script" not in stripped.lower()
+            for handler in ("onclick", "onload", "onerror", "onmouseover"):
+                assert handler not in stripped.lower(), handler
 
     def test_user_data_cannot_become_markup(self) -> None:
         """Connection ids, table names and messages all come from outside."""

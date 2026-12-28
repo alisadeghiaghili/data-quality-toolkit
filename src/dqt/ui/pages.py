@@ -36,6 +36,7 @@ from dqt._theme import STYLESHEET
 from dqt.common.models import get_args_of_dq_dimension
 from dqt.fonts import embedded_font_face
 from dqt.i18n import Language, ltr_span, translate
+from dqt.ui._script import SCREEN_SCRIPT, THEME_BOOTSTRAP
 from dqt.ui.health import age_hours, parse_started_at
 from dqt.viz import Chart, bar_chart, score_bar, scorecard, severity_indicator, trend_line
 
@@ -249,12 +250,15 @@ def _page(title: str, language: Language, *sections: object, head_extra: str = "
     """
     # The font is prepended rather than appended so a reader's own stylesheet
     # overrides can still win, and so an English page pays nothing for it.
+    # The theme bootstrap rides in the head before first paint, and the
+    # enhancement script at the end of the body: JS is not required (PLAN-
+    # VIZ-UI 2.4) -- both pieces only ever add to what works without them.
     return document(
         title=f"DQT - {title}",
-        body=element("div", *sections),
+        body=element("div", *sections, Raw(SCREEN_SCRIPT)),
         css=embedded_font_face(language) + STYLESHEET,
         language=language,
-        head_extra=head_extra,
+        head_extra=THEME_BOOTSTRAP + head_extra,
     )
 
 

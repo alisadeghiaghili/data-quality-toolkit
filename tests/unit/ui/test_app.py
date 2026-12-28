@@ -284,6 +284,32 @@ def test_the_language_switch_sits_above_the_content(client: TestClient) -> None:
     assert html.index("lang-bar") < html.index('class="wall"')
 
 
+def test_the_theme_query_parameter_opens_the_screen_dark(client: TestClient) -> None:
+    """?theme=dark is shareable without scripts -- the same philosophy as
+    ?lang: a link to a screen is a link to that screen as it looks."""
+    html = client.get("/ui?theme=dark").text
+
+    assert '<html data-theme="dark"' in html
+
+
+def test_an_unknown_theme_is_ignored(client: TestClient) -> None:
+    html = client.get("/ui?theme=banana").text
+
+    assert "<html " in html
+    assert "<html data-theme" not in html
+
+
+def test_every_screen_carries_a_theme_toggle_and_bootstrap(client: TestClient) -> None:
+    """The toggle exists only when JS does: hidden by default, shown by the
+    html.js class the pre-paint bootstrap adds. The bootstrap reads the URL,
+    then localStorage, then the OS preference -- in that order."""
+    html = client.get("/ui").text
+
+    assert "theme-toggle" in html
+    assert "prefers-color-scheme" in html
+    assert "html.js .theme-toggle" in html
+
+
 def test_runs_endpoint_returns_the_seeded_run(client: TestClient) -> None:
     """One run was seeded, so the collection has exactly one member."""
     response = client.get("/runs")

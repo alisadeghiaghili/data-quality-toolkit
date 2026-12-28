@@ -52,6 +52,33 @@ PALETTE: dict[str, str] = {
     "sev_critical": "#721c24",
 }
 
+#: The dark theme: the same variable names as :data:`PALETTE`, so one
+#: stylesheet serves both and the contrast tests can measure each against
+#: the same commitments. Chosen for the dark page, not inverted from the
+#: light one -- a badge that is dark-on-light inverts to light-on-dark and
+#: keeps its meaning, while the page, ink and brand are re-picked so text
+#: clears 4.5:1 and marks 3:1 against a near-black background.
+DARK_PALETTE: dict[str, str] = {
+    "page": "#14161f",
+    "ink": "#e8e9f0",
+    "muted": "#a9adc2",
+    "brand": "#6ea3e8",
+    "on_brand": "#0b1220",
+    "rule": "#2c2f3d",
+    "stripe": "#1a1d29",
+    "track": "#2c2f3d",
+    "ok_bg": "#16321f",
+    "ok_ink": "#7ce0a3",
+    "warn_bg": "#332910",
+    "warn_ink": "#f0d078",
+    "err_bg": "#3a1a1f",
+    "err_ink": "#f5a9b3",
+    "sev_info": "#56cfe1",
+    "sev_warning": "#e8b64c",
+    "sev_error": "#f07575",
+    "sev_critical": "#f2909a",
+}
+
 #: What the design owes a reader, as ``(foreground, background, minimum)``.
 #:
 #: 4.5:1 for body text and 3:1 for large text and graphical objects, per
@@ -78,51 +105,92 @@ CONTRAST_REQUIREMENTS: tuple[tuple[str, str, float], ...] = (
     ("sev_critical", "page", 3.0),
 )
 
+#: The same commitments, measured against :data:`DARK_PALETTE`. Dark mode
+#: is not a second-class theme: a reader who chose it (or whose OS chose
+#: it) owes the same AA ratios as one who did not.
+DARK_CONTRAST_REQUIREMENTS: tuple[tuple[str, str, float], ...] = CONTRAST_REQUIREMENTS
 
-def _stylesheet() -> str:
-    """Build the shared stylesheet from :data:`PALETTE`.
+
+def _variables(palette: dict[str, str]) -> str:
+    """One CSS custom-property declaration per palette entry.
+
+    Args:
+        palette: A theme's colours, name -> six-digit hex.
 
     Returns:
-        The CSS text, with every colour taken from the palette so the
-        contrast tests measure what a reader actually sees.
+        The variable lines, indented for the enclosing block. Underscores
+        become hyphens (``on_brand`` -> ``--on-brand``): CSS variables are
+        hyphenated by convention, palette names are Python identifiers.
+
+    Example:
+        assert "--page:" in _variables(PALETTE)
+    """
+    return "\n".join(f"    --{name.replace('_', '-')}: {value};" for name, value in palette.items())
+
+
+def _stylesheet() -> str:
+    """Build the shared stylesheet from both palettes.
+
+    Returns:
+        The CSS text. Every colour is a variable defined twice -- once for
+        the light theme in ``:root``, once for the dark theme under
+        ``[data-theme="dark"]`` -- and every rule paints through
+        ``var(--…)``: one stylesheet, two themes, and the contrast tests
+        measure what a reader actually sees in both. The print block keeps
+        hard-coded light colours on purpose: a report prints on paper, and
+        paper is white whatever the screen was.
 
     Example:
         assert "@media print" in _stylesheet()
     """
     colour = PALETTE
-    return f"""
+    return f""":root {{
+{_variables(PALETTE)}
+}}
+[data-theme="dark"] {{
+{_variables(DARK_PALETTE)}
+}}
 * {{ box-sizing: border-box; margin: 0; padding: 0; }}
 body {{
     font-family: 'Segoe UI', Arial, sans-serif;
-    background: {colour["page"]}; color: {colour["ink"]}; padding: 24px;
+    background: var(--page); color: var(--ink); padding: 24px;
 }}
-h1 {{ font-size: 1.5rem; color: {colour["brand"]}; margin-bottom: 4px; }}
-h2 {{ font-size: 1.05rem; color: {colour["brand"]}; margin: 20px 0 8px; }}
-a {{ color: {colour["brand"]}; }}
+h1 {{ font-size: 1.5rem; color: var(--brand); margin-bottom: 4px; }}
+h2 {{ font-size: 1.05rem; color: var(--brand); margin: 20px 0 8px; }}
+a {{ color: var(--brand); }}
 a:focus-visible, [tabindex]:focus-visible {{
-    outline: 3px solid {colour["brand"]}; outline-offset: 2px;
+    outline: 3px solid var(--brand); outline-offset: 2px;
 }}
 nav {{ font-size: 0.85rem; margin-bottom: 12px; }}
 table {{ width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 0.88rem; }}
 th {{
-    background: {colour["brand"]}; color: {colour["on_brand"]};
+    background: var(--brand); color: var(--on-brand);
     padding: 8px 12px; text-align: start;
 }}
-td {{ padding: 7px 12px; border-bottom: 1px solid {colour["rule"]}; }}
-tr:nth-child(even) td {{ background: {colour["stripe"]}; }}
+td {{ padding: 7px 12px; border-bottom: 1px solid var(--rule); }}
+tr:nth-child(even) td {{ background: var(--stripe); }}
 .badge {{
     display: inline-block; padding: 2px 8px; border-radius: 12px;
     font-size: 0.78rem; font-weight: 600;
 }}
-.ok {{ background: {colour["ok_bg"]}; color: {colour["ok_ink"]}; }}
-.warn {{ background: {colour["warn_bg"]}; color: {colour["warn_ink"]}; }}
-.err {{ background: {colour["err_bg"]}; color: {colour["err_ink"]}; }}
-.meta {{ font-size: 0.82rem; color: {colour["muted"]}; margin-bottom: 8px; }}
-.empty {{ font-size: 0.9rem; color: {colour["muted"]}; padding: 8px 0; }}
+.ok {{ background: var(--ok-bg); color: var(--ok-ink); }}
+.warn {{ background: var(--warn-bg); color: var(--warn-ink); }}
+.err {{ background: var(--err-bg); color: var(--err-ink); }}
+.meta {{ font-size: 0.82rem; color: var(--muted); margin-bottom: 8px; }}
+.empty {{ font-size: 0.9rem; color: var(--muted); padding: 8px 0; }}
 /* The language switch: frame, not content -- every page carries it, and
    "end" flips it to the correct side under RTL without a second rule. */
 .lang-bar {{ text-align: end; margin-bottom: 6px; }}
-.lang-switch {{ font-size: 0.8rem; color: {colour["muted"]}; }}
+.lang-switch {{ font-size: 0.8rem; color: var(--muted); }}
+/* The theme toggle exists only when the bootstrap script ran: without JS
+   there is nothing to flip the theme, and a button that does nothing is a
+   lie. "html.js" is the bootstrap's own stamp. */
+.theme-toggle {{ display: none; }}
+html.js .theme-toggle {{
+    display: inline-block; background: none; cursor: pointer;
+    border: 1px solid var(--rule); border-radius: 12px; padding: 1px 8px;
+    font-size: 0.85rem; color: inherit; margin-inline-start: 8px;
+}}
 /* The wallboard: tiles per connection, coloured with the badge palette --
    one set of severity colours means one thing, in both delivery modes. */
 .wall {{
@@ -140,21 +208,21 @@ tr:nth-child(even) td {{ background: {colour["stripe"]}; }}
 /* Charts from dqt.viz carry no colour of their own, so the page decides how
    one looks -- which is what lets a single set of primitives serve the report
    and the screens. */
-.dqt-track {{ fill: {colour["track"]}; }}
-.dqt-fill, .dqt-bar {{ fill: {colour["brand"]}; }}
+.dqt-track {{ fill: var(--track); }}
+.dqt-fill, .dqt-bar {{ fill: var(--brand); }}
 .dqt-scorecard, .dqt-score-bar {{ vertical-align: middle; }}
 .dqt-unmeasured {{ display: none; }}
-.dqt-bar-label, .dqt-bar-value {{ font-size: 11px; fill: {colour["ink"]}; }}
+.dqt-bar-label, .dqt-bar-value {{ font-size: 11px; fill: var(--ink); }}
 .dqt-figure {{ margin: 0 0 12px 0; }}
 /* The text equivalent is shown, not hidden. A sighted reader gets the numbers
    without hovering, and nothing has to be maintained twice. */
-.dqt-chart-text {{ font-size: 0.78rem; color: {colour["muted"]}; margin-top: 2px; }}
+.dqt-chart-text {{ font-size: 0.78rem; color: var(--muted); margin-top: 2px; }}
 .dqt-cards {{ display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }}
 .dqt-severity {{ vertical-align: middle; margin-inline-end: 4px; }}
-.dqt-severity-info {{ fill: {colour["sev_info"]}; }}
-.dqt-severity-warning {{ fill: {colour["sev_warning"]}; }}
-.dqt-severity-error {{ fill: {colour["sev_error"]}; }}
-.dqt-severity-critical {{ fill: {colour["sev_critical"]}; }}
+.dqt-severity-info {{ fill: var(--sev-info); }}
+.dqt-severity-warning {{ fill: var(--sev-warning); }}
+.dqt-severity-error {{ fill: var(--sev-error); }}
+.dqt-severity-critical {{ fill: var(--sev-critical); }}
 @media print {{
     body {{ background: {colour["on_brand"]}; padding: 0; }}
     th {{
