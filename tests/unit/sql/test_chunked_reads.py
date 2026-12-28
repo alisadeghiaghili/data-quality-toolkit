@@ -39,6 +39,8 @@ Counted, not timed, for the reason ``test_profiling_cost.py`` gives.
 from __future__ import annotations
 
 import itertools
+import os
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -46,7 +48,12 @@ from typing import Any
 import pytest
 
 from dqt.common.models import ConnectionConfig
-from dqt.sql.cleansing import CleansingConfig, cleanse_plan
+from dqt.common.storage import RunStore
+from dqt.sql.cleansing import (
+    CleansingConfig,
+    cleanse_apply,
+    cleanse_plan,
+)
 from dqt.sql.dialects import get_dialect_by_name
 from dqt.sql.row_identity import RowIdentity
 
@@ -192,19 +199,42 @@ class _RecordingCursor:
         cursor = _RecordingCursor(real_cursor, [])
     """
 
-    def __init__(self, inner: Any, log: list[tuple[str, int]]) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        log: list[tuple[str, int]],
+        connection: Any = None,
+    ) -> None:
         """Wrap *inner* and append to *log*.
 
         Args:
             inner: The real DBAPI cursor.
             log: Shared list of (statement, rows returned) pairs.
+            connection: The recording connection this cursor came from. Code
+                that streams through ``cursor.connection`` must stay inside
+                the recorder; without this the attribute would delegate to
+                the real cursor's connection and the recorder would see
+                nothing.
 
         Example:
-            cursor = _RecordingCursor(inner, [])
+            cursor = _RecordingCursor(inner, [], connection)
         """
         self._inner = inner
         self._log = log
         self._last = ""
+        self._connection = connection
+
+    @property
+    def connection(self) -> Any:
+        """The recording connection this cursor belongs to.
+
+        Returns:
+            The connection handed in at construction, or None.
+
+        Example:
+            assert cursor.connection is connection
+        """
+        return self._connection
 
     def execute(self, sql: str, params: Any = ()) -> Any:
         """Record *sql*, then run it.
@@ -291,7 +321,7 @@ class _RecordingConnection:
         Example:
             cursor = connection.cursor()
         """
-        return _RecordingCursor(self._inner.cursor(), self._log)
+        return _RecordingCursor(self._inner.cursor(), self._log, self)
 
     def __getattr__(self, name: str) -> Any:
         """Delegate everything else to the wrapped connection.
@@ -523,3 +553,52 @@ class TestDeduplicationDoesNotWorkRowByRow:
         assert len(plan.changes) == 1
         before = plan.changes[0].before_value
         assert before == {"id": 2, "city": "Tehran", "note": "second"}
+
+
+class TestDeduplicationAtScale:
+    """The paging and the set-based delete hold at a size no unit fixture
+    needs. Gated behind DQT_SCALE_TEST because it seeds twenty thousand
+    rows: the guarantee it pins -- pages of a thousand, one statement for
+    the delete, every duplicate logged -- is worth running occasionally,
+    not on every commit.
+    """
+
+    @pytest.mark.skipif(
+        not os.environ.get("DQT_SCALE_TEST"),
+        reason="seeds 20k rows; run opt-in with DQT_SCALE_TEST=1",
+    )
+    def test_twenty_thousand_rows_dedup_in_pages(
+        self, make_sqlite_db: Callable[[str, str], Path], tmp_path: Path
+    ) -> None:
+        db = make_sqlite_db(
+            "scale_dedup.db",
+            """
+            CREATE TABLE people (id INTEGER PRIMARY KEY, city TEXT);
+            INSERT INTO people (id, city)
+            SELECT c.i, 'city' || (c.i % 20)
+            FROM (
+                WITH RECURSIVE c(i) AS (
+                    SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000
+                )
+                SELECT i FROM c
+            ) AS c;
+            """,
+        )
+        store = RunStore(db_path=tmp_path / "runs.db")
+        store.init_schema()
+        connection = ConnectionConfig(id="scale", dsn=f"sqlite:///{db}", read_only=False)
+        config = CleansingConfig(
+            table_name="people",
+            column_name=None,
+            operation="deduplicate",
+            params={"key_columns": ["city"], "keep": "first"},
+        )
+
+        plan = cleanse_plan(connection, [config], store=store)
+        assert len(plan.changes) == 19_980
+        cleanse_apply(plan.plan_id, connection, store=store)
+
+        with sqlite3.connect(db) as conn:
+            remaining = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+
+        assert remaining == 20

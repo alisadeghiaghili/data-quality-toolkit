@@ -499,6 +499,51 @@ class SqliteDialect:
             return statement
         return f"{statement} LIMIT {limit}"
 
+    def delete_duplicates_sql(
+        self,
+        qualified_table: str,
+        ranked_sql: str,
+        identity_columns: Sequence[str],
+    ) -> str:
+        """Set-based dedup DELETE for SQLite, matched on the row identity.
+
+        The identity is unique per row, so a row-value ``IN`` over it removes
+        exactly the ranked duplicates and nothing else: no locator ceremony,
+        no per-row walk, the engine scans.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            ranked_sql: The ranked SELECT carrying ``dqt_rank``.
+            identity_columns: Already-quoted identity columns.
+
+        Returns:
+            The DELETE statement.
+
+        Example:
+            sql = SqliteDialect().delete_duplicates_sql("t", "SELECT 1", ['"id"'])
+            assert sql.startswith("DELETE FROM t")
+        """
+        keys = ", ".join(identity_columns)
+        return (
+            f"DELETE FROM {qualified_table} WHERE ({keys}) IN "
+            f"(SELECT {keys} FROM ({ranked_sql}) WHERE dqt_rank > 1)"
+        )
+
+    def streaming_cursor(self, connection: Any) -> Any:
+        """A plain sqlite3 cursor, which steps lazily already.
+
+        Args:
+            connection: An open DBAPI connection.
+
+        Returns:
+            The connection's cursor; ``fetchmany`` pulls pages as the
+            engine produces them.
+
+        Example:
+            cursor = SqliteDialect().streaming_cursor(connection)
+        """
+        return connection.cursor()
+
     def bounded_distinct_select_sql(
         self,
         qualified_table: str,

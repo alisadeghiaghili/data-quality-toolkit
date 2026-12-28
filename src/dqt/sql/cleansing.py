@@ -541,42 +541,52 @@ def _deduplicate(
     ranked_projection = "*"
     if identity.locator is not None:
         ranked_projection = f"{_identity_projection(identity, dialect)}, {ranked_projection}"
-    dup_sql = f"""
-        SELECT *
-        FROM (
-            SELECT
-                {ranked_projection},
-                ROW_NUMBER() OVER (
-                    PARTITION BY {key_expr}
-                    ORDER BY {order_expr} {direction}
-                ) AS dqt_rank
-            FROM {tbl}
-            WHERE {not_null_guard}
-        ) AS dqt_ranked
-        WHERE dqt_rank > 1
+    ranked_sql = f"""
+        SELECT
+            {ranked_projection},
+            ROW_NUMBER() OVER (
+                PARTITION BY {key_expr}
+                ORDER BY {order_expr} {direction}
+            ) AS dqt_rank
+        FROM {tbl}
+        WHERE {not_null_guard}
     """
-    rows_to_delete = _fetch_all_dicts(cursor, dup_sql)
-
-    where_clause = identity.where_clause(dialect)
+    # The doomed rows are streamed, never materialised: a table with two
+    # million duplicates must not pay two million row-dicts to be deduped,
+    # and the delete itself is one set-based statement the engine walks
+    # (delete_duplicates_sql) rather than a walk of round-trips. The ranking
+    # orders by the row identity, which is unique per row, so the rank is a
+    # total order and the streamed log agrees exactly with the deleted set.
+    identity_columns = identity.select_expressions(dialect)
     logs: list[CleansingLog] = []
-    for row in rows_to_delete:
-        row_key = _read_row_key(row, identity)
-        binds = identity.bind_values(row_key)
-        before = {name: value for name, value in row.items() if name != "dqt_rank"}
-        if not dry_run:
-            cursor.execute(f"DELETE FROM {tbl} WHERE {where_clause}", binds)
-        logs.append(
-            CleansingLog(
-                run_id=run_id,
-                operation="deduplicate",
-                schema_name=schema_name,
-                table_name=table_name,
-                column_name=None,
-                row_key=row_key,
-                before_value=before,
-                after_value=None,
-            )
-        )
+    stream = dialect.streaming_cursor(cursor.connection)
+    try:
+        stream.execute(f"SELECT * FROM ({ranked_sql}) AS dqt_ranked WHERE dqt_rank > 1")
+        names = [description[0] for description in stream.description]
+        while True:
+            page = stream.fetchmany(_READ_PAGE_SIZE)
+            if not page:
+                break
+            for row in page:
+                keyed = dict(zip(names, row, strict=True))
+                row_key = _read_row_key(keyed, identity)
+                before = {name: value for name, value in keyed.items() if name != "dqt_rank"}
+                logs.append(
+                    CleansingLog(
+                        run_id=run_id,
+                        operation="deduplicate",
+                        schema_name=schema_name,
+                        table_name=table_name,
+                        column_name=None,
+                        row_key=row_key,
+                        before_value=before,
+                        after_value=None,
+                    )
+                )
+    finally:
+        stream.close()
+    if not dry_run:
+        cursor.execute(dialect.delete_duplicates_sql(tbl, ranked_sql, identity_columns))
     return logs
 
 
