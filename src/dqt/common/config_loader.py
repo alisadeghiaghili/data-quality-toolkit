@@ -385,8 +385,58 @@ def _unclaimed_keys(data: dict[str, Any], models: tuple[type[Any], ...]) -> set[
     return set(data) - known
 
 
+def load_fleet_members(path: str | Path) -> list[Path]:
+    """Read a fleet file: the member config files a fleet run executes.
+
+    A fleet file is a list, nothing more: ``members:`` naming existing
+    per-connection config files, each later loaded through the very
+    :func:`load_connection_and_pipeline` every single run uses. The fleet
+    adds concurrency, not a new config dialect -- one schema to learn and
+    validate, and a member that cannot drift from what a single run accepts.
+
+    Args:
+        path: The fleet YAML file.
+
+    Returns:
+        Member config paths, in file order.
+
+    Raises:
+        FileNotFoundError: If the fleet file does not exist.
+        ValueError: If the top level is not a mapping, the only key is not
+            ``members``, ``members`` is not a non-empty list of non-empty
+            strings, or the file declares anything else.
+
+    Example:
+        members = load_fleet_members("fleet.yaml")
+    """
+    source = Path(path)
+    data = _read_file(source)
+    if not isinstance(data, dict) or set(data) != {"members"}:
+        shape = sorted(data) if isinstance(data, dict) else type(data).__name__
+        raise ValueError(
+            f"Fleet file {source} must contain exactly one top-level key, "
+            f"'members', got {shape}."
+        )
+    members = data["members"]
+    if not isinstance(members, list) or not members:
+        raise ValueError(f"Fleet file {source}: 'members' must be a non-empty list.")
+    for member in members:
+        if not isinstance(member, str) or not member.strip():
+            raise ValueError(
+                f"Fleet file {source}: 'members' entries must be non-empty "
+                f"file paths, got {member!r}."
+            )
+    # Relative members name files beside the fleet file, not files in the
+    # caller's working directory: a fleet travels with its members.
+    return [
+        Path(member) if Path(member).is_absolute() else source.parent / member
+        for member in members
+    ]
+
+
 __all__ = [
     "load_connection",
+    "load_fleet_members",
     "load_pipeline",
     "load_rules",
     "load_rules_from_files",

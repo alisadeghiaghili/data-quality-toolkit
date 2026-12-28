@@ -38,6 +38,9 @@ import argparse
 import json
 import sys
 import uuid
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -57,7 +60,11 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from dqt.alerts import dispatch
-from dqt.common.config_loader import load_rules
+from dqt.common.config_loader import (
+    load_connection_and_pipeline,
+    load_fleet_members,
+    load_rules,
+)
 from dqt.common.models import (
     ActionConfig,
     ConnectionConfig,
@@ -158,6 +165,46 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Write a machine-readable JSON export of the run here. Exit codes are unchanged.",
+    )
+    fleet = sub.add_parser(
+        "fleet",
+        help="Run every member config concurrently, one store, worst exit code.",
+    )
+    fleet.add_argument(
+        "--config",
+        dest="config",
+        required=True,
+        metavar="FILE",
+        help="Fleet file listing member config files under 'members:'.",
+    )
+    fleet.add_argument(
+        "--store",
+        dest="store",
+        default=None,
+        metavar="PATH",
+        help="Shared RunStore SQLite file (default: dqt_runs.db).",
+    )
+    fleet.add_argument(
+        "--report-dir",
+        dest="report_dir",
+        default=None,
+        metavar="DIR",
+        help="Directory for member HTML reports (default: current directory).",
+    )
+    fleet.add_argument(
+        "--workers",
+        dest="workers",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Maximum members running at once (default: 4).",
+    )
+    fleet.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=FAIL_ON_CHOICES,
+        default="error",
+        help="Findings threshold that fails a member (default: error).",
     )
     # --commit is deliberately absent. It used to open the connection
     # read-write, which mattered while run() had a cleansing stage; Q1 removed
@@ -551,6 +598,150 @@ def _dispatch_alerts(actions: list[ActionConfig], result: PipelineResult) -> Non
             )
         else:
             _err.print(f"[red]Alert '{outcome.name}' FAILED: {outcome.error}[/red]")
+
+
+@dataclass(frozen=True)
+class FleetSuccess:
+    """A member that ran: its connection, run result, and report path.
+
+    Attributes:
+        connection_id: The member's connection identifier.
+        result: The completed run.
+        report_path: The HTML report it wrote, or None.
+
+    Example:
+        outcome = FleetSuccess("pg", result, Path("r.html"))
+    """
+
+    connection_id: str
+    result: PipelineResult
+    report_path: Path | None
+
+
+@dataclass(frozen=True)
+class FleetFailure:
+    """A member that never ran: the exception that stopped it.
+
+    Attributes:
+        connection_id: The member's connection identifier, or the config
+            file's path when the config itself failed to load.
+        error: What stopped it.
+
+    Example:
+        outcome = FleetFailure("pg", ValueError("bad dsn"))
+    """
+
+    connection_id: str
+    error: Exception
+
+
+FleetOutcome = FleetSuccess | FleetFailure
+
+
+def run_fleet(
+    members: Sequence[Path],
+    *,
+    store_path: Path,
+    report_dir: Path | None,
+    workers: int = 4,
+    dispatch: Callable[[list[ActionConfig], PipelineResult], None] | None = None,
+) -> list[FleetOutcome]:
+    """Run every member config concurrently against one store.
+
+    The fleet is the schedule's job inside one invocation: N databases,
+    one command, one store -- which is the fleet view's whole point.
+    Members run in a bounded thread pool: the database drivers release the
+    GIL while a query is in flight, so threads buy real parallelism for
+    I/O-bound profiling, and the store's busy handler (WAL plus a thirty
+    second timeout) serialises the writes that collide. A member that
+    fails -- bad DSN, missing file, broken run -- becomes an outcome, not
+    an exception: one dead database must not take the fleet down with it.
+
+    Args:
+        members: Member config file paths, in file order.
+        store_path: The shared RunStore file every member writes to.
+        report_dir: Directory for each member's HTML report, or None.
+        workers: Maximum members running at once; at least 1.
+        dispatch: Alert dispatcher; defaults to the command's own. Called
+            per member with that member's actions and result.
+
+    Returns:
+        One outcome per member, in file order.
+
+    Example:
+        outcomes = run_fleet(members, store_path=Path("dqt_runs.db"),
+                             report_dir=None, workers=4)
+    """
+    send = dispatch or _dispatch_alerts
+    if report_dir is not None:
+        report_dir.mkdir(parents=True, exist_ok=True)
+    # The schema is created once, here, before the fan-out: two members
+    # initialising a brand-new store at the same moment race on its
+    # user_version guard -- one reads a zero version mid-creation and the
+    # guard refuses. Members then only ever open an existing, correct store.
+    RunStore(db_path=store_path).init_schema()
+
+    def _run(member: Path) -> FleetOutcome:
+        try:
+            connection, pipeline_config = load_connection_and_pipeline(member)
+        except Exception as exc:
+            return FleetFailure(str(member), exc)
+        try:
+            result, report_path = DQTPipeline(
+                connection,
+                pipeline_config,
+                store_path=store_path,
+                report_dir=report_dir,
+            ).run()
+        except Exception as exc:
+            return FleetFailure(connection.id, exc)
+        send(pipeline_config.actions, result)
+        return FleetSuccess(connection.id, result, report_path)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        return list(pool.map(_run, members))
+
+
+def _cmd_fleet(args: argparse.Namespace) -> int:
+    """Run every member config concurrently; exit with the worst outcome.
+
+    Args:
+        args: Parsed arguments: ``config`` (the fleet file), ``store``,
+            ``report_dir``, ``workers``, ``fail_on``.
+
+    Returns:
+        The worst exit code across members, on the DQT-06 contract, so a CI
+        job can gate a whole fleet with one command.
+
+    Example:
+        code = _cmd_fleet(args)
+    """
+    members = load_fleet_members(args.config)
+    store_path = (
+        Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
+    )
+    report_dir = Path(args.report_dir) if args.report_dir else None
+    outcomes = run_fleet(
+        members, store_path=store_path, report_dir=report_dir, workers=args.workers
+    )
+    worst = ExitCode.SUCCESS
+    for outcome in outcomes:
+        if isinstance(outcome, FleetFailure):
+            code = (
+                ExitCode.CONFIGURATION_ERROR
+                if isinstance(outcome.error, ConfigurationError)
+                else ExitCode.INTERNAL_ERROR
+            )
+            print(f"{outcome.connection_id}: FAILED -- {outcome.error}")
+        else:
+            code = decide_exit_code(outcome.result, fail_on=args.fail_on)
+            report = f" (report: {outcome.report_path})" if outcome.report_path else ""
+            print(
+                f"{outcome.connection_id}: {outcome.result.run_id} "
+                f"{outcome.result.status}{report}"
+            )
+        worst = max(worst, code)
+    return int(worst)
 
 
 def _cmd_profile(args: argparse.Namespace) -> int:
@@ -1014,6 +1205,7 @@ def main() -> None:
 
     handlers = {
         "profile": _cmd_profile,
+        "fleet": _cmd_fleet,
         "serve": _cmd_serve,
         "check": _cmd_check,
         "suggest-rules": _cmd_suggest_rules,
