@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     import yaml
@@ -626,13 +626,20 @@ class FleetFailure:
         connection_id: The member's connection identifier, or the config
             file's path when the config itself failed to load.
         error: What stopped it.
+        phase: Where it stopped -- ``"config"`` while loading the member's
+            config file (the caller can fix that), or ``"run"`` after the
+            config loaded (something broke inside DQT's own machinery).
+            The exit-code contract reads it: config is a 3, a run break is
+            a 4, and guessing from the exception's type would blame DQT for
+            a misspelled key.
 
     Example:
-        outcome = FleetFailure("pg", ValueError("bad dsn"))
+        outcome = FleetFailure("pg", ValueError("bad dsn"), phase="config")
     """
 
     connection_id: str
     error: Exception
+    phase: Literal["config", "run"]
 
 
 FleetOutcome = FleetSuccess | FleetFailure
@@ -685,7 +692,7 @@ def run_fleet(
         try:
             connection, pipeline_config = load_connection_and_pipeline(member)
         except Exception as exc:
-            return FleetFailure(str(member), exc)
+            return FleetFailure(str(member), exc, phase="config")
         try:
             result, report_path = DQTPipeline(
                 connection,
@@ -694,7 +701,7 @@ def run_fleet(
                 report_dir=report_dir,
             ).run()
         except Exception as exc:
-            return FleetFailure(connection.id, exc)
+            return FleetFailure(connection.id, exc, phase="run")
         send(pipeline_config.actions, result)
         return FleetSuccess(connection.id, result, report_path)
 
@@ -717,9 +724,7 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
         code = _cmd_fleet(args)
     """
     members = load_fleet_members(args.config)
-    store_path = (
-        Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
-    )
+    store_path = Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
     report_dir = Path(args.report_dir) if args.report_dir else None
     outcomes = run_fleet(
         members, store_path=store_path, report_dir=report_dir, workers=args.workers
@@ -729,7 +734,7 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
         if isinstance(outcome, FleetFailure):
             code = (
                 ExitCode.CONFIGURATION_ERROR
-                if isinstance(outcome.error, ConfigurationError)
+                if outcome.phase == "config"
                 else ExitCode.INTERNAL_ERROR
             )
             print(f"{outcome.connection_id}: FAILED -- {outcome.error}")
@@ -737,8 +742,7 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
             code = decide_exit_code(outcome.result, fail_on=args.fail_on)
             report = f" (report: {outcome.report_path})" if outcome.report_path else ""
             print(
-                f"{outcome.connection_id}: {outcome.result.run_id} "
-                f"{outcome.result.status}{report}"
+                f"{outcome.connection_id}: {outcome.result.run_id} {outcome.result.status}{report}"
             )
         worst = max(worst, code)
     return int(worst)
