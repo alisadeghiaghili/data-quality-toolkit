@@ -16,6 +16,7 @@ import pytest
 from dqt.common.models import ConnectionConfig, DQPipelineConfig
 from dqt.common.storage import RunStore
 from dqt.sql.pipeline import DQTPipeline
+from dqt.sql.schema_discovery import DiscoveredTable
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -99,6 +100,24 @@ class TestDQTPipelineRun:
         completeness_issues = [i for i in result.issues if i.dimension == "completeness"]
         assert len(completeness_issues) > 0
 
+    def test_metric_thresholds_raise_an_issue_when_a_score_falls_below(self, small_db, tmp_path):
+        """A run-level completeness under its floor raises a threshold issue."""
+        conn_cfg = ConnectionConfig(id="test", dsn=small_db)
+        pipe_cfg = DQPipelineConfig(connection_id="test", metric_thresholds={"completeness": 0.99})
+        pipeline = DQTPipeline(
+            connection_config=conn_cfg,
+            pipeline_config=pipe_cfg,
+            store_path=tmp_path / "threshold_runs.db",
+            report_dir=tmp_path,
+        )
+        result, _ = pipeline.run()
+        threshold = [i for i in result.issues if i.issue_id.endswith(":threshold")]
+        assert len(threshold) == 1
+        assert threshold[0].dimension == "completeness"
+        assert threshold[0].severity == "error"
+        assert threshold[0].evidence["threshold"] == 0.99
+        assert threshold[0].evidence["score"] < 0.99
+
     def test_run_persisted_to_store(self, pipeline, tmp_path):
         result, _ = pipeline.run()
         store = RunStore(db_path=tmp_path / "runs.db")
@@ -132,6 +151,157 @@ class TestDQTPipelineRun:
         result, report_path = pipeline.run()
         html = report_path.read_text(encoding="utf-8")
         assert result.run_id in html
+
+
+class TestTableGlobFiltering:
+    """``include_tables`` / ``exclude_tables`` accept glob patterns, not only exact names.
+
+    A DBA parking scratch tables writes ``tmp_*``, not every name by hand.
+    Matching goes through :func:`fnmatch.fnmatchcase`, so a pattern without a
+    wildcard is an exact, case-sensitive name -- exactly what these filters did
+    before patterns existed.
+    """
+
+    @staticmethod
+    def _tables_after_run(dsn: str, pipe_cfg: DQPipelineConfig, tmp_path: Path) -> set[str]:
+        """Run the pipeline and return the unqualified names of the tables it kept."""
+        pipeline = DQTPipeline(
+            connection_config=ConnectionConfig(id=pipe_cfg.connection_id, dsn=dsn),
+            pipeline_config=pipe_cfg,
+            store_path=tmp_path / "glob_runs.db",
+            report_dir=tmp_path,
+        )
+        result, _ = pipeline.run()
+        return {t.split(".")[-1] for t in result.tables}
+
+    def test_exclude_glob_skips_matching_tables(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_exclude.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_log (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_audit (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["tmp_*"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "tmp_log" not in names
+        assert "tmp_audit" not in names
+        assert "orders" in names
+        assert "customers" in names
+
+    def test_include_glob_selects_matching_tables(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_include.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE orders_2024 (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", include_tables=["orders*"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "orders" in names
+        assert "orders_2024" in names
+        assert "customers" not in names
+
+    def test_exact_name_still_excludes(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_exact.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["orders"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "orders" not in names
+        assert "customers" in names
+
+    def test_glob_matching_is_case_sensitive(self, make_sqlite_db, tmp_path):
+        db = make_sqlite_db(
+            "glob_case.db",
+            """
+            CREATE TABLE tmp_log (id INTEGER PRIMARY KEY);
+            """,
+        )
+        cfg = DQPipelineConfig(connection_id="test-glob", exclude_tables=["TMP_*"])
+        names = self._tables_after_run(f"sqlite:///{db}", cfg, tmp_path)
+        assert "tmp_log" in names
+
+
+class TestExclusionVisibility:
+    """A run records which tables it skipped, and why.
+
+    Without this, a DBA who set ``exclude_tables: [tmp_*]`` cannot tell whether
+    the pattern caught fifty tables or none -- the excluded ones simply vanish
+    from the result.  Recording them turns a silent filter into an auditable one.
+    """
+
+    def test_excluded_tables_are_recorded_with_a_reason(self, make_sqlite_db, tmp_path) -> None:
+        """exclude_tables skips tmp_* and the run says so, per table."""
+        db = make_sqlite_db(
+            "excl_visibility.db",
+            """
+            CREATE TABLE orders (id INTEGER PRIMARY KEY);
+            CREATE TABLE customers (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_log (id INTEGER PRIMARY KEY);
+            CREATE TABLE tmp_audit (id INTEGER PRIMARY KEY);
+            """,
+        )
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="t", dsn=f"sqlite:///{db}"),
+            DQPipelineConfig(connection_id="t", exclude_tables=["tmp_*"]),
+            store_path=tmp_path / "runs.db",
+            report_dir=tmp_path,
+        )
+        result, _ = pipeline.run()
+        excluded = {e.table_name: e.reason for e in result.excluded_tables}
+        assert "tmp_log" in excluded
+        assert "tmp_audit" in excluded
+        assert "orders" not in excluded
+        assert "customers" not in excluded
+        assert "exclude_tables" in excluded["tmp_log"]
+
+    def test_include_schemas_records_a_reason_for_each_dropped_table(self) -> None:
+        """Tables in a schema outside include_schemas are excluded, with a reason.
+
+        Driven at the filter level rather than through ``run()``: giving SQLite a
+        second schema means ATTACHing a database, and the filtering decision --
+        what to keep and what to record as dropped -- is what this pins.
+        """
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="t", dsn="sqlite:///:memory:"),
+            DQPipelineConfig(connection_id="t", include_schemas=["warehouse"]),
+        )
+        kept = pipeline._filter_tables(
+            [
+                DiscoveredTable(schema_name="warehouse", table_name="orders", columns=[]),
+                DiscoveredTable(schema_name="staging", table_name="logs", columns=[]),
+            ]
+        )
+        assert [t.table_name for t in kept] == ["orders"]
+        excluded = {e.table_name: e.reason for e in pipeline._excluded_tables}
+        assert "logs" in excluded
+        assert "include_schemas" in excluded["logs"]
+
+    def test_exclude_schemas_records_a_reason_for_each_dropped_table(self) -> None:
+        """Tables in a schema listed in exclude_schemas are excluded, with a reason."""
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="t", dsn="sqlite:///:memory:"),
+            DQPipelineConfig(connection_id="t", exclude_schemas=["staging"]),
+        )
+        kept = pipeline._filter_tables(
+            [
+                DiscoveredTable(schema_name="main", table_name="orders", columns=[]),
+                DiscoveredTable(schema_name="staging", table_name="logs", columns=[]),
+            ]
+        )
+        assert [t.table_name for t in kept] == ["orders"]
+        excluded = {e.table_name: e.reason for e in pipeline._excluded_tables}
+        assert "logs" in excluded
+        assert "exclude_schemas" in excluded["logs"]
 
 
 class TestDQTPipelineStages:

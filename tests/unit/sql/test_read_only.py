@@ -110,8 +110,9 @@ class TestApplyCleansingReadOnlyGuard:
         conn_cfg = ConnectionConfig(id="test", dsn=_dsn(users_db))  # read_only=True (default)
         assert conn_cfg.read_only is True
 
+        cfg = _standardize_cfg()
         with pytest.raises(ReadOnlyViolationError):
-            apply_cleansing("run-ro-1", conn_cfg, [_standardize_cfg()])
+            apply_cleansing("run-ro-1", conn_cfg, [cfg])
 
         after = _sha256(users_db)
         assert after == before, "table must be byte-identical after a refused write"
@@ -122,8 +123,9 @@ class TestApplyCleansingReadOnlyGuard:
         different error for a missing file)."""
         missing = tmp_path / "does_not_exist.db"
         conn_cfg = ConnectionConfig(id="test", dsn=_dsn(missing))
+        cfg = _standardize_cfg()
         with pytest.raises(ReadOnlyViolationError):
-            apply_cleansing("run-ro-2", conn_cfg, [_standardize_cfg()])
+            apply_cleansing("run-ro-2", conn_cfg, [cfg])
         assert not missing.exists()
 
     def test_deduplicate_also_refused(self, make_sqlite_db) -> None:
@@ -275,8 +277,9 @@ class TestFourHashChecksumProof:
         hash_after_read_only_run = _sha256(users_db)
 
         # 3. After an attempted write under the guard.
+        cfg = _standardize_cfg()
         with pytest.raises(ReadOnlyViolationError):
-            apply_cleansing("run-hash-1", ro_cfg, [_standardize_cfg()])
+            apply_cleansing("run-hash-1", ro_cfg, [cfg])
         hash_after_guarded_attempt = _sha256(users_db)
 
         # 4. After a real write with the guard removed (read_only=False,

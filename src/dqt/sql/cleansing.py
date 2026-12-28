@@ -331,6 +331,39 @@ def _read_row_key(row: dict[str, Any], identity: RowIdentity) -> dict[str, Any]:
     return {name: row[name] for name in identity.key_names()}
 
 
+def _apply_standardization(value: str, trim: bool, normalize_spaces: bool, case: str | None) -> str:
+    """Apply the standardization operations to one value, in order.
+
+    Split out of :func:`_standardize` so the transformation chain — trim,
+    collapse spaces, case — lives in one place and the row loop stays a row
+    loop (S3776). The operations apply in the documented order; each is
+    independent, and together they are idempotent on the result.
+
+    Args:
+        value: The original string value.
+        trim: Strip leading and trailing whitespace.
+        normalize_spaces: Collapse runs of spaces into one.
+        case: ``"upper"``, ``"lower"``, ``"title"``, or None.
+
+    Returns:
+        The standardized value.
+
+    Example:
+        _apply_standardization("  A  B ", True, False, "lower") == "a b"
+    """
+    if trim:
+        value = value.strip()
+    if normalize_spaces:
+        value = re.sub(r" +", " ", value)
+    if case == "upper":
+        value = value.upper()
+    elif case == "lower":
+        value = value.lower()
+    elif case == "title":
+        value = value.title()
+    return value
+
+
 def _standardize(
     cursor: Any,
     run_id: str,
@@ -400,18 +433,7 @@ def _standardize(
     for page in pages:
         for row in page:
             original: str = str(row[column_name])
-            value = original
-
-            if trim:
-                value = value.strip()
-            if normalize_spaces:
-                value = re.sub(r" +", " ", value)
-            if case == "upper":
-                value = value.upper()
-            elif case == "lower":
-                value = value.lower()
-            elif case == "title":
-                value = value.title()
+            value = _apply_standardization(original, trim, normalize_spaces, case)
 
             if value != original:
                 if not dry_run:
@@ -519,42 +541,52 @@ def _deduplicate(
     ranked_projection = "*"
     if identity.locator is not None:
         ranked_projection = f"{_identity_projection(identity, dialect)}, {ranked_projection}"
-    dup_sql = f"""
-        SELECT *
-        FROM (
-            SELECT
-                {ranked_projection},
-                ROW_NUMBER() OVER (
-                    PARTITION BY {key_expr}
-                    ORDER BY {order_expr} {direction}
-                ) AS dqt_rank
-            FROM {tbl}
-            WHERE {not_null_guard}
-        ) AS dqt_ranked
-        WHERE dqt_rank > 1
+    ranked_sql = f"""
+        SELECT
+            {ranked_projection},
+            ROW_NUMBER() OVER (
+                PARTITION BY {key_expr}
+                ORDER BY {order_expr} {direction}
+            ) AS dqt_rank
+        FROM {tbl}
+        WHERE {not_null_guard}
     """
-    rows_to_delete = _fetch_all_dicts(cursor, dup_sql)
-
-    where_clause = identity.where_clause(dialect)
+    # The doomed rows are streamed, never materialised: a table with two
+    # million duplicates must not pay two million row-dicts to be deduped,
+    # and the delete itself is one set-based statement the engine walks
+    # (delete_duplicates_sql) rather than a walk of round-trips. The ranking
+    # orders by the row identity, which is unique per row, so the rank is a
+    # total order and the streamed log agrees exactly with the deleted set.
+    identity_columns = identity.select_expressions(dialect)
     logs: list[CleansingLog] = []
-    for row in rows_to_delete:
-        row_key = _read_row_key(row, identity)
-        binds = identity.bind_values(row_key)
-        before = {name: value for name, value in row.items() if name != "dqt_rank"}
-        if not dry_run:
-            cursor.execute(f"DELETE FROM {tbl} WHERE {where_clause}", binds)
-        logs.append(
-            CleansingLog(
-                run_id=run_id,
-                operation="deduplicate",
-                schema_name=schema_name,
-                table_name=table_name,
-                column_name=None,
-                row_key=row_key,
-                before_value=before,
-                after_value=None,
-            )
-        )
+    stream = dialect.streaming_cursor(cursor.connection)
+    try:
+        stream.execute(f"SELECT * FROM ({ranked_sql}) AS dqt_ranked WHERE dqt_rank > 1")
+        names = [description[0] for description in stream.description]
+        while True:
+            page = stream.fetchmany(_READ_PAGE_SIZE)
+            if not page:
+                break
+            for row in page:
+                keyed = dict(zip(names, row, strict=True))
+                row_key = _read_row_key(keyed, identity)
+                before = {name: value for name, value in keyed.items() if name != "dqt_rank"}
+                logs.append(
+                    CleansingLog(
+                        run_id=run_id,
+                        operation="deduplicate",
+                        schema_name=schema_name,
+                        table_name=table_name,
+                        column_name=None,
+                        row_key=row_key,
+                        before_value=before,
+                        after_value=None,
+                    )
+                )
+    finally:
+        stream.close()
+    if not dry_run:
+        cursor.execute(dialect.delete_duplicates_sql(tbl, ranked_sql, identity_columns))
     return logs
 
 
@@ -774,6 +806,258 @@ def quarantine_ddl(dialect: Dialect, source: DiscoveredTable, destination_name: 
     return ";\n".join(statements) + ";"
 
 
+def _checked_column(
+    rule: dict[str, Any], key: str, known_columns: set[str], table_name: str
+) -> str:
+    """Read one column from a quarantine rule and check it exists on the table.
+
+    A typo'd column is a configuration mistake named as one here, before any
+    SQL is built, rather than a driver error discovered mid-move (S3776
+    support for the per-expression quarantine compilers).
+
+    Args:
+        rule: The rule sub-config.
+        key: The param key holding the column name (``column`` or
+            ``when_column``).
+        known_columns: The source table's column names.
+        table_name: The source table's name, for the error message.
+
+    Returns:
+        The column name.
+
+    Raises:
+        ValueError: If the key is missing/empty or names a column the table
+            does not have.
+
+    Example:
+        _checked_column(rule, "column", {"email"}, "orders")
+    """
+    raw = rule.get(key)
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"quarantine rule requires params.rule.{key}.")
+    if raw not in known_columns:
+        raise ValueError(
+            f"quarantine rule column {raw!r} is not a column of {table_name!r}. "
+            f"Known columns: {sorted(known_columns)}."
+        )
+    return raw
+
+
+def _quarantine_not_null(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a NOT NULL quarantine: the column IS NULL, no join.
+
+    Split out of :func:`_quarantine_predicate` so each expression's shape
+    lives in one place (S3776).
+
+    Args:
+        rule: The rule sub-config.
+        dialect: Dialect supplying quoting.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the ``IS NULL`` predicate, no binds.
+
+    Example:
+        suffix, where, binds = _quarantine_not_null(rule, dialect, cols, "orders")
+    """
+    column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    return "", f"{column} IS NULL", ()
+
+
+def _quarantine_range_predicate(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a RANGE quarantine: outside [min, max], NULL excluded.
+
+    Split out of :func:`_quarantine_predicate` (S3776). The bounds are bound
+    parameters; a NULL never moves (the rule's own count never saw it).
+
+    Args:
+        rule: The rule sub-config (``min``/``max``).
+        dialect: Dialect supplying quoting and the placeholder.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the out-of-range predicate, the bound values.
+
+    Raises:
+        ValueError: If a bound is not a number, or neither bound is given.
+
+    Example:
+        suffix, where, binds = _quarantine_range_predicate(rule, dialect, cols, "orders")
+    """
+    quoted = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    minimum = rule.get("min")
+    maximum = rule.get("max")
+    for name, value in (("min", minimum), ("max", maximum)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int | float)):
+            raise ValueError(f"quarantine RANGE {name} must be a number, got {value!r}.")
+    if minimum is None and maximum is None:
+        raise ValueError("quarantine RANGE requires at least one of min / max.")
+    conditions: list[str] = []
+    binds: list[Any] = []
+    if minimum is not None:
+        conditions.append(f"{quoted} < {dialect.parameter_placeholder}")
+        binds.append(minimum)
+    if maximum is not None:
+        conditions.append(f"{quoted} > {dialect.parameter_placeholder}")
+        binds.append(maximum)
+    return (
+        "",
+        f"{quoted} IS NOT NULL AND ({' OR '.join(conditions)})",
+        tuple(binds),
+    )
+
+
+def _quarantine_conditional_not_null(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a CONDITIONAL_NOT_NULL quarantine: then IS NULL when = X.
+
+    Split out of :func:`_quarantine_predicate` (S3776). The key-presence check
+    mirrors the rule engine's.
+
+    Args:
+        rule: The rule sub-config (``column``, ``when_column``, ``when_equals``).
+        dialect: Dialect supplying quoting and the placeholder.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the conditional predicate, the bound value.
+
+    Raises:
+        ValueError: If ``when_equals`` is absent.
+
+    Example:
+        suffix, where, binds = _quarantine_conditional_not_null(rule, dialect, cols, "orders")
+    """
+    column = _checked_column(rule, "column", known_columns, table_name)
+    when_column = _checked_column(rule, "when_column", known_columns, table_name)
+    if "when_equals" not in rule:
+        raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
+    quoted_column = dialect.quote_identifier(column)
+    quoted_when = dialect.quote_identifier(when_column)
+    return (
+        "",
+        f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
+        (rule["when_equals"],),
+    )
+
+
+def _quarantine_unique(
+    rule: dict[str, Any],
+    source: DiscoveredTable,
+    table_name: str,
+    dialect: Dialect,
+    known_columns: set[str],
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a UNIQUE quarantine: every member of a duplicate group.
+
+    Split out of :func:`_quarantine_predicate` (S3776). Keeping "the first"
+    member would be an arbitrary choice about which row survives a destructive
+    operation; the moved set is what the DBA can reason about. NULLs never move.
+
+    Args:
+        rule: The rule sub-config.
+        source: The discovered source table.
+        table_name: The source table's name.
+        dialect: Dialect supplying quoting.
+        known_columns: The source table's column names.
+
+    Returns:
+        Empty FROM suffix, the duplicate-group membership predicate, no binds.
+
+    Example:
+        suffix, where, binds = _quarantine_unique(rule, source, "orders", dialect, cols)
+    """
+    column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    qualified = dialect.qualified_identifier(source.schema_name, table_name)
+    return (
+        "",
+        f"{column} IN (SELECT {column} FROM {qualified} "
+        f"GROUP BY {column} HAVING COUNT(*) > 1) AND {column} IS NOT NULL",
+        (),
+    )
+
+
+def _quarantine_reference(
+    rule: dict[str, Any],
+    source: DiscoveredTable,
+    table_name: str,
+    dialect: Dialect,
+    known_columns: set[str],
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a REFERENCE quarantine: the rule fragment's own condition.
+
+    Split out of :func:`_quarantine_predicate` (S3776). Built by the same
+    function the rule engine counts with, so the moved set is the counted set
+    *by construction*, not by a second reading that could drift.
+
+    Args:
+        rule: The rule sub-config (the reference set + ``normalize_persian``).
+        source: The discovered source table.
+        table_name: The source table's name.
+        dialect: Dialect supplying the fragment builder.
+        known_columns: The source table's column names.
+
+    Returns:
+        The fragment's join clause, violation condition, and binds.
+
+    Example:
+        suffix, where, binds = _quarantine_reference(rule, source, "orders", dialect, cols)
+    """
+    reference = reference_set_from_params(rule)
+    normalized = bool(rule.get("normalize_persian", False))
+    fragment = unmatched_count_fragment(
+        dialect,
+        source.schema_name,
+        table_name,
+        _checked_column(rule, "column", known_columns, table_name),
+        reference,
+        normalize_persian=normalized,
+    )
+    return (
+        fragment.join_clause or "",
+        fragment.violation_condition,
+        fragment.binds,
+    )
+
+
+def _quarantine_regex(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a REGEX quarantine: the dialect's own match predicate.
+
+    Split out of :func:`_quarantine_predicate` (S3776). A dialect with no
+    regex support raises here, at plan time, exactly as the rule engine refuses.
+
+    Args:
+        rule: The rule sub-config (``pattern``).
+        dialect: Dialect supplying the match predicate.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the not-matching predicate, the bound pattern.
+
+    Raises:
+        ValueError: If ``pattern`` is missing or empty.
+
+    Example:
+        suffix, where, binds = _quarantine_regex(rule, dialect, cols, "orders")
+    """
+    pattern = rule.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("quarantine REGEX requires params.rule.pattern.")
+    column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    return "", dialect.regex_not_matching_predicate(column, pattern), (pattern,)
+
+
 def _quarantine_predicate(
     rule: dict[str, Any],
     source: DiscoveredTable,
@@ -841,96 +1125,17 @@ def _quarantine_predicate(
 
     known_columns = {c.column_name for c in source.columns}
 
-    def checked_column(key: str) -> str:
-        raw = rule.get(key)
-        if not isinstance(raw, str) or not raw:
-            raise ValueError(f"quarantine rule requires params.rule.{key}.")
-        if raw not in known_columns:
-            raise ValueError(
-                f"quarantine rule column {raw!r} is not a column of {table_name!r}. "
-                f"Known columns: {sorted(known_columns)}."
-            )
-        return raw
-
     if expression == "NOT NULL":
-        column = dialect.quote_identifier(checked_column("column"))
-        return "", f"{column} IS NULL", ()
-
+        return _quarantine_not_null(rule, dialect, known_columns, table_name)
     if expression == "RANGE":
-        quoted = dialect.quote_identifier(checked_column("column"))
-        minimum = rule.get("min")
-        maximum = rule.get("max")
-        for name, value in (("min", minimum), ("max", maximum)):
-            if value is not None and (
-                isinstance(value, bool) or not isinstance(value, int | float)
-            ):
-                raise ValueError(f"quarantine RANGE {name} must be a number, got {value!r}.")
-        if minimum is None and maximum is None:
-            raise ValueError("quarantine RANGE requires at least one of min / max.")
-        conditions: list[str] = []
-        binds: list[Any] = []
-        if minimum is not None:
-            conditions.append(f"{quoted} < {dialect.parameter_placeholder}")
-            binds.append(minimum)
-        if maximum is not None:
-            conditions.append(f"{quoted} > {dialect.parameter_placeholder}")
-            binds.append(maximum)
-        return (
-            "",
-            f"{quoted} IS NOT NULL AND ({' OR '.join(conditions)})",
-            tuple(binds),
-        )
-
-    # CONDITIONAL_NOT_NULL — the key-presence check mirrors the rule engine's.
+        return _quarantine_range_predicate(rule, dialect, known_columns, table_name)
     if expression == "CONDITIONAL_NOT_NULL":
-        column = checked_column("column")
-        when_column = checked_column("when_column")
-        if "when_equals" not in rule:
-            raise ValueError("quarantine CONDITIONAL_NOT_NULL requires params.rule.when_equals.")
-        quoted_column = dialect.quote_identifier(column)
-        quoted_when = dialect.quote_identifier(when_column)
-        return (
-            "",
-            f"{quoted_when} = {dialect.parameter_placeholder} AND {quoted_column} IS NULL",
-            (rule["when_equals"],),
-        )
-
+        return _quarantine_conditional_not_null(rule, dialect, known_columns, table_name)
     if expression == "UNIQUE":
-        column = dialect.quote_identifier(checked_column("column"))
-        qualified = dialect.qualified_identifier(source.schema_name, table_name)
-        return (
-            "",
-            f"{column} IN (SELECT {column} FROM {qualified} "
-            f"GROUP BY {column} HAVING COUNT(*) > 1) AND {column} IS NOT NULL",
-            (),
-        )
-
+        return _quarantine_unique(rule, source, table_name, dialect, known_columns)
     if expression == "REFERENCE":
-        # The fragment the rule engine counts with — the moved set is the
-        # counted set by construction, NULL in the reference side included.
-        reference = reference_set_from_params(rule)
-        normalized = bool(rule.get("normalize_persian", False))
-        fragment = unmatched_count_fragment(
-            dialect,
-            source.schema_name,
-            table_name,
-            checked_column("column"),
-            reference,
-            normalize_persian=normalized,
-        )
-        return (
-            fragment.join_clause or "",
-            fragment.violation_condition,
-            fragment.binds,
-        )
-
-    # REGEX — the dialect's own predicate; a dialect with no regex support
-    # raises here, at plan time, exactly as the rule engine refuses.
-    pattern = rule.get("pattern")
-    if not isinstance(pattern, str) or not pattern:
-        raise ValueError("quarantine REGEX requires params.rule.pattern.")
-    column = dialect.quote_identifier(checked_column("column"))
-    return "", dialect.regex_not_matching_predicate(column, pattern), (pattern,)
+        return _quarantine_reference(rule, source, table_name, dialect, known_columns)
+    return _quarantine_regex(rule, dialect, known_columns, table_name)
 
 
 def _move_row_to_quarantine(
@@ -1142,6 +1347,101 @@ def _quarantine(
     return logs
 
 
+#: The operations :func:`apply_cleansing` knows how to run. An operation
+#: outside this set is reported and skipped, never dispatched.
+_KNOWN_CLEANSING_OPERATIONS = frozenset(
+    {"standardize", "deduplicate", "lookup_correct", "quarantine"}
+)
+
+
+def _apply_known_operation(
+    cursor: Any,
+    run_id: str,
+    cfg: CleansingConfig,
+    identities: dict[str, RowIdentity],
+    dialect: Dialect,
+    tables: dict[str, list[DiscoveredTable]],
+    dry_run: bool,
+) -> list[CleansingLog]:
+    """Run one known cleansing operation and return its log entries.
+
+    Split out of :func:`apply_cleansing` so the per-config loop stays a loop
+    and the operation dispatch lives in one place (S3776). The operations,
+    their ``column_name`` guards, and the calls are unchanged; the caller has
+    already checked ``cfg.operation`` is in :data:`_KNOWN_CLEANSING_OPERATIONS`,
+    so quarantine is the remaining branch.
+
+    Args:
+        cursor: Open DBAPI cursor.
+        run_id: Pipeline run identifier.
+        cfg: The config to apply (a known operation).
+        identities: Row identities by table name.
+        dialect: Resolved dialect.
+        tables: Discovered tables by name.
+        dry_run: When True, compute without writing.
+
+    Returns:
+        The log entries for this operation.
+
+    Raises:
+        ValueError: If a column-bearing operation lacks ``column_name``.
+
+    Example:
+        logs = _apply_known_operation(cursor, "run-1", cfg, ids, dialect, tables, True)
+    """
+    identity = identities[cfg.table_name]
+    if cfg.operation == "standardize":
+        if not cfg.column_name:
+            raise ValueError("standardize requires column_name.")
+        return _standardize(
+            cursor,
+            run_id,
+            identity,
+            dialect,
+            cfg.schema_name,
+            cfg.table_name,
+            cfg.column_name,
+            cfg.params,
+            dry_run,
+        )
+    if cfg.operation == "deduplicate":
+        return _deduplicate(
+            cursor,
+            run_id,
+            identity,
+            dialect,
+            cfg.schema_name,
+            cfg.table_name,
+            cfg.params,
+            dry_run,
+        )
+    if cfg.operation == "lookup_correct":
+        if not cfg.column_name:
+            raise ValueError("lookup_correct requires column_name.")
+        return _lookup_correct(
+            cursor,
+            run_id,
+            identity,
+            dialect,
+            cfg.schema_name,
+            cfg.table_name,
+            cfg.column_name,
+            cfg.params,
+            dry_run,
+        )
+    return _quarantine(
+        cursor,
+        run_id,
+        identity,
+        dialect,
+        cfg.schema_name,
+        cfg.table_name,
+        cfg.params,
+        dry_run,
+        tables,
+    )
+
+
 def apply_cleansing(
     run_id: str,
     connection_config: ConnectionConfig,
@@ -1255,63 +1555,15 @@ def apply_cleansing(
             if not cfg.enabled:
                 continue
             try:
-                if cfg.operation == "standardize":
-                    if not cfg.column_name:
-                        raise ValueError("standardize requires column_name.")
-                    logs = _standardize(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.column_name,
-                        cfg.params,
-                        dry_run,
-                    )
-                elif cfg.operation == "deduplicate":
-                    logs = _deduplicate(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.params,
-                        dry_run,
-                    )
-                elif cfg.operation == "lookup_correct":
-                    if not cfg.column_name:
-                        raise ValueError("lookup_correct requires column_name.")
-                    logs = _lookup_correct(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.column_name,
-                        cfg.params,
-                        dry_run,
-                    )
-                elif cfg.operation == "quarantine":
-                    logs = _quarantine(
-                        cursor,
-                        run_id,
-                        identities[cfg.table_name],
-                        dialect,
-                        cfg.schema_name,
-                        cfg.table_name,
-                        cfg.params,
-                        dry_run,
-                        tables,
-                    )
-                else:
+                if cfg.operation not in _KNOWN_CLEANSING_OPERATIONS:
                     cleansing_result.errors.append(
                         f"Unknown cleansing operation '{cfg.operation}' "
                         f"on {cfg.table_name}.{cfg.column_name}; skipped."
                     )
                     continue
+                logs = _apply_known_operation(
+                    cursor, run_id, cfg, identities, dialect, tables, dry_run
+                )
 
                 cleansing_result.log.extend(logs)
                 cleansing_result.total_changes += len(logs)
@@ -1768,6 +2020,72 @@ def _reinsert_deleted_row(
     )
 
 
+def _entry_staleness_problem(cursor: Any, dialect: Dialect, entry: dict[str, Any]) -> str | None:
+    """Return one log entry's staleness problem, or None when it is untouched.
+
+    Split out of :func:`_assert_untouched_since_apply` so the two shapes of
+    staleness — a moved row that exists again, an edited value — are each
+    checked in their own place, and the walk over the entries stays a walk
+    (S3776). The SQL and the bind discipline are unchanged: this is the same
+    check, per entry.
+
+    Args:
+        cursor: Open DBAPI cursor, before any write has been issued.
+        dialect: Dialect supplying quoting and the bind placeholder.
+        entry: One plan log entry.
+
+    Returns:
+        The problem description, or None when the entry still matches the data.
+
+    Example:
+        problem = _entry_staleness_problem(cursor, dialect, entry)
+    """
+    table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
+    identity = _identity_from_row_key(entry["row_key"], dialect)
+    where = identity.where_clause(dialect)
+    binds = identity.bind_values(entry["row_key"])
+
+    if entry["operation"] in ("deduplicate", "quarantine"):
+        # A moved or deleted row that exists again would be inserted a
+        # second time by the undo — the same exposure, whichever operation
+        # emptied the row.
+        verb = "moved" if entry["operation"] == "quarantine" else "deleted"
+        cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
+        if cursor.fetchone() is not None:
+            return (
+                f"{entry['table_name']} row {entry['row_key']!r}: the plan "
+                f"{verb} this row and it exists again; reverting would "
+                "insert a second copy"
+            )
+        return None
+
+    column = dialect.quote_identifier(str(entry["column_name"]))
+    # One comparison, at most one bind, and the bind always sits next to
+    # the column so its type is inferable. The first version of this
+    # check bound the value twice — once for `= ?`, once for `? IS NULL`
+    # — and PostgreSQL refused the second position outright: the live
+    # CI failed the cleansing round trip with IndeterminateDatatype on
+    # $3, where SQLite and SQL Server do not care. A NULL planned value
+    # needs no parameter at all; the column-side IS NULL says it.
+    if entry["after_value"] is None:
+        cursor.execute(
+            f"SELECT 1 FROM {table} WHERE {where} AND {column} IS NULL",
+            binds,
+        )
+    else:
+        cursor.execute(
+            f"SELECT 1 FROM {table} WHERE {where} AND {column} = {dialect.parameter_placeholder}",
+            (*binds, entry["after_value"]),
+        )
+    if cursor.fetchone() is None:
+        return (
+            f"{entry['table_name']}.{entry['column_name']} row "
+            f"{entry['row_key']!r}: the value is no longer what the plan "
+            "wrote (it was edited, or the row is gone)"
+        )
+    return None
+
+
 def _assert_untouched_since_apply(
     cursor: Any,
     dialect: Dialect,
@@ -1813,50 +2131,9 @@ def _assert_untouched_since_apply(
     """
     problems: list[str] = []
     for entry in entries:
-        table = dialect.qualified_identifier(entry["schema_name"], entry["table_name"])
-        identity = _identity_from_row_key(entry["row_key"], dialect)
-        where = identity.where_clause(dialect)
-        binds = identity.bind_values(entry["row_key"])
-
-        if entry["operation"] in ("deduplicate", "quarantine"):
-            # A moved or deleted row that exists again would be inserted a
-            # second time by the undo — the same exposure, whichever operation
-            # emptied the row.
-            verb = "moved" if entry["operation"] == "quarantine" else "deleted"
-            cursor.execute(f"SELECT 1 FROM {table} WHERE {where}", binds)
-            if cursor.fetchone() is not None:
-                problems.append(
-                    f"{entry['table_name']} row {entry['row_key']!r}: the plan "
-                    f"{verb} this row and it exists again; reverting would "
-                    "insert a second copy"
-                )
-            continue
-
-        column = dialect.quote_identifier(str(entry["column_name"]))
-        # One comparison, at most one bind, and the bind always sits next to
-        # the column so its type is inferable. The first version of this
-        # check bound the value twice — once for `= ?`, once for `? IS NULL`
-        # — and PostgreSQL refused the second position outright: the live
-        # CI failed the cleansing round trip with IndeterminateDatatype on
-        # $3, where SQLite and SQL Server do not care. A NULL planned value
-        # needs no parameter at all; the column-side IS NULL says it.
-        if entry["after_value"] is None:
-            cursor.execute(
-                f"SELECT 1 FROM {table} WHERE {where} AND {column} IS NULL",
-                binds,
-            )
-        else:
-            cursor.execute(
-                f"SELECT 1 FROM {table} WHERE {where} "
-                f"AND {column} = {dialect.parameter_placeholder}",
-                (*binds, entry["after_value"]),
-            )
-        if cursor.fetchone() is None:
-            problems.append(
-                f"{entry['table_name']}.{entry['column_name']} row "
-                f"{entry['row_key']!r}: the value is no longer what the plan "
-                "wrote (it was edited, or the row is gone)"
-            )
+        problem = _entry_staleness_problem(cursor, dialect, entry)
+        if problem is not None:
+            problems.append(problem)
 
     if problems:
         shown = "; ".join(problems[:5])

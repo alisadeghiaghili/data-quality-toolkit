@@ -22,7 +22,13 @@ from __future__ import annotations
 
 import pytest
 
-from dqt._theme import CONTRAST_REQUIREMENTS, PALETTE, STYLESHEET
+from dqt._theme import (
+    CONTRAST_REQUIREMENTS,
+    DARK_CONTRAST_REQUIREMENTS,
+    DARK_PALETTE,
+    PALETTE,
+    STYLESHEET,
+)
 
 
 def _channel(value: int) -> float:
@@ -133,12 +139,49 @@ class TestEveryPairDqtPutsOnScreenClearsTheBar:
                 assert name in required, name
 
 
+class TestTheDarkPaletteClearsTheSameBar:
+    """Dark mode is not a second-class theme: the same WCAG commitments,
+    measured against the dark palette instead of the light one."""
+
+    @pytest.mark.parametrize(
+        ("foreground", "background", "minimum"),
+        DARK_CONTRAST_REQUIREMENTS,
+        ids=[f"dark-{pair[0]}-on-{pair[1]}" for pair in DARK_CONTRAST_REQUIREMENTS],
+    )
+    def test_the_dark_pair_meets_its_requirement(
+        self, foreground: str, background: str, minimum: float
+    ) -> None:
+        ratio = _contrast(DARK_PALETTE[foreground], DARK_PALETTE[background])
+
+        assert ratio >= minimum, (
+            f"dark {foreground} on {background} is {ratio:.2f}:1, needs {minimum}:1"
+        )
+
+    def test_every_dark_colour_is_a_six_digit_hex(self) -> None:
+        for name, colour in DARK_PALETTE.items():
+            assert len(colour) == 7 and colour.startswith("#"), name
+
+    def test_every_dark_severity_has_a_requirement(self) -> None:
+        required = {pair[0] for pair in DARK_CONTRAST_REQUIREMENTS}
+
+        for name in DARK_PALETTE:
+            if name.startswith("sev_"):
+                assert name in required, name
+
+    def test_the_dark_palette_mirrors_the_light_one(self) -> None:
+        """One variable name per colour, both themes: a key present in one
+        palette and missing from the other is a hole in the dark theme."""
+        assert set(DARK_PALETTE) == set(PALETTE)
+
+
 class TestTheStylesheetIsBuiltFromThePalette:
     """A measured palette proves nothing if the CSS hardcodes something else."""
 
     def test_every_palette_colour_appears_in_the_stylesheet(self) -> None:
         """Otherwise a colour could be measured and never used, or worse."""
         for name, colour in PALETTE.items():
+            assert colour in STYLESHEET, name
+        for name, colour in DARK_PALETTE.items():
             assert colour in STYLESHEET, name
 
     def test_no_other_colour_is_hardcoded(self) -> None:
@@ -152,7 +195,16 @@ class TestTheStylesheetIsBuiltFromThePalette:
 
         found = set(re.findall(r"#[0-9a-fA-F]{6}", STYLESHEET))
 
-        assert found <= set(PALETTE.values()), found - set(PALETTE.values())
+        allowed = set(PALETTE.values()) | set(DARK_PALETTE.values())
+        assert found <= allowed, found - allowed
+
+    def test_the_stylesheet_uses_variables_so_both_themes_share_it(self) -> None:
+        """One stylesheet, two themes: the rules paint through variables and
+        the two blocks define them, which is what lets dark mode be a theme
+        rather than a second stylesheet that drifts."""
+        assert ":root {" in STYLESHEET
+        assert '[data-theme="dark"] {' in STYLESHEET
+        assert "var(--page)" in STYLESHEET
 
 
 class TestTheStylesheetSupportsTheOtherAccessRules:

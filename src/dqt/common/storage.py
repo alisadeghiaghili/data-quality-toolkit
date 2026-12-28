@@ -66,7 +66,18 @@ _DEFAULT_DB_PATH: Path = Path("dqt_runs.db")
 #: 3 (`NEW-U`): cleansing_log's before_value and after_value are JSON. They
 #: were written raw, which worked for the strings standardize produces and
 #: could not store the whole-row dict deduplicate produces at all.
-SCHEMA_VERSION = 3
+#:
+#: 4: added ``run_excluded_tables``, so a run persists which tables the
+#: include/exclude filters dropped and why -- the UI shows a run's exclusions
+#: instead of them vanishing into the result.
+SCHEMA_VERSION = 4
+
+#: How long a queued writer waits for the write lock, in seconds. SQLite's
+#: default five is shorter than a realistic busy moment -- a fleet run has
+#: several pipelines saving at once, and one open report or DDL transaction
+#: can hold the lock past five. Thirty keeps a queued writer waiting instead
+#: of raising "database is locked" at the worst possible moment.
+_BUSY_TIMEOUT_SECONDS = 30.0
 
 
 class RunStore:
@@ -131,13 +142,18 @@ class RunStore:
         raw open, kept separate so the closing policy lives in exactly one
         place.
 
+        The ``timeout`` is the busy handler: concurrent writers queue behind
+        the write lock instead of failing on it (see
+        :data:`_BUSY_TIMEOUT_SECONDS`), and WAL -- set below -- lets readers
+        proceed while a writer holds the lock.
+
         Returns:
             A connection with row access by name and foreign keys enforced.
 
         Example:
             connection = store._connect()
         """
-        conn = sqlite3.connect(str(self._db_path))
+        conn = sqlite3.connect(str(self._db_path), timeout=_BUSY_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
@@ -385,6 +401,19 @@ class RunStore:
             CREATE INDEX IF NOT EXISTS idx_cleansing_log_plan_id
                 ON cleansing_log(plan_id);
             """,
+            """
+            CREATE TABLE IF NOT EXISTS run_excluded_tables (
+                run_id      TEXT NOT NULL REFERENCES runs(run_id),
+                schema_name TEXT NOT NULL,
+                table_name  TEXT NOT NULL,
+                reason      TEXT NOT NULL,
+                PRIMARY KEY (run_id, schema_name, table_name)
+            );
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_run_excluded_tables_run_id
+                ON run_excluded_tables(run_id);
+            """,
         ]
         with self._transaction() as conn:
             for stmt in ddl:
@@ -403,8 +432,9 @@ class RunStore:
 
         Writes one row to ``runs``, N rows to ``run_metrics`` (one per
         :class:`~dqt.common.models.DQMetric` in *result*), and M rows to
-        ``run_issues`` (one per :class:`~dqt.common.models.DQIssue`), and one
-        row per summary to ``run_rule_results``.
+        ``run_issues`` (one per :class:`~dqt.common.models.DQIssue`), one row
+        per summary to ``run_rule_results``, and one row per excluded table to
+        ``run_excluded_tables``.
 
         Re-saving a run whose ``run_id`` is already stored is idempotent: each
         insert names its own key (``ON CONFLICT ... DO NOTHING``), so a
@@ -488,6 +518,18 @@ class RunStore:
                         summary.targets_error,
                     )
                     for summary in result.rules_run
+                ],
+            )
+            conn.executemany(
+                """
+                INSERT INTO run_excluded_tables
+                    (run_id, schema_name, table_name, reason)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(run_id, schema_name, table_name) DO NOTHING
+                """,
+                [
+                    (result.run_id, e.schema_name, e.table_name, e.reason)
+                    for e in result.excluded_tables
                 ],
             )
 
@@ -643,6 +685,31 @@ class RunStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def load_excluded_tables(self, run_id: str) -> list[dict[str, Any]]:
+        """Return the tables *run_id* excluded, each with the reason it did.
+
+        Args:
+            run_id: The run to read.
+
+        Returns:
+            Plain dicts in (schema, table) order, each carrying ``schema_name``,
+            ``table_name`` and ``reason``.  Empty when the run excluded nothing.
+
+        Example:
+            excluded = store.load_excluded_tables("run-001")
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT schema_name, table_name, reason
+                FROM run_excluded_tables
+                WHERE run_id = ?
+                ORDER BY schema_name, table_name
+                """,
+                (run_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def load_metric_history(
         self,
         *,
@@ -781,6 +848,274 @@ class RunStore:
         params.append(limit)
         with self._transaction() as conn:
             rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def load_fleet_summary(self) -> list[dict[str, Any]]:
+        """One aggregated-health row per connection, for the fleet view.
+
+        A DBA watching many databases wants "which connections exist and is
+        each one healthy", not a flat run list.  This folds ``runs`` into one
+        row per ``connection_id``: how many runs it has, how many failed, and
+        the newest run's identity and status -- so the fleet screen can show
+        health at a glance and link through to the latest run.
+
+        One query (a window pick plus a group count), so the fleet screen
+        costs a single round-trip rather than one per connection, and the
+        result grows with connections, never with runs.
+
+        Returns:
+            Plain dicts ordered by ``connection_id``, each carrying
+            ``connection_id``, ``run_count``, ``failed_count``,
+            ``latest_run_id``, ``latest_status``, ``latest_started_at`` and
+            ``latest_score`` (the newest run's mean run-level rollup, or
+            ``None`` when it rolled nothing up).
+            Empty when no run has been stored.
+
+        Example:
+            fleet = store.load_fleet_summary()
+        """
+        sql = """
+            SELECT
+                latest.connection_id AS connection_id,
+                latest.run_id        AS latest_run_id,
+                latest.status        AS latest_status,
+                latest.started_at    AS latest_started_at,
+                counts.run_count     AS run_count,
+                counts.failed_count  AS failed_count,
+                (SELECT AVG(m.score)
+                 FROM run_metrics AS m
+                 WHERE m.run_id = latest.run_id
+                   AND json_extract(m.metadata, '$.scope') = 'run'
+                )                     AS latest_score
+            FROM (
+                SELECT connection_id, run_id, status, started_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY connection_id ORDER BY started_at DESC
+                       ) AS rn
+                FROM runs
+            ) AS latest
+            JOIN (
+                SELECT connection_id,
+                       COUNT(*) AS run_count,
+                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)
+                           AS failed_count
+                FROM runs
+                GROUP BY connection_id
+            ) AS counts ON counts.connection_id = latest.connection_id
+            WHERE latest.rn = 1
+            ORDER BY latest.connection_id
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
+    def load_dimension_score_history(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Run-level dimension scores for the newest runs, oldest first.
+
+        The sparkline data: one row per (run, dimension) rollup, so a screen
+        can draw where each dimension has been moving rather than only where
+        it stands. Only ``scope == "run"`` rows qualify -- a column-level
+        score would make the line mean one column, not the run.
+
+        One round-trip: a CTE picks the newest runs by ``started_at``, then
+        their rollups are read in a single join. The cost grows with the
+        window (``limit`` runs), never with the whole store; ``runs`` is
+        small by nature -- one row per scheduled run.
+
+        Args:
+            limit: How many newest runs to include.  Defaults to ``20``.
+
+        Returns:
+            Plain dicts with ``started_at``, ``dimension`` and ``score``,
+            oldest first.  Empty when no run has been stored.
+
+        Example:
+            history = store.load_dimension_score_history(limit=10)
+        """
+        sql = """
+            WITH recent AS (
+                SELECT run_id, started_at
+                FROM runs
+                ORDER BY started_at DESC
+                LIMIT ?
+            )
+            SELECT recent.started_at AS started_at,
+                   m.dimension       AS dimension,
+                   m.score           AS score
+            FROM run_metrics AS m
+            JOIN recent ON recent.run_id = m.run_id
+            WHERE json_extract(m.metadata, '$.scope') = 'run'
+            ORDER BY recent.started_at
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        """Make a user string safe to embed in a ``LIKE`` pattern.
+
+        Search matches substrings literally: a user typing ``100%`` or
+        ``a_b`` means the characters, not SQL wildcards. The backslash
+        itself is escaped first so it cannot smuggle an escape into the
+        pattern; the pattern is used with ``ESCAPE '\\'``.
+
+        Args:
+            value: The raw user string.
+
+        Returns:
+            The string with ``\\``, ``%`` and ``_`` backslash-escaped.
+
+        Example:
+            assert RunStore._escape_like("50%") == "50\\%"
+        """
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def search_entities(self, query: str, limit: int = 20) -> dict[str, list[dict[str, Any]]]:
+        """Tables, rules and runs whose names match a query, for the search page.
+
+        One connection, three indexed reads: tables come from the union of
+        the tables metrics and issues reference (a table with issues but no
+        metrics is still a table DQT knows about), rules from the rule
+        results, runs from the runs themselves. Every match is a bound
+        parameter with LIKE metacharacters escaped, so the search behaves
+        like search and not like SQL.
+
+        Args:
+            query: The substring to match, case-insensitive for ASCII (the
+                engine's LIKE rule).
+            limit: Maximum rows per category.
+
+        Returns:
+            ``{"tables": [...], "rules": [...], "runs": [...]}`` -- each a
+            list of plain dicts, empty when nothing matches.
+
+        Example:
+            results = store.search_entities("customers")
+        """
+        pattern = f"%{self._escape_like(query)}%"
+        with self._transaction() as conn:
+            tables = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT schema_name, table_name FROM (
+                        SELECT schema_name, table_name FROM run_metrics
+                        WHERE table_name LIKE ? ESCAPE '\\'
+                        UNION
+                        SELECT schema_name, table_name FROM run_issues
+                        WHERE table_name LIKE ? ESCAPE '\\'
+                    )
+                    ORDER BY table_name, schema_name
+                    LIMIT ?
+                    """,
+                    (pattern, pattern, limit),
+                ).fetchall()
+            ]
+            rules = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT rule_name FROM run_rule_results
+                    WHERE rule_name LIKE ? ESCAPE '\\'
+                    ORDER BY rule_name
+                    LIMIT ?
+                    """,
+                    (pattern, limit),
+                ).fetchall()
+            ]
+            runs = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT run_id, started_at, status FROM runs
+                    WHERE run_id LIKE ? ESCAPE '\\'
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (pattern, limit),
+                ).fetchall()
+            ]
+        return {"tables": tables, "rules": rules, "runs": runs}
+
+    def load_table_history(
+        self, table_name: str, schema_name: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """The runs that profiled one table, newest first.
+
+        The dossier's backbone: which runs touched this table, so the page
+        can show its history and pick the newest one for the column
+        statistics. One ``EXISTS`` subquery, riding the run_metrics
+        identity index; the runs table is small by nature -- one row per
+        scheduled run.
+
+        Args:
+            table_name: The table to follow.
+            schema_name: Narrow to one schema; ``None`` follows the name
+                across schemas.
+            limit: Maximum runs to return.
+
+        Returns:
+            Plain dicts (``run_id``, ``started_at``, ``status``), newest
+            first.  Empty when no stored run profiled the table.
+
+        Example:
+            history = store.load_table_history("customers", schema_name="main")
+        """
+        exists_sql = (
+            "EXISTS (SELECT 1 FROM run_metrics AS m WHERE m.run_id = r.run_id AND m.table_name = ?"
+        )
+        params: list[Any] = [table_name]
+        if schema_name is not None:
+            exists_sql += " AND m.schema_name = ?"
+            params.append(schema_name)
+        exists_sql += ")"
+        sql = f"""
+            SELECT r.run_id, r.started_at, r.status
+            FROM runs AS r
+            WHERE {exists_sql}
+            ORDER BY r.started_at DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self._transaction() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def load_issue_groups(self, run_id: str) -> list[dict[str, Any]]:
+        """One run's issues, grouped by scope and severity, with counts.
+
+        The aggregated view's feed: a run with four thousand issues is
+        usually a few dozen problems wearing many coats, and GROUP BY does
+        the folding in the database -- the query returns one row per group,
+        never one per issue, so the evidence-bound rule holds for
+        aggregation too. ``MIN(message)`` is a deterministic representative:
+        the lexicographically first message of the group, standing in for
+        "an example of this problem".
+
+        Args:
+            run_id: The run whose issues to group.
+
+        Returns:
+            Plain dicts (``schema_name``, ``table_name``, ``column_name``,
+            ``dimension``, ``severity``, ``issue_count``,
+            ``sample_message``), most populous first.  Empty when the run
+            has no issues.
+
+        Example:
+            groups = store.load_issue_groups("run-001")
+        """
+        sql = """
+            SELECT schema_name, table_name, column_name, dimension, severity,
+                   COUNT(*) AS issue_count,
+                   MIN(message) AS sample_message
+            FROM run_issues
+            WHERE run_id = ?
+            GROUP BY schema_name, table_name, column_name, dimension, severity
+            ORDER BY issue_count DESC
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(sql, (run_id,)).fetchall()
         return [dict(r) for r in rows]
 
     def load_metrics(

@@ -31,8 +31,9 @@ in isolation for testing, scripting, or incremental pipelines.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TypeVar
 from uuid import uuid4
@@ -46,6 +47,7 @@ from dqt.common.models import (
     DQIssue,
     DQMetric,
     DQPipelineConfig,
+    ExcludedTable,
     PipelineResult,
     RuleRunResult,
     SchemaResult,
@@ -58,7 +60,7 @@ from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.diagnostics import DQDiagnostics
 from dqt.sql.metrics import compute_run_metrics, roll_up_dimension_scores
 from dqt.sql.missingness import missingness_patterns
-from dqt.sql.monitoring import drift_issues, monitor
+from dqt.sql.monitoring import drift_issues, monitor, threshold_issues
 from dqt.sql.profiling import SqlProfiler, TableProfile
 from dqt.sql.referential import count_orphans
 from dqt.sql.reports import generate_html_report
@@ -115,6 +117,31 @@ def _semantic_type_of(result: ClassificationResult | None) -> str | None:
         assert _semantic_type_of(None) is None
     """
     return None if result is None else str(result.semantic_type)
+
+
+def _matches_any_glob(name: str, patterns: Sequence[str]) -> bool:
+    """Return whether *name* equals or glob-matches any pattern in *patterns*.
+
+    Matching uses :func:`fnmatch.fnmatchcase`, so ``*``, ``?`` and ``[seq]``
+    act as wildcards and the comparison is case-sensitive.  A pattern carrying
+    no wildcard therefore reduces to an exact, case-sensitive name test -- the
+    very semantics the include/exclude filters had before they learned globs,
+    which keeps every existing exact-name configuration working unchanged.
+
+    Args:
+        name: The table name to test.
+        patterns: The glob patterns to match against.
+
+    Returns:
+        True when *name* matches at least one pattern, False otherwise.
+
+    Example:
+        >>> _matches_any_glob("tmp_log", ["tmp_*"])
+        True
+        >>> _matches_any_glob("orders", ["tmp_*"])
+        False
+    """
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
 
 
 class DQTPipeline:
@@ -188,6 +215,7 @@ class DQTPipeline:
         self._report_dir = Path(report_dir) if report_dir else Path.cwd()
         self._report_language = report_language
         self._rule_file_errors: list[StageError] = []
+        self._excluded_tables: list[ExcludedTable] = []
 
     # ------------------------------------------------------------------
     # Primary entry point
@@ -323,7 +351,7 @@ class DQTPipeline:
         # only stage that reads real values.
         semantic_types = _settle(
             "classify_columns",
-            lambda: self.classify_columns(profiled_tables),
+            lambda: self.classify_columns(),
             no_semantic_types,
         )
         validity_issues, validity_metrics = _settle(
@@ -380,8 +408,10 @@ class DQTPipeline:
         store = RunStore(db_path=self._store_path)
         store.init_schema()
         result.metrics = monitor(rolled, store=store)
-        result.issues = list(result.issues) + drift_issues(
-            result.metrics, self._pipeline_config.monitoring, run_id
+        result.issues = (
+            list(result.issues)
+            + drift_issues(result.metrics, self._pipeline_config.monitoring, run_id)
+            + threshold_issues(result.metrics, self._pipeline_config.metric_thresholds, run_id)
         )
 
         result.ended_at = datetime.now(UTC)
@@ -610,6 +640,10 @@ class DQTPipeline:
     def _filter_tables(self, tables: list[DiscoveredTable]) -> list[DiscoveredTable]:
         """Apply include/exclude schema and table filters from pipeline config.
 
+        Table-name filters (``include_tables`` / ``exclude_tables``) accept glob
+        patterns such as ``tmp_*``; a pattern carrying no wildcard is an exact,
+        case-sensitive name.  Schema filters match exact names.
+
         Args:
             tables: Full list of discovered tables.
 
@@ -622,21 +656,39 @@ class DQTPipeline:
         """
         include_schemas = set(self._pipeline_config.include_schemas or [])
         exclude_schemas = set(self._pipeline_config.exclude_schemas or [])
-        include_tables = set(self._pipeline_config.include_tables or [])
-        exclude_tables = set(self._pipeline_config.exclude_tables or [])
+        include_tables = list(self._pipeline_config.include_tables or [])
+        exclude_tables = list(self._pipeline_config.exclude_tables or [])
 
+        self._excluded_tables = []
         filtered: list[DiscoveredTable] = []
         for table in tables:
             if include_schemas and table.schema_name not in include_schemas:
+                self._record_excluded(
+                    table, f"schema {table.schema_name!r} is not in include_schemas"
+                )
                 continue
             if table.schema_name in exclude_schemas:
+                self._record_excluded(table, f"schema {table.schema_name!r} is in exclude_schemas")
                 continue
-            if include_tables and table.table_name not in include_tables:
+            if include_tables and not _matches_any_glob(table.table_name, include_tables):
+                self._record_excluded(
+                    table, f"table {table.table_name!r} does not match include_tables"
+                )
                 continue
-            if table.table_name in exclude_tables:
+            if _matches_any_glob(table.table_name, exclude_tables):
+                self._record_excluded(table, f"table {table.table_name!r} matches exclude_tables")
                 continue
             filtered.append(table)
         return filtered
+
+    def _record_excluded(self, table: DiscoveredTable, reason: str) -> None:
+        """Note one table the filters dropped, and the rule that dropped it.
+
+        Args:
+            table: The discovered table being excluded.
+            reason: Which include/exclude rule dropped it, for the run's record.
+        """
+        self._excluded_tables.append(ExcludedTable(table.schema_name, table.table_name, reason))
 
     def check_missingness_patterns(
         self, discovered_tables: list[DiscoveredTable], run_id: str
@@ -930,9 +982,7 @@ class DQTPipeline:
                     )
         return issues, metrics
 
-    def classify_columns(
-        self, profiled_tables: list[TableProfile]
-    ) -> dict[tuple[str, str, str], ClassificationResult]:
+    def classify_columns(self) -> dict[tuple[str, str, str], ClassificationResult]:
         """Infer a semantic type per column, when classification is enabled.
 
         Returns an empty mapping when it is not, and issues no query in that
@@ -941,11 +991,9 @@ class DQTPipeline:
         read, not that something was read and discarded.
 
         One bounded query per table, reusing a single connection across all
-        of them.
-
-        Args:
-            profiled_tables: Tables already profiled, reused here so the
-                stage does not rediscover the schema.
+        of them. The stage discovers the schema itself; the run's profiled
+        tables are not an input, because a stored profile carries row counts
+        and column profiles, not the column metadata the classifier reads.
 
         Returns:
             ``(schema, table, column)`` to the classifier's whole result.
@@ -1099,6 +1147,7 @@ class DQTPipeline:
             metrics=profile_metrics,
             issues=issues,
             rules_run=rule_runs,
+            excluded_tables=self._excluded_tables,
             external_analyses={},
             dqt_version=__version__,
         )

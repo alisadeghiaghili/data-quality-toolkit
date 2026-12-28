@@ -747,6 +747,52 @@ class SqlServerDialect:
             statement = f"{statement} ORDER BY {', '.join(order_by)}"
         return statement
 
+    def delete_duplicates_sql(
+        self,
+        qualified_table: str,
+        ranked_sql: str,
+        identity_columns: Sequence[str],
+    ) -> str:
+        """Set-based dedup DELETE for SQL Server: a correlated EXISTS join.
+
+        SQL Server has no physical locator and no row-value ``IN``, so the
+        identity columns join the ranked set through EXISTS -- one statement,
+        tie-safe because the identity is unique per row.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            ranked_sql: The ranked SELECT carrying ``dqt_rank``.
+            identity_columns: Already-quoted identity columns.
+
+        Returns:
+            The DELETE statement.
+
+        Example:
+            sql = SqlServerDialect().delete_duplicates_sql("t", "SELECT 1", ['"id"'])
+            assert "EXISTS" in sql
+        """
+        conditions = " AND ".join(f"sub.{col} = tgt.{col}" for col in identity_columns)
+        return (
+            f"DELETE tgt FROM {qualified_table} AS tgt WHERE EXISTS "
+            f"(SELECT 1 FROM ({ranked_sql}) AS sub "
+            f"WHERE sub.dqt_rank > 1 AND {conditions})"
+        )
+
+    def streaming_cursor(self, connection: Any) -> Any:
+        """A plain pyodbc cursor, which steps lazily already.
+
+        Args:
+            connection: An open DBAPI connection.
+
+        Returns:
+            The connection's cursor; ``fetchmany`` pulls pages as the
+            engine produces them.
+
+        Example:
+            cursor = SqlServerDialect().streaming_cursor(connection)
+        """
+        return connection.cursor()
+
     def bounded_distinct_select_sql(
         self,
         qualified_table: str,

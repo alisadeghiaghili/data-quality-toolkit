@@ -57,8 +57,9 @@ class TestAConfigProblemExitsThree:
         Exiting 1 tells a CI pipeline the data has errors. It does not: DQT
         never looked at any.
         """
+        path = str(tmp_path / "nope.yaml")
         with pytest.raises(SystemExit) as raised:
-            _load_config_file(str(tmp_path / "nope.yaml"))
+            _load_config_file(path)
 
         assert _exit_code(raised) == ExitCode.CONFIGURATION_ERROR
 
@@ -67,8 +68,9 @@ class TestAConfigProblemExitsThree:
         broken = tmp_path / "config.json"
         broken.write_text('{"connection_id": "c",}', encoding="utf-8")
 
+        path = str(broken)
         with pytest.raises(SystemExit) as raised:
-            _load_config_file(str(broken))
+            _load_config_file(path)
 
         assert _exit_code(raised) == ExitCode.CONFIGURATION_ERROR
 
@@ -86,8 +88,9 @@ class TestAConfigProblemExitsThree:
         config.write_text("connection_id: c\n", encoding="utf-8")
         monkeypatch.setattr(cli, "_YAML_AVAILABLE", False)
 
+        path = str(config)
         with pytest.raises(SystemExit) as raised:
-            _load_config_file(str(config))
+            _load_config_file(path)
 
         assert _exit_code(raised) == ExitCode.CONFIGURATION_ERROR
 

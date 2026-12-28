@@ -435,6 +435,56 @@ class Dialect(Protocol):
         """
         ...
 
+    def delete_duplicates_sql(
+        self,
+        qualified_table: str,
+        ranked_sql: str,
+        identity_columns: Sequence[str],
+    ) -> str:
+        """Delete a ranked duplicate set engine-side, in one statement.
+
+        Deduplicate at scale cannot walk the doomed rows one by one: on a
+        server engine that is millions of round-trips, and the rows must not
+        travel to the client to be removed at all. This returns the
+        dialect's set-based ``DELETE`` for "every row the ranking puts at
+        rank > 1", matched on the row identity -- unique per row, so the
+        statement is exact by construction and the engine does the walking.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            ranked_sql: The ranked ``SELECT`` whose rows carry ``dqt_rank``.
+            identity_columns: Already-quoted identity columns.
+
+        Returns:
+            The ``DELETE`` statement.
+
+        Example:
+            sql = dialect.delete_duplicates_sql("t", ranked, ['"id"'])
+            assert sql.startswith("DELETE")
+        """
+        ...
+
+    def streaming_cursor(self, connection: Any) -> Any:
+        """Open a cursor that streams rather than buffers its result.
+
+        A large ``SELECT`` read with an ordinary cursor can mean the whole
+        result in client memory before the first page is seen; a streaming
+        cursor lets ``fetchmany`` pull pages as the engine produces them.
+        PostgreSQL needs a named (server-side) cursor for that; the other
+        drivers step lazily already.
+
+        Args:
+            connection: An open DBAPI connection.
+
+        Returns:
+            A cursor whose ``fetchmany`` is bounded by the page size given,
+            never by the size of the result.
+
+        Example:
+            cursor = dialect.streaming_cursor(connection)
+        """
+        ...
+
     def bounded_distinct_select_sql(
         self,
         qualified_table: str,

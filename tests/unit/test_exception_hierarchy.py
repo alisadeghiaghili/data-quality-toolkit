@@ -179,8 +179,9 @@ class TestTheRaisesActuallyUseThem:
         """
         from dqt.sql.dialects import get_dialect_by_name
 
+        dialect = get_dialect_by_name("sqlserver")
         with pytest.raises(RuleEvaluationError, match="no regular-expression"):
-            get_dialect_by_name("sqlserver").regex_not_matching_predicate('"email"', "^a")
+            dialect.regex_not_matching_predicate('"email"', "^a")
 
     def test_an_unknown_cleansing_plan_raises_a_cleansing_error(self) -> None:
         """The plan lifecycle is where a caller most needs to branch.
@@ -196,12 +197,10 @@ class TestTheRaisesActuallyUseThem:
             def load_cleansing_plan(self, plan_id: str) -> None:
                 return None
 
+        config = ConnectionConfig(id="c", dsn="sqlite:///:memory:", read_only=False)
+        store = _EmptyStore()
         with pytest.raises(CleansingError):
-            cleanse_apply(
-                "plan-nope",
-                ConnectionConfig(id="c", dsn="sqlite:///:memory:", read_only=False),
-                store=_EmptyStore(),
-            )
+            cleanse_apply("plan-nope", config, store=store)
 
 
 class TestArgumentErrorsStayArgumentErrors:

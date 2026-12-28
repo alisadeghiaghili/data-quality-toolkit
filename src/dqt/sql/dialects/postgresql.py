@@ -422,6 +422,53 @@ class PostgresqlDialect:
             return statement
         return f"{statement} LIMIT {limit}"
 
+    def delete_duplicates_sql(
+        self,
+        qualified_table: str,
+        ranked_sql: str,
+        identity_columns: Sequence[str],
+    ) -> str:
+        """Set-based dedup DELETE for PostgreSQL, matched on the row identity.
+
+        Row-value ``IN`` over the unique identity is the portable exact form:
+        one statement, the engine walks the set, nothing travels.
+
+        Args:
+            qualified_table: An already-quoted table reference.
+            ranked_sql: The ranked SELECT carrying ``dqt_rank``.
+            identity_columns: Already-quoted identity columns.
+
+        Returns:
+            The DELETE statement.
+
+        Example:
+            sql = PostgresqlDialect().delete_duplicates_sql("t", "SELECT 1", ['"id"'])
+            assert "IN" in sql
+        """
+        keys = ", ".join(identity_columns)
+        return (
+            f"DELETE FROM {qualified_table} WHERE ({keys}) IN "
+            f"(SELECT {keys} FROM ({ranked_sql}) WHERE dqt_rank > 1)"
+        )
+
+    def streaming_cursor(self, connection: Any) -> Any:
+        """A named (server-side) cursor.
+
+        PostgreSQL buffers an ordinary cursor's whole result client-side,
+        which is exactly the memory a million-row stream must not pay; a
+        named cursor lets the server hold the result and ship pages.
+
+        Args:
+            connection: An open DBAPI connection.
+
+        Returns:
+            A server-side cursor whose ``fetchmany`` ships pages.
+
+        Example:
+            cursor = PostgresqlDialect().streaming_cursor(connection)
+        """
+        return connection.cursor(name="dqt_dedup_stream")
+
     def bounded_distinct_select_sql(
         self,
         qualified_table: str,

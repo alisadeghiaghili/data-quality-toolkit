@@ -24,10 +24,14 @@ from typing import Any
 
 from dqt._html import Raw, document, element, table
 from dqt._theme import STYLESHEET
-from dqt.common.models import DQMetric, PipelineResult, get_args_of_dq_dimension
+from dqt.common.models import ColumnResult, DQMetric, PipelineResult, get_args_of_dq_dimension
 from dqt.exceptions import ConfigurationError
 from dqt.i18n import Language, is_rtl, ltr_span, translate
 from dqt.viz import Chart, bar_chart, scorecard, severity_indicator
+
+#: The UTC timestamp format the report stamps its run times with
+#: (S1192: one definition, not three).
+_UTC_STAMP_FORMAT = "%Y-%m-%d %H:%M:%S UTC"
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -210,6 +214,40 @@ class ColumnReportRow:
     completeness: float
 
 
+def _column_report_row(column: ColumnResult, metric: DQMetric | None) -> ColumnReportRow:
+    """Build one column's report row, applying the ``n/a`` defaults once.
+
+    Split out of :func:`column_rows` so the iteration stays an iteration and
+    the per-column defaults live in one place — the row builder's conditionals
+    belong to the row builder, not to the loop that finds the columns.
+
+    Args:
+        column: The profiled column this row describes.
+        metric: Its completeness metric, or None when none was produced.
+
+    Returns:
+        The report row, undecorated.
+
+    Example:
+        row = _column_report_row(column, metric)
+    """
+    null_count = int(metric.value) if metric and metric.value is not None else "n/a"
+    statistics = metric.metadata if metric and metric.metadata else {}
+    return ColumnReportRow(
+        schema_name=column.schema_name,
+        table_name=column.table_name,
+        column_name=column.column_name,
+        db_type=column.db_type or "n/a",
+        semantic_type=column.semantic_type or "n/a",
+        null_count=null_count,
+        distinct_count=_statistic(statistics, "distinct_count"),
+        minimum=_statistic(statistics, "min_value"),
+        maximum=_statistic(statistics, "max_value"),
+        mean=_statistic(statistics, "mean_value"),
+        completeness=(metric.score if metric and metric.score is not None else 1.0),
+    )
+
+
 def column_rows(result: PipelineResult) -> list[ColumnReportRow]:
     """Return one row per profiled column, as plain values.
 
@@ -240,23 +278,7 @@ def column_rows(result: PipelineResult) -> list[ColumnReportRow]:
                 table=column.table_name,
                 column=column.column_name,
             )
-            null_count = int(metric.value) if metric and metric.value is not None else "n/a"
-            statistics = metric.metadata if metric and metric.metadata else {}
-            rows.append(
-                ColumnReportRow(
-                    schema_name=column.schema_name,
-                    table_name=column.table_name,
-                    column_name=column.column_name,
-                    db_type=column.db_type or "n/a",
-                    semantic_type=column.semantic_type or "n/a",
-                    null_count=null_count,
-                    distinct_count=_statistic(statistics, "distinct_count"),
-                    minimum=_statistic(statistics, "min_value"),
-                    maximum=_statistic(statistics, "max_value"),
-                    mean=_statistic(statistics, "mean_value"),
-                    completeness=(metric.score if metric and metric.score is not None else 1.0),
-                )
-            )
+            rows.append(_column_report_row(column, metric))
     return rows
 
 
@@ -717,6 +739,42 @@ def _metric_lookup(
     return None
 
 
+def _external_table_rows(tables: dict[str, Any]) -> str:
+    """Build the ``<tr>`` rows for one analyser's tables.
+
+    Split out of :func:`_external_section` so the section renderer stays a
+    renderer and the row-building loops live in one place — the nesting here
+    belongs to the rows, not to the section assembly (S3776).
+
+    Args:
+        tables: One analyser's table payloads, keyed by qualified name.
+
+    Returns:
+        The concatenated ``<tr>`` markup, empty when there is nothing to show.
+
+    Example:
+        rows = _external_table_rows(tables)
+    """
+    rows = ""
+    for qualified_name, payload in sorted(tables.items()):
+        sampled = payload.get("sampled_rows", "n/a")
+        for column in payload.get("columns", []):
+            ratio = column.get("missing_ratio")
+            pct = f"{ratio * 100:.0f}%" if isinstance(ratio, int | float) else "n/a"
+            rows += (
+                "<tr>"
+                f"<td>{html.escape(str(qualified_name))}</td>"
+                f"<td>{html.escape(str(column.get('column_name', '')))}</td>"
+                f"<td>{html.escape(str(column.get('missing_count', 'n/a')))}</td>"
+                f"<td>{html.escape(pct)}</td>"
+                f"<td>{html.escape(str(sampled))}</td>"
+                "</tr>"
+            )
+        for note in payload.get("notes", []):
+            rows += f'<tr><td colspan="5">{html.escape(str(note))}</td></tr>'
+    return rows
+
+
 def _external_section(result: PipelineResult, language: Language = "en") -> str:
     """Render findings contributed by sibling analysers, or nothing.
 
@@ -747,24 +805,7 @@ def _external_section(result: PipelineResult, language: Language = "en") -> str:
 
     blocks: list[str] = []
     for analyzer, tables in sorted(result.external_analyses.items()):
-        rows = ""
-        for qualified_name, payload in sorted(tables.items()):
-            sampled = payload.get("sampled_rows", "n/a")
-            for column in payload.get("columns", []):
-                ratio = column.get("missing_ratio")
-                pct = f"{ratio * 100:.0f}%" if isinstance(ratio, int | float) else "n/a"
-                rows += (
-                    "<tr>"
-                    f"<td>{html.escape(str(qualified_name))}</td>"
-                    f"<td>{html.escape(str(column.get('column_name', '')))}</td>"
-                    f"<td>{html.escape(str(column.get('missing_count', 'n/a')))}</td>"
-                    f"<td>{html.escape(pct)}</td>"
-                    f"<td>{html.escape(str(sampled))}</td>"
-                    "</tr>"
-                )
-            for note in payload.get("notes", []):
-                rows += f'<tr><td colspan="5">{html.escape(str(note))}</td></tr>'
-
+        rows = _external_table_rows(tables)
         if not rows:
             continue
         header = (
@@ -825,6 +866,47 @@ def _stage_error_section(result: PipelineResult, language: Language = "en") -> s
         f"<table><tr><th>{translate('stage_label', language)}</th>"
         f"<th>{translate('stage_error_kind', language)}</th>"
         f"<th>{translate('message', language)}</th></tr>"
+        f"{rows}</table>"
+    )
+
+
+def _excluded_section(result: PipelineResult, language: Language = "en") -> str:
+    """Render the tables the filters dropped, or nothing when none were.
+
+    A run that excludes tables should say so.  Without this section a DBA who
+    set ``exclude_tables: [tmp_*]`` cannot tell from the report whether the
+    pattern caught anything or silently matched nothing -- the dropped tables
+    simply never appear.  The reason beside each table makes the filter
+    auditable instead of assumed.
+
+    Returns nothing when nothing was excluded, the same rule the stage-error
+    panel follows: an empty section implies something is missing.
+
+    Args:
+        result: The completed run.
+        language: The report's language; the heading and column names follow
+            it.  Table names and reasons are data and stay as recorded.
+
+    Returns:
+        An HTML section, or the empty string when no table was excluded.
+
+    Example:
+        assert _excluded_section(clean_result) == ""
+    """
+    if not result.excluded_tables:
+        return ""
+
+    rows = "".join(
+        f"<tr><td>{html.escape(t.schema_name)}</td>"
+        f"<td>{html.escape(t.table_name)}</td>"
+        f"<td>{html.escape(t.reason)}</td></tr>"
+        for t in result.excluded_tables
+    )
+    return (
+        f"<h2>{html.escape(translate('excluded_tables', language))}</h2>"
+        f"<table><tr><th>{translate('schema', language)}</th>"
+        f"<th>{translate('table', language)}</th>"
+        f"<th>{translate('reason', language)}</th></tr>"
         f"{rows}</table>"
     )
 
@@ -1029,44 +1111,24 @@ def _rule_section(result: PipelineResult, language: Language = "en") -> Raw:
     )
 
 
-def _render(result: PipelineResult, language: Language = "en") -> str:
-    """Assemble the whole report.
+def _table_summary_rows(result: PipelineResult, language: Language) -> list[list[object]]:
+    """Build the Table Summary rows: one per table, with its load and score.
 
-    Every fragment is built through :mod:`dqt._html`, which escapes content
-    unless it is declared markup -- so a table named ``<b>`` stays a table
-    name without anyone remembering to say so.
+    Split out of :func:`_render` so the assembly function reads as assembly
+    and the per-table aggregation — the row-count lookup, the completeness
+    average, the issue count — lives in one place (S3776).
 
     Args:
         result: The completed run.
-        language: The report's language. Every reader-facing word is asked of
-            the closed glossary; identifiers are wrapped so an RTL page keeps
-            them in reading order; data is data.
+        language: The report's language; identifiers are wrapped for RTL.
 
     Returns:
-        The document text.
+        One row per table — schema, table, row count, average completeness,
+        issue count — in table-name order.
 
     Example:
-        html = _render(result)
+        rows = _table_summary_rows(result, "en")
     """
-    started_str = (
-        result.started_at.strftime("%Y-%m-%d %H:%M:%S UTC") if result.started_at else "n/a"
-    )
-    ended_str = result.ended_at.strftime("%Y-%m-%d %H:%M:%S UTC") if result.ended_at else "n/a"
-
-    summary = table(
-        [translate("field", language), translate("value", language)],
-        [
-            [translate("run_id", language), _ident(result.run_id, language)],
-            [translate("status", language), _status_badge(result.status, language)],
-            [translate("started_label", language), started_str],
-            [translate("ended_label", language), ended_str],
-            [translate("duration", language), _duration(result.started_at, result.ended_at)],
-            [translate("tables_scanned", language), len(result.tables)],
-            [translate("total_issues", language), len(result.issues)],
-            [translate("total_metrics", language), len(result.metrics)],
-        ],
-    )
-
     table_rows: list[list[object]] = []
     for _key, table_result in sorted(result.tables.items()):
         schema = table_result.schema_name
@@ -1099,6 +1161,96 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
                 issue_count,
             ]
         )
+    return table_rows
+
+
+def _sample_row_blocks(result: PipelineResult, language: Language) -> list[object]:
+    """Build the sample-rows sections for issues that opted into carrying them.
+
+    Split out of :func:`_render` so the assembly function reads as assembly
+    and the per-issue sample extraction lives in one place (S3776). Only
+    rules that opted in carry samples, so a run without them renders exactly
+    the issues table it always did.
+
+    Args:
+        result: The completed run.
+        language: The report's language.
+
+    Returns:
+        One section per issue with ``sample_rows`` evidence, in issue order;
+        empty when no rule opted in.
+
+    Example:
+        blocks = _sample_row_blocks(result, "en")
+    """
+    sample_blocks: list[object] = []
+    for issue in result.issues:
+        evidence = issue.evidence if isinstance(issue.evidence, dict) else {}
+        samples = evidence.get("sample_rows")
+        if not isinstance(samples, list) or not samples:
+            continue
+        columns = list(samples[0].keys())
+        label = issue.rule_name or issue.table_name or "issue"
+        where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
+        suffix = f"{label}{where}"
+        sample_blocks.append(
+            element(
+                "section",
+                element(
+                    "h3",
+                    translate("sample_rows_label", language),
+                    " — ",
+                    _ident(suffix, language),
+                ),
+                table(
+                    ["#"] + columns,
+                    [
+                        [index + 1] + [row.get(column) for column in columns]
+                        for index, row in enumerate(samples)
+                    ],
+                ),
+            )
+        )
+    return sample_blocks
+
+
+def _render(result: PipelineResult, language: Language = "en") -> str:
+    """Assemble the whole report.
+
+    Every fragment is built through :mod:`dqt._html`, which escapes content
+    unless it is declared markup -- so a table named ``<b>`` stays a table
+    name without anyone remembering to say so.
+
+    Args:
+        result: The completed run.
+        language: The report's language. Every reader-facing word is asked of
+            the closed glossary; identifiers are wrapped so an RTL page keeps
+            them in reading order; data is data.
+
+    Returns:
+        The document text.
+
+    Example:
+        html = _render(result)
+    """
+    started_str = result.started_at.strftime(_UTC_STAMP_FORMAT) if result.started_at else "n/a"
+    ended_str = result.ended_at.strftime(_UTC_STAMP_FORMAT) if result.ended_at else "n/a"
+
+    summary = table(
+        [translate("field", language), translate("value", language)],
+        [
+            [translate("run_id", language), _ident(result.run_id, language)],
+            [translate("status", language), _status_badge(result.status, language)],
+            [translate("started_label", language), started_str],
+            [translate("ended_label", language), ended_str],
+            [translate("duration", language), _duration(result.started_at, result.ended_at)],
+            [translate("tables_scanned", language), len(result.tables)],
+            [translate("total_issues", language), len(result.issues)],
+            [translate("total_metrics", language), len(result.metrics)],
+        ],
+    )
+
+    table_rows = _table_summary_rows(result, language)
 
     # Built from the shared rows, decorated here. The renderer owns the
     # badge; what a report describes is decided once, in column_rows.
@@ -1133,34 +1285,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
     # Sample failing rows (Phase 1.6b): the evidence's sample_rows, rendered
     # under the issues table. Only rules that opted in carry them, so a run
     # without samples renders exactly the issues table it always did.
-    sample_blocks: list[object] = []
-    for issue in result.issues:
-        evidence = issue.evidence if isinstance(issue.evidence, dict) else {}
-        samples = evidence.get("sample_rows")
-        if not isinstance(samples, list) or not samples:
-            continue
-        columns = list(samples[0].keys())
-        label = issue.rule_name or issue.table_name or "issue"
-        where = f" ({issue.table_name}.{issue.column_name})" if issue.table_name else ""
-        suffix = f"{label}{where}"
-        sample_blocks.append(
-            element(
-                "section",
-                element(
-                    "h3",
-                    translate("sample_rows_label", language),
-                    " — ",
-                    _ident(suffix, language),
-                ),
-                table(
-                    ["#"] + columns,
-                    [
-                        [index + 1] + [row.get(column) for column in columns]
-                        for index, row in enumerate(samples)
-                    ],
-                ),
-            )
-        )
+    sample_blocks = _sample_row_blocks(result, language)
 
     issue_children: list[object] = [element("h2", translate("issues", language))]
     if issue_rows:
@@ -1181,7 +1306,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
     issue_children.extend(sample_blocks)
     issue_section = element("section", *issue_children)
 
-    generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    generated_at = datetime.now(UTC).strftime(_UTC_STAMP_FORMAT)
     body = element(
         "div",
         element("h1", translate("report_h1", language)),
@@ -1194,6 +1319,7 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
         ),
         element("h2", translate("run_summary", language)),
         summary,
+        Raw(_excluded_section(result, language)),
         Raw(_stage_error_section(result, language)),
         _rule_section(result, language),
         _dimension_section(result, language),

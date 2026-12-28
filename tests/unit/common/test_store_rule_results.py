@@ -311,8 +311,9 @@ class TestTheSchemaVersionIsAnInteger:
         with sqlite3.connect(db_path) as conn:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
 
+        store = RunStore(db_path=db_path)
         with pytest.raises(RuntimeError, match=str(db_path.name)) as raised:
-            RunStore(db_path=db_path).init_schema()
+            store.init_schema()
 
         assert "recreate" in str(raised.value).lower()
 
@@ -328,8 +329,9 @@ class TestTheSchemaVersionIsAnInteger:
         with sqlite3.connect(db_path) as conn:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
 
+        store = RunStore(db_path=db_path)
         with pytest.raises(RuntimeError):
-            RunStore(db_path=db_path).init_schema()
+            store.init_schema()
 
     def test_initialising_twice_is_still_safe(self, tmp_path: Path) -> None:
         """The guard must not reject the store it just wrote itself."""

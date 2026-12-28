@@ -383,7 +383,7 @@ def check_viz_purity(relative_path: str, tree: ast.Module) -> Iterator[Violation
             detail=f"imports {name!r}; the visualisation facet takes numbers, not sources.",
         )
     for module in sorted(_dqt_imports(tree)):
-        if module.startswith("dqt.sql") or module.startswith("dqt.ui"):
+        if module.startswith(("dqt.sql", "dqt.ui")):
             yield Violation(
                 rule="viz-purity",
                 path=relative_path,

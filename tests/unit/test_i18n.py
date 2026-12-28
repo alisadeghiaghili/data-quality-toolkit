@@ -70,6 +70,34 @@ class TestTheGlossaryIsClosedAndComplete:
         assert len(persian) == len(set(persian))
 
 
+class TestNoGlossaryKeyIsDefinedTwice:
+    """A duplicated key is silently overwritten by the later definition.
+
+    Python's dict literal semantics make the first definition dead code and
+    the second the only truth, so a collision between two features' keys
+    reads as "my word never existed" -- and a test comparing ``translate``
+    with ``translate`` cannot see it, because both sides resolve to the same
+    overwritten value. This test parses the source instead of the runtime
+    value, so a collision fails here rather than in a reader's page.
+    """
+
+    def test_no_key_is_defined_twice_in_the_same_literal(self) -> None:
+        import ast
+        import pathlib
+
+        source = pathlib.Path(__file__).resolve().parents[2] / "src" / "dqt" / "i18n.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Dict):
+                continue
+            seen: set[str] = set()
+            for key in node.keys:
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    continue
+                assert key.value not in seen, f"glossary key {key.value!r} is defined twice"
+                seen.add(key.value)
+
+
 class TestTranslationRefusesToGuess:
     """An unknown key is a programming mistake, not a display decision."""
 

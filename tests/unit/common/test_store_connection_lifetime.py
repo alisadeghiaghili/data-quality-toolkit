@@ -291,7 +291,8 @@ class TestDataStillBecomesDurable:
         with sqlite3.connect(tmp_path / "runs.db") as raw:
             raw.execute("DROP TABLE run_metrics")
 
+        result = _result("run-bad")
         with pytest.raises(sqlite3.OperationalError):
-            store.save_run(_result("run-bad"))
+            store.save_run(result)
 
         assert RunStore(db_path=tmp_path / "runs.db").load_runs() == []

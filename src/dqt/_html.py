@@ -150,7 +150,35 @@ def table(headers: Sequence[str], rows: Iterable[Sequence[object]]) -> Raw:
     return element("table", header_row, *body)
 
 
-def document(*, title: str, body: Raw, css: str, language: str = "en") -> Raw:
+def collapsible(summary: object, *content: object, open: bool = True) -> Raw:
+    """A native ``<details>`` section: collapsible without a line of JavaScript.
+
+    Screens grow section by section, and a page that shows everything at once
+    stops being a page a DBA can scan. ``<details>`` collapses a section in
+    the browser itself -- keyboard accessible, print-visible, and correct with
+    scripting off, which is why it is the building block for section folding
+    rather than a script (``docs/PLAN-VIZ-UI.md`` §2.4).
+
+    The convention that keeps collapsing honest: **the summary carries the
+    count**. A collapsed section whose heading is just "Tables" hides
+    whether there were zero or four hundred; "Tables (412)" says both.
+
+    Args:
+        summary: The always-visible heading.
+        *content: The section body, escaped unless wrapped in :class:`Raw`.
+        open: Whether the section starts expanded.
+
+    Returns:
+        The details markup.
+
+    Example:
+        assert collapsible("Tables (2)", "rows").startswith("<details")
+    """
+    attrs = {"open": "open"} if open else None
+    return element("details", element("summary", summary), *content, attrs=attrs)
+
+
+def document(*, title: str, body: Raw, css: str, language: str = "en", head_extra: str = "") -> Raw:
     """Wrap a body in a self-contained HTML document.
 
     Self-contained is the property that makes the report worth more to a DBA
@@ -170,6 +198,11 @@ def document(*, title: str, body: Raw, css: str, language: str = "en") -> Raw:
             right-to-left; a browser left to infer direction from the
             characters it sees first gets it wrong on a page that mixes
             Persian prose with Latin identifiers, which is every page here.
+        head_extra: Trusted head markup (e.g. an auto-refresh meta), inserted
+            verbatim before the title and carrying its own trailing newline.
+            Empty by default. Callers must not pass user data through it --
+            it is the one hole in the escaping discipline, kept for the
+            wallboard's refresh tag.
 
     Returns:
         The complete document.
@@ -184,6 +217,7 @@ def document(*, title: str, body: Raw, css: str, language: str = "en") -> Raw:
         "<head>\n"
         '<meta charset="UTF-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        f"{head_extra}"
         f"{element('title', title)}\n"
         f"{element('style', Raw(css))}\n"
         "</head>\n"

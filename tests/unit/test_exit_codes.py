@@ -250,5 +250,6 @@ def test_an_unknown_threshold_is_rejected() -> None:
     ``--fail-on erorr`` quietly meaning "never fail" is how a gate stops
     gating without anyone noticing.
     """
+    result = _result()
     with pytest.raises(ValueError, match="fail_on"):
-        decide_exit_code(_result(), fail_on="erorr")
+        decide_exit_code(result, fail_on="erorr")

@@ -116,13 +116,15 @@ class TestFallbackToAPhysicalLocator:
         position. Refusing names the real requirement -- give the table a
         primary key -- instead of silently corrupting it.
         """
+        table = _table(("a", False), ("b", False))
         with pytest.raises(ValueError, match="primary key"):
-            resolve_row_identity(_table(("a", False), ("b", False)), POSTGRESQL)
+            resolve_row_identity(table, POSTGRESQL)
 
     def test_the_error_names_the_table_and_what_to_do(self) -> None:
         """A DBA reading this should not have to guess which table."""
+        table = _table(("a", False))
         with pytest.raises(ValueError, match="customers"):
-            resolve_row_identity(_table(("a", False)), POSTGRESQL)
+            resolve_row_identity(table, POSTGRESQL)
 
 
 class TestTheIdentityBuildsSql:

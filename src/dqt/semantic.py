@@ -160,6 +160,158 @@ def _duplicate_key(rule: RuleConfig) -> tuple[Any, ...]:
     )
 
 
+def _duplicate_name_findings(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find rule names shared by more than one rule, enabled or not.
+
+    Split out of :func:`validate_rules` so each detection is its own function
+    and the validator reads as the ordered list it is (S3776). The run summary
+    names disabled rules too (with zero targets), so two rules sharing one name
+    merge their verdicts whatever their enabled flags say.
+
+    Args:
+        rules: The loaded rules, in file order.
+
+    Returns:
+        One finding per duplicated name, in first-duplicated order.
+
+    Example:
+        findings = _duplicate_name_findings(rules)
+    """
+    findings: list[SemanticFinding] = []
+    name_counts: dict[str, int] = {}
+    for rule in rules:
+        name_counts[rule.name] = name_counts.get(rule.name, 0) + 1
+    for name, count in name_counts.items():
+        if count > 1:
+            findings.append(
+                SemanticFinding(
+                    kind="duplicate_rule_name",
+                    message=(
+                        f"Rule name {name!r} is used by {count} rules. Run summaries and "
+                        "issue attribution key on the name, so their verdicts would "
+                        "merge. Rename one of them."
+                    ),
+                    rule_names=(name, name),
+                )
+            )
+    return findings
+
+
+def _duplicate_rule_findings(active: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find enabled rules that check the same thing.
+
+    Split out of :func:`validate_rules` (S3776). Same check identity —
+    expression, scope and parameters — means the second rule adds a second
+    verdict for the same evidence.
+
+    Args:
+        active: The enabled rules, in file order.
+
+    Returns:
+        One finding per duplicate pair, in first-found order.
+
+    Example:
+        findings = _duplicate_rule_findings(active)
+    """
+    findings: list[SemanticFinding] = []
+    for i, first in enumerate(active):
+        for second in active[i + 1 :]:
+            if _duplicate_key(first) == _duplicate_key(second):
+                findings.append(
+                    SemanticFinding(
+                        kind="duplicate_rule",
+                        message=(
+                            f"Rules {first.name!r} and {second.name!r} check the same "
+                            "thing: same expression, scope and parameters. The second "
+                            "adds a second verdict for the same evidence. Remove one, "
+                            "or make one differ deliberately."
+                        ),
+                        rule_names=(first.name, second.name),
+                    )
+                )
+    return findings
+
+
+def _conflicting_range_findings(active: Sequence[RuleConfig]) -> list[SemanticFinding]:
+    """Find enabled RANGE rules over one scope whose ranges cannot both pass.
+
+    Split out of :func:`validate_rules` (S3776). Two enabled RANGE rules over
+    one scope whose intersection is empty mean every row fails at least one of
+    them. A filter on either side changes the population the overlap question
+    is about, so filtered rules are not analysed.
+
+    Args:
+        active: The enabled rules, in file order.
+
+    Returns:
+        One finding per conflicting pair, in first-found order.
+
+    Example:
+        findings = _conflicting_range_findings(active)
+    """
+    findings: list[SemanticFinding] = []
+    ranges = [rule for rule in active if rule.expression.strip().upper() == "RANGE"]
+    for i, first in enumerate(ranges):
+        first_interval = _bounds(first)
+        if first_interval is None or first.filter is not None:
+            continue
+        for second in ranges[i + 1 :]:
+            finding = _conflicting_range_pair(first, second, first_interval)
+            if finding is not None:
+                findings.append(finding)
+    return findings
+
+
+def _conflicting_range_pair(
+    first: RuleConfig, second: RuleConfig, first_interval: tuple[float, float]
+) -> SemanticFinding | None:
+    """Return the conflicting-range finding for one rule pair, or ``None``.
+
+    Extracted from :func:`_conflicting_range_findings` to keep that function's
+    cognitive complexity within bounds (S3776). Both rules are RANGE, so their
+    normalized keys differ only in scope: equal keys mean equal scope. Two
+    same-scope RANGE rules conflict when their intervals do not overlap --
+    every row then fails at least one of them. A filtered rule is skipped,
+    because its filter changes the population the overlap question is about.
+
+    Args:
+        first: The outer rule of the pair, already known to be unfiltered.
+        second: The inner rule of the pair.
+        first_interval: ``first``'s resolved bounds, computed once by the caller.
+
+    Returns:
+        The :class:`SemanticFinding` when the pair's ranges cannot both pass,
+        otherwise ``None``.
+
+    Example:
+        finding = _conflicting_range_pair(first, second, first_interval)
+    """
+    if _normalized_scope_key(first) != _normalized_scope_key(second):
+        return None
+    if second.filter is not None:
+        return None
+    second_interval = _bounds(second)
+    if second_interval is None:
+        return None
+    low = max(first_interval[0], second_interval[0])
+    high = min(first_interval[1], second_interval[1])
+    if low > high:
+        scope = first.scope
+        where = scope.column_pattern or scope.table_pattern or "the table"
+        return SemanticFinding(
+            kind="conflicting_range",
+            message=(
+                f"Rules {first.name!r} and {second.name!r} cannot both "
+                f"pass: their ranges on '{where}' do not overlap, so "
+                "every row fails at least one of them. Merge them into "
+                "one range, or check a set of allowed values "
+                "(REFERENCE) instead."
+            ),
+            rule_names=(first.name, second.name),
+        )
+    return None
+
+
 def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
     """Find what a rule file says that deserves a second look.
 
@@ -180,81 +332,8 @@ def validate_rules(rules: Sequence[RuleConfig]) -> list[SemanticFinding]:
                    for f in findings)
     """
     findings: list[SemanticFinding] = []
-
-    # 1. Duplicate names — across every rule, enabled or not: the run summary
-    # names disabled rules too (with zero targets), so two rules sharing one
-    # name merge their verdicts whatever their enabled flags say.
-    name_counts: dict[str, int] = {}
-    for rule in rules:
-        name_counts[rule.name] = name_counts.get(rule.name, 0) + 1
-    for name, count in name_counts.items():
-        if count > 1:
-            findings.append(
-                SemanticFinding(
-                    kind="duplicate_rule_name",
-                    message=(
-                        f"Rule name {name!r} is used by {count} rules. Run summaries and "
-                        "issue attribution key on the name, so their verdicts would "
-                        "merge. Rename one of them."
-                    ),
-                    rule_names=(name, name),
-                )
-            )
-
+    findings.extend(_duplicate_name_findings(rules))
     active = [rule for rule in rules if rule.enabled]
-
-    # 2. Duplicate rules — same check identity, both enabled.
-    for i, first in enumerate(active):
-        for second in active[i + 1 :]:
-            if _duplicate_key(first) == _duplicate_key(second):
-                findings.append(
-                    SemanticFinding(
-                        kind="duplicate_rule",
-                        message=(
-                            f"Rules {first.name!r} and {second.name!r} check the same "
-                            "thing: same expression, scope and parameters. The second "
-                            "adds a second verdict for the same evidence. Remove one, "
-                            "or make one differ deliberately."
-                        ),
-                        rule_names=(first.name, second.name),
-                    )
-                )
-
-    # 3. Conflicting ranges — two enabled RANGE rules over one scope whose
-    # intersection is empty. A filter on either side changes the population
-    # the overlap question is about, so filtered rules are not analysed.
-    ranges = [rule for rule in active if rule.expression.strip().upper() == "RANGE"]
-    for i, first in enumerate(ranges):
-        first_interval = _bounds(first)
-        if first_interval is None or first.filter is not None:
-            continue
-        for second in ranges[i + 1 :]:
-            # Both are RANGE, so the normalized keys differ only in their
-            # scope: equality of the full key is equality of the scope.
-            if _normalized_scope_key(first) != _normalized_scope_key(second):
-                continue
-            if second.filter is not None:
-                continue
-            second_interval = _bounds(second)
-            if second_interval is None:
-                continue
-            low = max(first_interval[0], second_interval[0])
-            high = min(first_interval[1], second_interval[1])
-            if low > high:
-                scope = first.scope
-                where = scope.column_pattern or scope.table_pattern or "the table"
-                findings.append(
-                    SemanticFinding(
-                        kind="conflicting_range",
-                        message=(
-                            f"Rules {first.name!r} and {second.name!r} cannot both "
-                            f"pass: their ranges on '{where}' do not overlap, so "
-                            "every row fails at least one of them. Merge them into "
-                            "one range, or check a set of allowed values "
-                            "(REFERENCE) instead."
-                        ),
-                        rule_names=(first.name, second.name),
-                    )
-                )
-
+    findings.extend(_duplicate_rule_findings(active))
+    findings.extend(_conflicting_range_findings(active))
     return findings

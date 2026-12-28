@@ -439,6 +439,64 @@ class TestAggregateMatch:
         assert len(unknown) == 1
         assert unknown[0].severity == "error"
 
+    def test_a_multi_column_aggregate_match_is_refused(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """AGGREGATE_MATCH takes exactly one column; a list is a configuration
+        mistake, named as one at compile time."""
+        issues, _ = _run(
+            make_sqlite_db,
+            "agg_multicol.db",
+            [
+                _rule(
+                    "AGGREGATE_MATCH",
+                    {
+                        "reference_table": "orders_snapshot",
+                        "column": ["amount", "status"],
+                        "aggregate": "SUM",
+                    },
+                )
+            ],
+        )
+        assert len(issues) == 1
+        assert issues[0].severity == "error"
+        assert "exactly one column" in issues[0].message
+
+    def test_a_min_over_an_unorderable_type_is_refused(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """MIN/MAX over BLOB is not meaningful; the dialect refuses by name.
+
+        The min/max type-support gate is separate from the SUM/AVG one — a
+        type can be orderable-but-not-averageable, or neither, and each gate
+        is checked on its own. BLOB is the type SQLite stores but cannot
+        order, so MIN over it is refused at compile time.
+        """
+        issues, _ = _run(
+            make_sqlite_db,
+            "agg_blob.db",
+            [
+                _rule(
+                    "AGGREGATE_MATCH",
+                    {
+                        "reference_table": "ref_blob",
+                        "column": "data",
+                        "aggregate": "MIN",
+                    },
+                    table="blob_t",
+                )
+            ],
+            script="""
+                CREATE TABLE blob_t (id INTEGER PRIMARY KEY, data BLOB);
+                INSERT INTO blob_t VALUES (1, x'00');
+                CREATE TABLE ref_blob (id INTEGER PRIMARY KEY, data BLOB);
+                INSERT INTO ref_blob VALUES (1, x'00');
+            """,
+        )
+        assert len(issues) == 1
+        assert issues[0].severity == "error"
+        assert "not meaningful" in issues[0].message
+
     def test_a_missing_reference_table_is_refused(
         self, make_sqlite_db: Callable[[str, str], Path]
     ) -> None:

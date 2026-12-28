@@ -145,6 +145,41 @@ def test_analyser_diagnostics_are_carried_through_uninterpreted(
     assert report.diagnostics["mcar_test"] == {"p_value": 0.42, "statistic": 3.1}
 
 
+def test_an_analyser_failure_is_recorded_not_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A third-party statistician that raises becomes a note, not a crash.
+
+    The bridge's contract is that DQT stays usable: `missingly` is someone
+    else's code, and its failure is recorded in the report's notes rather
+    than allowed to kill the run. The mcar_test result is simply absent —
+    the bridge records what happened instead of pretending it did not.
+    """
+    module = ModuleType("missingly")
+
+    def miss_var_summary(frame: pd.DataFrame) -> pd.DataFrame:
+        counts = frame.isnull().sum()
+        return pd.DataFrame(
+            {
+                "variable": frame.columns,
+                "n_miss": counts.values,
+                "pct_miss": (counts / len(frame) * 100).values,
+            }
+        )
+
+    def raising_mcar_test(frame: pd.DataFrame) -> dict[str, float]:
+        raise RuntimeError("analyser blew up")
+
+    module.miss_var_summary = miss_var_summary  # type: ignore[attr-defined]
+    module.mcar_test = raising_mcar_test  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "missingly", module)
+
+    report = run_missingly(pd.DataFrame({"a": [1, None]}), table_name="t")
+
+    assert "mcar_test" not in report.diagnostics
+    assert any("mcar_test could not be computed" in note for note in report.notes)
+
+
 def test_absent_missingly_names_the_extra_that_installs_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -156,8 +191,9 @@ def test_absent_missingly_names_the_extra_that_installs_it(
     """
     monkeypatch.setitem(sys.modules, "missingly", None)
 
+    frame = pd.DataFrame({"a": [1]})
     with pytest.raises(ImportError, match=r"dqt\[bridges\]"):
-        run_missingly(pd.DataFrame({"a": [1]}), table_name="t")
+        run_missingly(frame, table_name="t")
 
 
 def test_the_bridge_satisfies_the_generic_protocol(fake_missingly: ModuleType) -> None:

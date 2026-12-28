@@ -13,6 +13,168 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-12-28
+
+### Added
+
+- **Exclusion visibility, end to end.** A table dropped by the include/exclude
+  filters used to vanish without a trace: a DBA could not tell "never
+  profiled" from "deliberately skipped". The pipeline now records every
+  dropped table and why (`ExcludedTable`, surfaced as
+  `PipelineResult.excluded_tables`), the HTML report gains an
+  excluded-tables section, the run store persists them in a new
+  `run_excluded_tables` table, and the run explorer lists them with their
+  reasons. **Operational note:** the store schema moves from version 3 to 4.
+  Per the store's design it is a local artifact meant to be recreated, so a
+  pre-existing store file is rebuilt on next use — move or delete old store
+  files before upgrading, and expect historical runs to be gone.
+- **Fleet view (`/ui/fleet`).** One row per connection — run count, failed
+  count, and the newest run's status with a link through to it — so a DBA
+  watching many databases sees which ones are healthy without opening each
+  one. Backed by `load_fleet_summary`, a single aggregating query (window
+  pick plus group count), so the screen costs one round-trip and grows with
+  connections, never with runs. The overview nav links to it.
+- **Score trends (`/ui/trends`).** The newest successful run's column-level
+  completeness metrics, traced back through the store and drawn one trend
+  chart each (`get_metric_score_trend`), so a DBA sees how quality has been
+  moving rather than only where it stands today. A store with no successful
+  run, or a run with no column metrics, renders the trends empty state.
+- **Optional token auth for the web UI.** Setting `DQT_UI_TOKEN` turns on a
+  token gate (`UITokenAuthMiddleware`) for every route but the liveness
+  probe — the answer to exposing the dashboard beyond loopback. The token
+  arrives as an `Authorization: Bearer` header (or, for a plain browser, a
+  `token` query parameter) and is compared with `hmac.compare_digest`; it is
+  never hardcoded and never logged. Unset, the previous behaviour is
+  unchanged.
+- **Glob patterns in table filters.** `include_tables` / `exclude_tables`
+  accept glob patterns (`tmp_*`, `[seq]`, `?`) via `fnmatchcase` in addition
+  to exact names, so bulk exclusions no longer need one entry per table.
+  Exact names keep matching exactly; include is still applied before
+  exclude.
+- **`metric_thresholds` implemented.** The config field was loaded and
+  validated but never consumed: its docstring promised that scores below
+  the threshold raise issues, and nothing did. `threshold_issues` (a sibling
+  of `drift_issues` in `dqt.sql.monitoring`) now judges each run-level
+  dimension rollup against its floor and raises an error-severity issue per
+  breach — a declared floor is a gate failure, not the statistical wobble
+  drift reports. Those issues flow into the existing `dqt.alerts` dispatch,
+  closing the score-threshold alerting loop: a breached floor becomes an
+  issue that reaches a configured webhook.
+- **A JSON health endpoint for external monitors (`/health/ready`).** A
+  scheduled DQT has two failure modes: the run happens and finds bad data
+  (the alerts' job), and the run never happens at all (nothing's job — the
+  cron entry dies, the machine reboots, the store fills). This endpoint
+  answers the second: a compact JSON report — an envelope of `status`
+  (`Healthy`/`Degraded`/`Unhealthy`, the worst of the checks),
+  `totalDuration` and `entries`, with `HH:MM:SS.fffffff` durations on a
+  monotonic clock — published with HTTP 200 for Healthy/Degraded and 503
+  for Unhealthy, JSON on both, because the monitor parses the body on
+  failure too. Three checks, each a real operation rather than metadata:
+  the run store answers a read-only query; the newest run is inside
+  `DQT_HEALTH_MAX_AGE_HOURS` (default 26 — a daily pipeline with two hours
+  of slack); and, when `DQT_HEALTH_MIN_SCORE` is set, the newest run's mean
+  dimension score holds the floor (below it is Degraded, not Unhealthy —
+  the service works, and the red channel for quality stays the alerts). A
+  broken environment value is published as an Unhealthy `configuration`
+  entry, never a crash: an endpoint answering 500 with a traceback is the
+  one failure mode it must not have. The route follows `DQT_UI_TOKEN` like
+  the rest of the app; the monitoring owner configures the agent's
+  credentials separately.
+- **A self-refreshing wallboard (`/ui/wall`).** The fleet table is the
+  detail view; the wall is the screen-on-a-wall view — one tile per
+  connection, red when its newest run failed or is too old to trust (a
+  pipeline that stopped running is an outage even when its last word was
+  "success"), yellow when the newest run was partial, green otherwise.
+  Attention-getting tiles sort first, oldest within a state, and the page
+  refreshes itself every 60 seconds. The staleness window is the same
+  `DQT_HEALTH_MAX_AGE_HOURS` knob; the overview nav links to it.
+- **Dimension sparklines on the overview + a score column on the fleet.**
+  The dimension cards answer which way quality is going, not only how it
+  stands: run-scope rollups for the newest runs are read in one round-trip
+  and drawn card-sized by `viz.sparkline` — `trend_line`'s honesty included
+  (one point is a text answer, not a dot). The fleet table gains the newest
+  run's rollup mean as a scannable, sortable number (`n/a` without rollups —
+  None is not 0). Also fixes a latent visual defect found on the way: the
+  trend chart's line had no CSS rule and every trend ever drawn was
+  invisible — structure was tested, visibility never was.
+- **The dashboard got interactive — and the no-JS rule became "JS not
+  required" (`docs/PLAN-VIZ-UI.md` §2.4, dated revision; the SPA rejection
+  stands).** One hand-written inline script — no dependencies, no build
+  step — enhances pages that were already complete without it: click-to-sort
+  on every table (numeric-aware, direction announced through `aria-sort`),
+  instant search on the lists that grow without bound (issues, columns,
+  fleet — the input is server-rendered and hidden until the script ran), a
+  dark mode that is a theme rather than a second stylesheet (one palette of
+  CSS variables defined twice; the dark palette clears the same WCAG AA
+  contrast tests as the light one, measured not eyeballed; resolved
+  pre-paint from `?theme=`, then localStorage, then the OS preference),
+  collapsible sections via native `<details>` with the count riding the
+  summary, and self-refreshing overview/fleet (body swap through
+  `DOMParser`, scroll preserved, wiring re-run idempotently). Language
+  became reachable at last: `?lang=fa` drives every screen — Persian was
+  implemented across the glossary and the pages, but no route carried it —
+  with a frame-level switch that keeps the path and every other query
+  parameter. Timestamps render as `<time>` elements: absolute ISO with
+  scripting off, relative words and local time in the title with it. Tables
+  shrink rather than restructure on phones. The old "no JavaScript" test
+  became "JavaScript is not required": the two trusted scripts are stripped
+  and asserted known, and any other script or inline handler still fails
+  the suite.
+- **Global search, table dossier, grouped issues, run comparison — the
+  DBA's questions, answered in pages.** `/ui/search?q=` finds tables
+  (union of metric and issue references), rules and runs by name, with
+  LIKE metacharacters escaped so a query is a substring, not SQL;
+  `/ui/tables/{name}` is the dossier — the runs that profiled a table,
+  the newest run's column statistics for it, and that run's issues, with
+  an unknown table answered honestly instead of 404'd. The issues list
+  gains a grouped lens (`/issues/grouped`): one row per problem shape
+  with counts and a sample message, folded in the database by GROUP BY,
+  worst severity first — the dozen, not the four thousand.
+  `/ui/compare?a=&b=` puts two runs side by side: dimension deltas
+  coloured by direction (biggest movers first; a dimension one run never
+  measured is n/a, never an invented zero) and the new/resolved/changed
+  issue-group diffs, keyed by problem shape because issue ids carry their
+  run. Every screen carries the search form; the run explorer's table
+  names link to their dossiers. A source-parsing test now fails on any
+  glossary key defined twice — a duplicated key is silently overwritten
+  by Python's dict semantics, and a test comparing `translate()` with
+  `translate()` cannot see it.
+- **Multi-database: `dqt fleet`, a store that survives concurrent
+  writers, and a per-database view in the UI.** A fleet file lists member
+  config files — the very files single runs load, so a member cannot drift
+  from what one run accepts — and `dqt fleet` runs them concurrently in a
+  bounded thread pool against one shared store: the drivers release the GIL
+  while queries are in flight, and the store now asks thirty seconds of
+  busy handler instead of SQLite's five, so a queued writer waits instead
+  of dying (a six-second lock reproduced "database is locked" in a failing
+  test before the fix). A member that cannot run becomes an outcome, not
+  an exception; the exit code is the worst across members on the DQT-06
+  contract, so CI can gate a whole fleet with one command. Two races the
+  tests found and fixed: member paths resolve beside the fleet file, and
+  the store schema is created once before the fan-out (concurrent
+  `init_schema` on a brand-new store raced on its user_version guard). The
+  UI gains the per-database view: `?connection=` filters the overview to
+  one connection's runs, and the fleet table's connection names — and the
+  wall's tiles — link to it.
+
+### Changed
+
+- **Deduplicate at scale: streamed log, one set-based delete.** The
+  benchmark that prompted it: profiling 2,000,000 rows takes 7.7 seconds,
+  because every stage is set-based SQL inside the engine and nothing
+  travels to Python. Deduplicate was the exception — it materialised the
+  whole ranked duplicate set and deleted row by row. Now the doomed rows
+  stream through the dialect's streaming cursor in pages of a thousand (a
+  named server-side cursor on PostgreSQL, lazy cursors elsewhere), and the
+  delete is one statement per dialect: row-value `IN` over the unique
+  identity on SQLite and PostgreSQL, an `EXISTS` join on SQL Server.
+  Tie-safe by construction: the ranking orders by the row identity, which
+  is unique, so the streamed log and the deleted set agree exactly. The
+  same benchmark answers the polars question — pulling millions of rows
+  into a client DataFrame is strictly slower and hungrier than
+  engine-side aggregation, so the scale path stays SQL-first. Opt-in
+  scale test: `DQT_SCALE_TEST=1`.
+
 ### Docs
 
 - **README and GETTING-STARTED brought up to date with the 1.15.0/1.16.0

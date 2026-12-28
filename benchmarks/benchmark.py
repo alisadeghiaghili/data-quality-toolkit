@@ -59,6 +59,33 @@ from dqt.sql.schema_discovery import discover_schema  # noqa: E402
 RESULTS_FILE = Path(__file__).resolve().parent / "results" / "latest.json"
 
 
+def _validated_results_file() -> Path:
+    """Resolve the evidence path and prove it stays inside the benchmark directory.
+
+    The write target is a constant derived from ``__file__``, but the concern
+    behind rule S8707 is real: anything assembled near CLI-controlled code
+    should be proven to stay where it belongs before a single byte is
+    written — a moved checkout or a swapped ``results`` entry must not turn
+    ``--write`` into an arbitrary write. The *resolved* path is what the
+    check inspects, so an entry pointing out of the directory fails it.
+
+    Returns:
+        The resolved evidence path, whose parent is the benchmark
+        ``results`` directory.
+
+    Raises:
+        RuntimeError: If the resolved path does not live in that directory.
+
+    Example:
+        assert _validated_results_file().parent.name == "results"
+    """
+    resolved = RESULTS_FILE.resolve()
+    expected = (Path(__file__).resolve().parent / "results").resolve()
+    if resolved.parent != expected:
+        raise RuntimeError(f"refusing to write evidence outside {expected}: {resolved}")
+    return resolved
+
+
 class _MemoryStore:
     """The one store method cleanse_plan calls.
 
@@ -227,6 +254,7 @@ def main() -> int:
         print(f"  {phase:<14} {seconds:7.3f}s   budget {budget:5.2f}s   {verdict}")
 
     if arguments.write:
+        results_file = _validated_results_file()
         record = {
             "recorded_at": datetime.now(UTC).isoformat(),
             "rows": arguments.rows,
@@ -239,9 +267,9 @@ def main() -> int:
                 "processor": platform.processor() or "unknown",
             },
         }
-        RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        RESULTS_FILE.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-        print(f"\nRecorded to {RESULTS_FILE}")
+        results_file.parent.mkdir(parents=True, exist_ok=True)
+        results_file.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        print(f"\nRecorded to {results_file}")
 
     if over_budget:
         print(f"\nOver budget: {', '.join(over_budget)}")

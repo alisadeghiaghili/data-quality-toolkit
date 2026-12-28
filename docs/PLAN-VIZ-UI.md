@@ -132,6 +132,28 @@ the shareable static artifact (the Great Expectations Data Docs pattern) is ofte
 worth more to a DBA than a server — and then listed a full dashboard as the
 target. Both, from one renderer, is the answer to that.
 
+### 2.4 Revision (2026-12-28): JavaScript is not required, not absent
+
+§2.2's "no JavaScript" meant no JavaScript *required* — and §2.1 had already
+left the door open ("HTMX stays available as a per-screen enhancement"). The
+owner has now chosen interactivity for the screens: table sorting, instant
+search, dark mode, collapsible sections, and live updates. The rule that
+survives, strengthened:
+
+- **Every screen remains fully usable with JavaScript disabled.** Keyboard
+  accessibility and back-button correctness are still *by construction*; the
+  language switch and the theme are query strings (`?lang=fa`, `?theme=dark`),
+  not scripts, and the collapsible sections are native `<details>`.
+- **The script is small, inline, dependency-free, and additive.** One
+  hand-written block (`dqt/ui/_script.py`), shipped inside the page the way
+  the stylesheet is: no build step, no bundler, no vendored library, no new
+  dependency. It enhances elements that already work without it — a table
+  that is correctly ordered without JS gains click-to-sort; a theme toggle
+  exists only when JS does.
+- **The SPA rejection stands.** §2.1's first paragraph is unchanged: no Node
+  toolchain, no compiled bundle inside a wheel. Progressive enhancement is
+  what keeps it that way.
+
 ---
 
 ## 3. Screen inventory

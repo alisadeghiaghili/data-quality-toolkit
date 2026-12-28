@@ -38,9 +38,12 @@ import argparse
 import json
 import sys
 import uuid
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     import yaml
@@ -57,7 +60,11 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from dqt.alerts import dispatch
-from dqt.common.config_loader import load_rules
+from dqt.common.config_loader import (
+    load_connection_and_pipeline,
+    load_fleet_members,
+    load_rules,
+)
 from dqt.common.models import (
     ActionConfig,
     ConnectionConfig,
@@ -76,6 +83,10 @@ from dqt.suggest import render_rules, suggest_rules, suggest_rules_from_store
 
 _err = Console(stderr=True)
 _out = Console()
+
+#: The default RunStore filename, shared by every ``--store`` default and the
+#: fallback path construction (S1192: one definition, not several).
+_DEFAULT_STORE_FILENAME = "dqt_runs.db"
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +166,46 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Write a machine-readable JSON export of the run here. Exit codes are unchanged.",
     )
+    fleet = sub.add_parser(
+        "fleet",
+        help="Run every member config concurrently, one store, worst exit code.",
+    )
+    fleet.add_argument(
+        "--config",
+        dest="config",
+        required=True,
+        metavar="FILE",
+        help="Fleet file listing member config files under 'members:'.",
+    )
+    fleet.add_argument(
+        "--store",
+        dest="store",
+        default=None,
+        metavar="PATH",
+        help="Shared RunStore SQLite file (default: dqt_runs.db).",
+    )
+    fleet.add_argument(
+        "--report-dir",
+        dest="report_dir",
+        default=None,
+        metavar="DIR",
+        help="Directory for member HTML reports (default: current directory).",
+    )
+    fleet.add_argument(
+        "--workers",
+        dest="workers",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Maximum members running at once (default: 4).",
+    )
+    fleet.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=FAIL_ON_CHOICES,
+        default="error",
+        help="Findings threshold that fails a member (default: error).",
+    )
     # --commit is deliberately absent. It used to open the connection
     # read-write, which mattered while run() had a cleansing stage; Q1 removed
     # that stage, so the flag's only remaining effect would be to drop a guard
@@ -200,7 +251,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument(
         "--store",
-        default="dqt_runs.db",
+        default=_DEFAULT_STORE_FILENAME,
         help="Path to the RunStore SQLite file the dashboard reads.",
     )
     serve.add_argument(
@@ -275,7 +326,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     suggest.add_argument(
         "--store",
-        default="dqt_runs.db",
+        default=_DEFAULT_STORE_FILENAME,
         metavar="PATH",
         help="RunStore path for --from-store (default: dqt_runs.db).",
     )
@@ -549,6 +600,154 @@ def _dispatch_alerts(actions: list[ActionConfig], result: PipelineResult) -> Non
             _err.print(f"[red]Alert '{outcome.name}' FAILED: {outcome.error}[/red]")
 
 
+@dataclass(frozen=True)
+class FleetSuccess:
+    """A member that ran: its connection, run result, and report path.
+
+    Attributes:
+        connection_id: The member's connection identifier.
+        result: The completed run.
+        report_path: The HTML report it wrote, or None.
+
+    Example:
+        outcome = FleetSuccess("pg", result, Path("r.html"))
+    """
+
+    connection_id: str
+    result: PipelineResult
+    report_path: Path | None
+
+
+@dataclass(frozen=True)
+class FleetFailure:
+    """A member that never ran: the exception that stopped it.
+
+    Attributes:
+        connection_id: The member's connection identifier, or the config
+            file's path when the config itself failed to load.
+        error: What stopped it.
+        phase: Where it stopped -- ``"config"`` while loading the member's
+            config file (the caller can fix that), or ``"run"`` after the
+            config loaded (something broke inside DQT's own machinery).
+            The exit-code contract reads it: config is a 3, a run break is
+            a 4, and guessing from the exception's type would blame DQT for
+            a misspelled key.
+
+    Example:
+        outcome = FleetFailure("pg", ValueError("bad dsn"), phase="config")
+    """
+
+    connection_id: str
+    error: Exception
+    phase: Literal["config", "run"]
+
+
+FleetOutcome = FleetSuccess | FleetFailure
+
+
+def run_fleet(
+    members: Sequence[Path],
+    *,
+    store_path: Path,
+    report_dir: Path | None,
+    workers: int = 4,
+    dispatch: Callable[[list[ActionConfig], PipelineResult], None] | None = None,
+) -> list[FleetOutcome]:
+    """Run every member config concurrently against one store.
+
+    The fleet is the schedule's job inside one invocation: N databases,
+    one command, one store -- which is the fleet view's whole point.
+    Members run in a bounded thread pool: the database drivers release the
+    GIL while a query is in flight, so threads buy real parallelism for
+    I/O-bound profiling, and the store's busy handler (WAL plus a thirty
+    second timeout) serialises the writes that collide. A member that
+    fails -- bad DSN, missing file, broken run -- becomes an outcome, not
+    an exception: one dead database must not take the fleet down with it.
+
+    Args:
+        members: Member config file paths, in file order.
+        store_path: The shared RunStore file every member writes to.
+        report_dir: Directory for each member's HTML report, or None.
+        workers: Maximum members running at once; at least 1.
+        dispatch: Alert dispatcher; defaults to the command's own. Called
+            per member with that member's actions and result.
+
+    Returns:
+        One outcome per member, in file order.
+
+    Example:
+        outcomes = run_fleet(members, store_path=Path("dqt_runs.db"),
+                             report_dir=None, workers=4)
+    """
+    send = dispatch or _dispatch_alerts
+    if report_dir is not None:
+        report_dir.mkdir(parents=True, exist_ok=True)
+    # The schema is created once, here, before the fan-out: two members
+    # initialising a brand-new store at the same moment race on its
+    # user_version guard -- one reads a zero version mid-creation and the
+    # guard refuses. Members then only ever open an existing, correct store.
+    RunStore(db_path=store_path).init_schema()
+
+    def _run(member: Path) -> FleetOutcome:
+        try:
+            connection, pipeline_config = load_connection_and_pipeline(member)
+        except Exception as exc:
+            return FleetFailure(str(member), exc, phase="config")
+        try:
+            result, report_path = DQTPipeline(
+                connection,
+                pipeline_config,
+                store_path=store_path,
+                report_dir=report_dir,
+            ).run()
+        except Exception as exc:
+            return FleetFailure(connection.id, exc, phase="run")
+        send(pipeline_config.actions, result)
+        return FleetSuccess(connection.id, result, report_path)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        return list(pool.map(_run, members))
+
+
+def _cmd_fleet(args: argparse.Namespace) -> int:
+    """Run every member config concurrently; exit with the worst outcome.
+
+    Args:
+        args: Parsed arguments: ``config`` (the fleet file), ``store``,
+            ``report_dir``, ``workers``, ``fail_on``.
+
+    Returns:
+        The worst exit code across members, on the DQT-06 contract, so a CI
+        job can gate a whole fleet with one command.
+
+    Example:
+        code = _cmd_fleet(args)
+    """
+    members = load_fleet_members(args.config)
+    store_path = Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
+    report_dir = Path(args.report_dir) if args.report_dir else None
+    outcomes = run_fleet(
+        members, store_path=store_path, report_dir=report_dir, workers=args.workers
+    )
+    worst = ExitCode.SUCCESS
+    for outcome in outcomes:
+        if isinstance(outcome, FleetFailure):
+            code = (
+                ExitCode.CONFIGURATION_ERROR
+                if outcome.phase == "config"
+                else ExitCode.INTERNAL_ERROR
+            )
+            print(f"{outcome.connection_id}: FAILED -- {outcome.error}")
+        else:
+            code = decide_exit_code(outcome.result, fail_on=args.fail_on)
+            report = f" (report: {outcome.report_path})" if outcome.report_path else ""
+            print(
+                f"{outcome.connection_id}: {outcome.result.run_id} {outcome.result.status}{report}"
+            )
+        worst = max(worst, code)
+    return int(worst)
+
+
 def _cmd_profile(args: argparse.Namespace) -> int:
     """Execute the profile command.
 
@@ -573,7 +772,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     connection_config = _build_connection_config(args)
     pipeline_config = _build_pipeline_config(args, file_cfg)
     report_dir = Path(args.report_dir) if args.report_dir else Path.cwd()
-    store_path = Path(args.store) if args.store else Path.cwd() / "dqt_runs.db"
+    store_path = Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
 
     pipeline = DQTPipeline(
         connection_config=connection_config,
@@ -875,6 +1074,74 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return int(decide_exit_code(result, fail_on=args.fail_on))
 
 
+def _validate_suggest_source(args: argparse.Namespace) -> None:
+    """Refuse an ambiguous or empty source choice before any work runs.
+
+    Split out of :func:`_cmd_suggest_rules` so the command body stays the
+    command and the source contract — exactly one source, and --schema is
+    live-only — lives in one place (S3776).
+
+    Args:
+        args: Parsed CLI arguments (dsn, from_store, schema).
+
+    Raises:
+        ConfigurationError: If both sources, neither source, or a live-only
+            flag with --from-store are given.
+
+    Example:
+        _validate_suggest_source(args)
+    """
+    if args.from_store and args.dsn:
+        raise ConfigurationError(
+            "Use either --dsn (live profile) or --from-store (run store), not both."
+        )
+    if not args.from_store and not args.dsn:
+        raise ConfigurationError(
+            "Provide --dsn for a live profile, or --from-store to suggest from a run store."
+        )
+    if args.schema and args.from_store:
+        raise ConfigurationError(
+            "--schema filters live discovery; it does not apply to --from-store."
+        )
+
+
+def _collect_suggestions(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Gather the candidate rules from the chosen source.
+
+    Split out of :func:`_cmd_suggest_rules` so the command body stays the
+    command and the two sources — live profile or run store — each read as
+    one branch (S3776).
+
+    Args:
+        args: Parsed CLI arguments (from_store, store, dsn, schema).
+
+    Returns:
+        The suggestion dicts, in emission order.
+
+    Raises:
+        ConfigurationError: If --from-store names a missing store, or the
+            store holds no runs (a configuration state, NEW-V: exit 3).
+
+    Example:
+        suggestions = _collect_suggestions(args)
+    """
+    if args.from_store:
+        store_path = Path(args.store)
+        if not store_path.exists():
+            raise ConfigurationError(f"No RunStore at {store_path}; run `dqt profile` first.")
+        try:
+            return suggest_rules_from_store(RunStore(store_path))
+        except ValueError as error:
+            # "no runs" is a configuration state of the chosen source, not
+            # a data verdict — NEW-V: it exits 3, never 1.
+            raise ConfigurationError(str(error)) from error
+    connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
+    tables = discover_schema(connection_config)
+    if args.schema:
+        tables = [table for table in tables if table.schema_name == args.schema]
+    return suggest_rules(connection_config, tables)
+
+
 def _cmd_suggest_rules(args: argparse.Namespace) -> int:
     """Derive candidate rules from a live profile or a run store.
 
@@ -908,35 +1175,8 @@ def _cmd_suggest_rules(args: argparse.Namespace) -> int:
             )
         )
     """
-    if args.from_store and args.dsn:
-        raise ConfigurationError(
-            "Use either --dsn (live profile) or --from-store (run store), not both."
-        )
-    if not args.from_store and not args.dsn:
-        raise ConfigurationError(
-            "Provide --dsn for a live profile, or --from-store to suggest from a run store."
-        )
-    if args.schema and args.from_store:
-        raise ConfigurationError(
-            "--schema filters live discovery; it does not apply to --from-store."
-        )
-
-    if args.from_store:
-        store_path = Path(args.store)
-        if not store_path.exists():
-            raise ConfigurationError(f"No RunStore at {store_path}; run `dqt profile` first.")
-        try:
-            suggestions = suggest_rules_from_store(RunStore(store_path))
-        except ValueError as error:
-            # "no runs" is a configuration state of the chosen source, not
-            # a data verdict — NEW-V: it exits 3, never 1.
-            raise ConfigurationError(str(error)) from error
-    else:
-        connection_config = ConnectionConfig(id="suggest-rules", dsn=args.dsn)
-        tables = discover_schema(connection_config)
-        if args.schema:
-            tables = [table for table in tables if table.schema_name == args.schema]
-        suggestions = suggest_rules(connection_config, tables)
+    _validate_suggest_source(args)
+    suggestions = _collect_suggestions(args)
 
     fmt = args.format
     if fmt is None:
@@ -969,6 +1209,7 @@ def main() -> None:
 
     handlers = {
         "profile": _cmd_profile,
+        "fleet": _cmd_fleet,
         "serve": _cmd_serve,
         "check": _cmd_check,
         "suggest-rules": _cmd_suggest_rules,

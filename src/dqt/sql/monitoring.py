@@ -39,14 +39,18 @@ def monitor(metrics: list[DQMetric], store: Any = None) -> list[DQMetric]:
             or None to skip the comparison entirely.
 
     Returns:
-        The same metrics, with ``previous_score`` and ``delta`` added to the
-        metadata of any that have a prior observation.
+        A new list holding the same metric objects, annotated with
+        ``previous_score`` and ``delta`` where a prior observation exists.
+        The metrics are annotated in place, so a caller that ignores the
+        return value still sees the change; the list itself is a copy so
+        the return value says what it did instead of being the caller's
+        own object handed back (Sonar S3516).
 
     Example:
         annotated = monitor(metrics, store=store)
     """
     if store is None:
-        return metrics
+        return list(metrics)
 
     for metric in metrics:
         if metric.score is None:
@@ -72,7 +76,7 @@ def monitor(metrics: list[DQMetric], store: Any = None) -> list[DQMetric]:
         metric.metadata["previous_score"] = previous
         metric.metadata["delta"] = round(metric.score - previous, 10)
 
-    return metrics
+    return list(metrics)
 
 
 def drift_issues(
@@ -136,6 +140,68 @@ def drift_issues(
                 schema_name=metric.schema_name,
                 table_name=metric.table_name,
                 column_name=metric.column_name,
+            )
+        )
+    return issues
+
+
+def threshold_issues(
+    metrics: list[DQMetric],
+    thresholds: dict[str, float] | None,
+    run_id: str,
+) -> list[DQIssue]:
+    """Report run-level dimension scores that fell below their configured floor.
+
+    ``metric_thresholds`` states the minimum acceptable score per dimension --
+    the point below which a run does not meet its own declared standard.  This
+    judges the run-level rollup (``scope == "run"``, emitted by
+    :func:`~dqt.sql.metrics.roll_up_dimension_scores`) against those floors, so
+    the verdict is about the run as a whole rather than any one table.  Pure
+    over the metrics, like :func:`drift_issues`, so it is testable without a
+    store or a database.
+
+    Severity is ``"error"``: falling below a floor the operator explicitly set
+    is a gate failure, not the statistical wobble :func:`drift_issues` reports
+    as a ``"warning"``.  A dimension with no measured score is absent, not
+    failing, so it never alerts.
+
+    Args:
+        metrics: The run's metrics, including the rollups.
+        thresholds: Minimum acceptable score per dimension, or None/empty to
+            judge nothing.
+        run_id: The current run.
+
+    Returns:
+        One issue per dimension whose run-level score fell below its floor, in
+        metric order.  Empty when *thresholds* is None or empty, or nothing
+        breached.
+
+    Example:
+        issues = threshold_issues(metrics, {"completeness": 0.95}, "run-001")
+    """
+    if not thresholds:
+        return []
+
+    issues: list[DQIssue] = []
+    for metric in metrics:
+        if metric.dimension is None:
+            continue
+        if (metric.metadata or {}).get("scope") != "run":
+            continue
+        threshold = thresholds.get(metric.dimension)
+        if threshold is None or metric.score >= threshold:
+            continue
+        issues.append(
+            DQIssue(
+                issue_id=f"{run_id}:{metric.dimension}:threshold",
+                run_id=run_id,
+                dimension=metric.dimension,
+                severity="error",
+                message=(
+                    f"{metric.dimension} score {metric.score:.3f} is below the "
+                    f"configured minimum of {threshold:.3f}."
+                ),
+                evidence={"score": metric.score, "threshold": threshold},
             )
         )
     return issues

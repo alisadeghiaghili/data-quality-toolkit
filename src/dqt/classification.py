@@ -605,6 +605,52 @@ def classify_value(value: str, *, apply_persian_normalization: bool = False) -> 
     return "unknown"
 
 
+def _sample_match_counts(
+    sample_values: Iterable[str | None],
+    max_sample_values: int,
+    apply_persian_normalization: bool,
+) -> tuple[dict[str, int], int]:
+    """Consume at most *max_sample_values* values, counting detector matches.
+
+    Split out of :func:`classify_column` so the sampling loop — the lazy
+    bounded read, the None and blank skips, the optional Persian fold — lives
+    in one place, and the classifier reads as the decision it is (S3776).
+
+    Args:
+        sample_values: The bounded sample; None and whitespace-only entries
+            are skipped and never counted.
+        max_sample_values: Hard ceiling on how many items are pulled.
+        apply_persian_normalization: Fold each value with
+            :func:`normalize_persian_text` before matching.
+
+    Returns:
+        The per-detector match counts and the number of usable values
+        considered.
+
+    Example:
+        counts, considered = _sample_match_counts(["a@b.com"], 100, False)
+    """
+    match_counts: dict[str, int] = dict.fromkeys((name for name, _ in _DETECTORS), 0)
+    considered_count = 0
+    iterator = iter(sample_values)
+    for _ in range(max_sample_values):
+        try:
+            raw_value = next(iterator)
+        except StopIteration:
+            break
+        if raw_value is None:
+            continue
+        candidate = normalize_persian_text(raw_value) if apply_persian_normalization else raw_value
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        considered_count += 1
+        for semantic_type, detector in _DETECTORS:
+            if detector(candidate):
+                match_counts[semantic_type] += 1
+    return match_counts, considered_count
+
+
 def classify_column(
     column_name: str,
     sample_values: Iterable[str | None],
@@ -664,24 +710,9 @@ def classify_column(
     if max_sample_values <= 0:
         raise ValueError(f"max_sample_values must be positive, got {max_sample_values!r}.")
 
-    match_counts: dict[str, int] = {semantic_type: 0 for semantic_type, _ in _DETECTORS}
-    considered_count = 0
-    iterator = iter(sample_values)
-    for _ in range(max_sample_values):
-        try:
-            raw_value = next(iterator)
-        except StopIteration:
-            break
-        if raw_value is None:
-            continue
-        candidate = normalize_persian_text(raw_value) if apply_persian_normalization else raw_value
-        candidate = candidate.strip()
-        if not candidate:
-            continue
-        considered_count += 1
-        for semantic_type, detector in _DETECTORS:
-            if detector(candidate):
-                match_counts[semantic_type] += 1
+    match_counts, considered_count = _sample_match_counts(
+        sample_values, max_sample_values, apply_persian_normalization
+    )
 
     match_ratios: dict[str, float] = {
         semantic_type: (match_counts[semantic_type] / considered_count if considered_count else 0.0)

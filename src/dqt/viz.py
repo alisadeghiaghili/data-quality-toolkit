@@ -41,6 +41,8 @@ __all__ = [
     "BAR_CHART_TRACK",
     "MAX_BAR_CATEGORIES",
     "SCORE_BAR_TRACK",
+    "SPARK_HEIGHT",
+    "SPARK_WIDTH",
     "TREND_HEIGHT",
     "TREND_PADDING",
     "TREND_WIDTH",
@@ -49,6 +51,7 @@ __all__ = [
     "score_bar",
     "scorecard",
     "severity_indicator",
+    "sparkline",
     "trend_line",
 ]
 
@@ -79,6 +82,13 @@ MAX_BAR_CATEGORIES = 7
 #: Plot area of a trend line, in pixels.
 TREND_WIDTH = 400
 TREND_HEIGHT = 100
+
+#: Sparkline geometry: small enough to sit inside a scorecard card beside
+#: the number it summarises, yet tall enough that a fall from 1.0 to 0.5 is
+#: unmistakable at a glance.
+SPARK_WIDTH = 120
+SPARK_HEIGHT = 28
+SPARK_PADDING = 2
 
 #: Inset from every edge of the trend plot, so the first and last points are
 #: drawn inside the frame rather than on it.
@@ -302,6 +312,63 @@ def trend_line(points: Sequence[tuple[str, float]], *, title: str) -> Chart:
         f'<svg class="dqt-trend" width="{TREND_WIDTH}" height="{TREND_HEIGHT}" '
         f'role="img" aria-label="{text}">'
         f'<polyline class="dqt-trend-line" fill="none" points="{" ".join(coordinates)}"></polyline>'
+        "</svg>"
+    )
+    return Chart(svg=svg, text=text)
+
+
+def sparkline(points: Sequence[tuple[str, float]], *, title: str) -> Chart:
+    """Draw scores over time as a sparkline: a trend with no axes.
+
+    The scorecard companion to :func:`trend_line` -- same chronology, same
+    honesty (fewer than two points is a text answer, not a dot), sized to
+    sit inside a card beside the number it summarises. The line carries no
+    axis labels because the card carries the current score and the aria
+    text carries the whole series.
+
+    Args:
+        points: ``(when, score)`` pairs in chronological order, scores in
+            ``[0, 1]``.
+        title: The dimension's name. Escaped; used in the aria text.
+
+    Returns:
+        The :class:`Chart`.
+
+    Raises:
+        ValueError: If any score is outside ``[0, 1]``.
+
+    Example:
+        chart = sparkline([("2026-09-01", 0.9), ("2026-09-02", 1.0)], title="completeness")
+    """
+    safe_title = html.escape(title)
+    for _, score in points:
+        _validate_score(score)
+
+    if len(points) < 2:
+        return Chart(
+            svg=f'<svg class="dqt-spark" role="img" aria-label="{safe_title}: no data"></svg>',
+            text=f"{safe_title}: no data",
+        )
+
+    span = SPARK_WIDTH - 2 * SPARK_PADDING
+    plot = SPARK_HEIGHT - 2 * SPARK_PADDING
+    step = span / (len(points) - 1)
+
+    coordinates = []
+    described = []
+    for index, (when, score) in enumerate(points):
+        x = round(SPARK_PADDING + index * step, 2)
+        # SVG's y axis grows downward: a high score is a small y, same rule
+        # as trend_line, for the same reason.
+        y = round(SPARK_PADDING + (1.0 - score) * plot, 2)
+        coordinates.append(f"{x:g},{y:g}")
+        described.append(f"{html.escape(when)} {_percent(score)}")
+
+    text = f"{safe_title}: " + ", ".join(described)
+    svg = (
+        f'<svg class="dqt-spark" width="{SPARK_WIDTH}" height="{SPARK_HEIGHT}" '
+        f'role="img" aria-label="{text}">'
+        f'<polyline class="dqt-spark-line" points="{" ".join(coordinates)}"></polyline>'
         "</svg>"
     )
     return Chart(svg=svg, text=text)

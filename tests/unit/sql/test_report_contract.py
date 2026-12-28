@@ -39,6 +39,7 @@ import pytest
 from dqt.common.models import (
     DQIssue,
     DQMetric,
+    ExcludedTable,
     PipelineResult,
     RunStatus,
     StageError,
@@ -115,6 +116,21 @@ def _render(result: PipelineResult, tmp_path: Path) -> str:
     """
     written = generate_html_report(result, output_path=tmp_path / "report.html")
     return written.read_text(encoding="utf-8")
+
+
+def test_report_lists_excluded_tables_with_reasons(tmp_path: Path) -> None:
+    """The report shows which tables were dropped and why, not silently skip them."""
+    result = _result()
+    result.excluded_tables = [
+        ExcludedTable(
+            schema_name="main",
+            table_name="tmp_log",
+            reason="table 'tmp_log' matches exclude_tables",
+        )
+    ]
+    html = _render(result, tmp_path)
+    assert "Excluded tables" in html
+    assert "tmp_log" in html
 
 
 class TestTheReportIsSelfContained:

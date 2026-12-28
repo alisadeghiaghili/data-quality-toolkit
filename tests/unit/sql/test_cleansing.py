@@ -32,7 +32,10 @@ from dqt.sql.cleansing import (
     CleansingConfig,
     CleansingLog,
     apply_cleansing,
+    quarantine_ddl,
 )
+from dqt.sql.dialects.sqlite import SqliteDialect
+from dqt.sql.schema_discovery import discover_schema
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -380,6 +383,57 @@ class TestLookupCorrect:
 
 
 # ---------------------------------------------------------------------------
+# quarantine (legacy apply_cleansing path)
+# ---------------------------------------------------------------------------
+
+
+class TestQuarantine:
+    def test_quarantine_moves_the_violating_rows_with_their_reason(self, make_sqlite_db):
+        """apply_cleansing's quarantine branch moves rule-violating rows to the
+        DBA-created destination, each logged with its reason. The plan/apply
+        tests cover quarantine through cleanse_plan/cleanse_apply; this pins
+        the legacy dispatcher's fall-through until the superseded path goes."""
+        database = make_sqlite_db(
+            "quarantine_users.db",
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                email TEXT,
+                name  TEXT
+            );
+            INSERT INTO users VALUES (1, 'alice@example.com', 'Alice');
+            INSERT INTO users VALUES (2, NULL, 'Bob');
+            """,
+        )
+        config = _conn_cfg(database)
+        source = next(t for t in discover_schema(config) if t.table_name == "users")
+        ddl = quarantine_ddl(SqliteDialect(), source, "users_quarantined")
+        with sqlite3.connect(database) as connection:
+            connection.executescript(ddl)
+
+        cfg = CleansingConfig(
+            table_name="users",
+            column_name=None,
+            operation="quarantine",
+            params={
+                "rule": {"expression": "NOT NULL", "column": "email"},
+                "reason": "email must be present",
+            },
+        )
+        result = apply_cleansing("run-quar-1", config, [cfg], dry_run=False)
+
+        assert len(result.log) == 1
+        entry = result.log[0]
+        assert entry.operation == "quarantine"
+        assert entry.before_value is not None
+        assert entry.before_value["email"] is None
+        assert entry.after_value["reason"] == "email must be present"
+        assert result.total_changes == 1
+        assert _read_col(database, "users", "id") == [1]
+        assert _count_rows(database, "users_quarantined") == 1
+
+
+# ---------------------------------------------------------------------------
 # apply_cleansing: meta-behaviour
 # ---------------------------------------------------------------------------
 
@@ -408,6 +462,34 @@ class TestApplyCleansing:
         result = apply_cleansing("run-15", _conn_cfg(users_db), [cfg], dry_run=False)
         assert len(result.errors) == 1
         assert "foobar" in result.errors[0]
+
+    def test_standardize_without_a_column_is_recorded_as_error(self, users_db):
+        """A standardize config with no column names the problem, not crashes."""
+        cfg = CleansingConfig(
+            table_name="users",
+            column_name=None,
+            operation="standardize",
+            params={"trim": True},
+        )
+        result = apply_cleansing("run-err-s", _conn_cfg(users_db), [cfg], dry_run=True)
+        assert len(result.errors) == 1
+        assert "standardize requires column_name" in result.errors[0]
+
+    def test_lookup_correct_without_a_column_is_recorded_as_error(self, lookup_db):
+        """A lookup_correct config with no column names the problem, not crashes."""
+        cfg = CleansingConfig(
+            table_name="orders",
+            column_name=None,
+            operation="lookup_correct",
+            params={
+                "lookup_table": "status_map",
+                "from_column": "from_value",
+                "to_column": "to_value",
+            },
+        )
+        result = apply_cleansing("run-err-l", _conn_cfg(lookup_db), [cfg], dry_run=True)
+        assert len(result.errors) == 1
+        assert "lookup_correct requires column_name" in result.errors[0]
 
     def test_multiple_operations_applied_in_order(self, users_db):
         cfgs = [
@@ -522,8 +604,9 @@ class TestSchemaScopedIdentity:
             )
         ]
 
+        dialect = get_dialect_for(cfg)
         with pytest.raises(ValueError, match="reporting"):
-            _resolve_identities(cfg, configs, get_dialect_for(cfg))
+            _resolve_identities(cfg, configs, dialect)
 
     def test_an_unqualified_config_still_matches_any_schema(self, make_sqlite_db):
         """No schema named means "wherever it is", which is what that means."""

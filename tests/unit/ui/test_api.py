@@ -20,13 +20,18 @@ import pytest
 from dqt.common.models import DQIssue, DQMetric, PipelineResult, RuleRunResult
 from dqt.common.storage import RunStore
 from dqt.ui.api import (
+    get_dimension_score_history,
+    get_issue_groups,
     get_rule_history,
+    get_run_comparison,
     get_run_issues,
     get_run_metrics,
     get_run_rule_results,
     get_run_summary,
+    get_table_dossier,
     list_runs,
     list_tables_for_run,
+    search_entities,
 )
 
 RUN_ID = "run-001"
@@ -276,3 +281,366 @@ def test_an_unknown_run_yields_no_rule_results_rather_than_raising(
 ) -> None:
     """Consistent with the rest of this layer: absence is an answer."""
     assert get_run_rule_results(store_path, run_id="no-such-run") == []
+
+
+def test_metric_score_trend_is_chronological_for_trend_line(tmp_path: Path) -> None:
+    """get_metric_score_trend flips the store's newest-first history into the
+    oldest-first order ``viz.trend_line`` draws, and shapes each observation to
+    the ``run_id`` / ``when`` / ``score`` a chart consumer reads."""
+    from dqt.ui.api import get_metric_score_trend
+
+    db = tmp_path / "trend.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    for run_id, day, score in (
+        ("run-old", 1, 0.25),
+        ("run-mid", 2, 0.5),
+        ("run-new", 3, 1.0),
+    ):
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="conn-a",
+                started_at=datetime(2026, 9, day, 10, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 9, day, 10, 1, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        metric_name=None,
+                        score=score,
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="email",
+                        value=score,
+                        metadata={},
+                    )
+                ],
+            )
+        )
+
+    trend = get_metric_score_trend(
+        db,
+        schema_name="main",
+        table_name="orders",
+        column_name="email",
+        dimension="completeness",
+    )
+
+    assert [row["score"] for row in trend] == [0.25, 0.5, 1.0]
+    assert [row["run_id"] for row in trend] == ["run-old", "run-mid", "run-new"]
+    assert all({"run_id", "when", "score"} <= set(row) for row in trend)
+
+
+def test_get_dimension_score_history_groups_per_dimension_oldest_first(tmp_path: Path) -> None:
+    """The sparkline feed: run-level rollups grouped per dimension, oldest
+    first -- the page draws the line in the order the runs happened."""
+    db = tmp_path / "history.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    for run_id, day, completeness, validity in (
+        ("run-old", 1, 0.5, 0.4),
+        ("run-new", 2, 0.9, 0.8),
+    ):
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="c",
+                started_at=datetime(2026, 7, day, 10, tzinfo=UTC),
+                ended_at=datetime(2026, 7, day, 10, 5, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        score=completeness,
+                        metadata={"scope": "run", "rolled_up_from": 2},
+                    ),
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="validity",
+                        score=validity,
+                        metadata={"scope": "run", "rolled_up_from": 2},
+                    ),
+                ],
+            )
+        )
+
+    grouped = get_dimension_score_history(db)
+
+    assert set(grouped) == {"completeness", "validity"}
+    assert [point["score"] for point in grouped["completeness"]] == [0.5, 0.9]
+    assert str(grouped["completeness"][0]["when"]).startswith("2026-07-01")
+
+
+def test_search_entities_delegates_to_the_store(tmp_path: Path) -> None:
+    """The route goes through the api like everything else; an empty store
+    finds nothing and says so with empty lists, not an error."""
+    db = tmp_path / "search.db"
+    RunStore(db_path=db).init_schema()
+
+    results = search_entities(db, "orders")
+
+    assert results == {"tables": [], "rules": [], "runs": []}
+
+
+def test_get_issue_groups_orders_by_severity_then_count(tmp_path: Path) -> None:
+    """The aggregated view leads with what hurts most: critical before
+    error before warning, most populous first within a severity."""
+    db = tmp_path / "groups.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    store.save_run(
+        PipelineResult(
+            run_id="run-1",
+            connection_id="c",
+            started_at=datetime(2026, 7, 1, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, tzinfo=UTC),
+            status="success",
+            issues=[
+                DQIssue(
+                    issue_id="w1",
+                    run_id="run-1",
+                    dimension="validity",
+                    severity="warning",
+                    message="w",
+                    table_name="t",
+                ),
+                DQIssue(
+                    issue_id="e1",
+                    run_id="run-1",
+                    dimension="completeness",
+                    severity="error",
+                    message="e1",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="e2",
+                    run_id="run-1",
+                    dimension="completeness",
+                    severity="error",
+                    message="e2",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="c1",
+                    run_id="run-1",
+                    dimension="uniqueness",
+                    severity="critical",
+                    message="c",
+                    table_name="t",
+                ),
+            ],
+        )
+    )
+
+    groups = get_issue_groups(db, "run-1")
+
+    assert [str(group["severity"]) for group in groups] == [
+        "critical",
+        "error",
+        "warning",
+    ]
+    assert groups[1]["issue_count"] == 2
+
+
+def test_get_run_comparison_computes_deltas_and_issue_diffs(tmp_path: Path) -> None:
+    """The comparison: dimension deltas (biggest movers first) plus the
+    new/resolved/changed issue-group diffs between two runs."""
+    db = tmp_path / "compare.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+
+    def _rollup(run_id: str, dimension: str, score: float) -> DQMetric:
+        return DQMetric(
+            run_id=run_id,
+            dimension=dimension,
+            score=score,
+            metadata={"scope": "run", "rolled_up_from": 2},
+        )
+
+    store.save_run(
+        PipelineResult(
+            run_id="run-a",
+            connection_id="c",
+            started_at=datetime(2026, 7, 1, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[
+                _rollup("run-a", "completeness", 0.9),
+                _rollup("run-a", "validity", 0.8),
+            ],
+            issues=[
+                DQIssue(
+                    issue_id="a1",
+                    run_id="run-a",
+                    dimension="completeness",
+                    severity="error",
+                    message="x",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="a2",
+                    run_id="run-a",
+                    dimension="validity",
+                    severity="warning",
+                    message="y",
+                    table_name="t",
+                    column_name="d",
+                ),
+            ],
+        )
+    )
+    store.save_run(
+        PipelineResult(
+            run_id="run-b",
+            connection_id="c",
+            started_at=datetime(2026, 7, 2, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 2, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[_rollup("run-b", "completeness", 0.95)],
+            issues=[
+                DQIssue(
+                    issue_id="b1",
+                    run_id="run-b",
+                    dimension="completeness",
+                    severity="error",
+                    message="x",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="b2",
+                    run_id="run-b",
+                    dimension="completeness",
+                    severity="error",
+                    message="x",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="b3",
+                    run_id="run-b",
+                    dimension="uniqueness",
+                    severity="critical",
+                    message="z",
+                    table_name="t",
+                    column_name="e",
+                ),
+            ],
+        )
+    )
+
+    comparison = get_run_comparison(db, "run-a", "run-b")
+
+    dims = {row["dimension"]: row for row in comparison["dimensions"]}
+    assert dims["completeness"]["delta"] == pytest.approx(0.05)
+    # A dimension one run never measured: both sides present as None, no
+    # invented delta.
+    assert dims["validity"]["b"] is None
+    assert dims["validity"]["delta"] is None
+    # Biggest movers first; the unmeasured dimension sorts last.
+    assert [row["dimension"] for row in comparison["dimensions"]] == [
+        "completeness",
+        "validity",
+    ]
+    # Issue groups: the completeness/error group doubled (changed), the
+    # validity/warning group vanished (resolved), the uniqueness/critical
+    # group appeared (new).
+    assert len(comparison["changed_groups"]) == 1
+    changed = comparison["changed_groups"][0]
+    assert changed["a_count"] == 1
+    assert changed["b_count"] == 2
+    assert changed["delta"] == 1
+    assert len(comparison["resolved_groups"]) == 1
+    assert len(comparison["new_groups"]) == 1
+
+
+def test_get_table_dossier_assembles_history_columns_and_issues(tmp_path: Path) -> None:
+    """The dossier: the runs that profiled the table, its latest column
+    statistics, and the latest run's issues for it -- assembled in one call
+    so the route stays routing."""
+    db = tmp_path / "dossier.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    store.save_run(
+        PipelineResult(
+            run_id="run-old",
+            connection_id="c",
+            started_at=datetime(2026, 7, 1, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[
+                DQMetric(
+                    run_id="run-old",
+                    dimension="completeness",
+                    score=0.5,
+                    schema_name="main",
+                    table_name="orders",
+                    column_name="email",
+                    metadata={},
+                ),
+            ],
+        )
+    )
+    store.save_run(
+        PipelineResult(
+            run_id="run-new",
+            connection_id="c",
+            started_at=datetime(2026, 7, 2, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 2, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[
+                DQMetric(
+                    run_id="run-new",
+                    dimension="completeness",
+                    score=0.9,
+                    schema_name="main",
+                    table_name="orders",
+                    column_name="email",
+                    metadata={},
+                ),
+            ],
+            issues=[
+                DQIssue(
+                    issue_id="run-new:orders:email",
+                    run_id="run-new",
+                    dimension="completeness",
+                    severity="error",
+                    message="null email",
+                    schema_name="main",
+                    table_name="orders",
+                    column_name="email",
+                ),
+            ],
+        )
+    )
+
+    dossier = get_table_dossier(db, "orders")
+
+    assert dossier["table_name"] == "orders"
+    assert [row["run_id"] for row in dossier["history"]] == ["run-new", "run-old"]
+    assert dossier["latest_run_id"] == "run-new"
+    # Columns come from the latest run only, scoped to the table.
+    assert dossier["columns"], "the latest run profiled orders.email"
+    assert all(column.get("table_name") == "orders" for column in dossier["columns"])
+    assert [issue["issue_id"] for issue in dossier["issues"]] == ["run-new:orders:email"]
+
+
+def test_get_table_dossier_for_an_unknown_table_is_empty_not_an_error(
+    tmp_path: Path,
+) -> None:
+    """A table nobody profiled is an answer: empty history, no crash."""
+    db = tmp_path / "empty.db"
+    RunStore(db_path=db).init_schema()
+
+    dossier = get_table_dossier(db, "ghosts")
+
+    assert dossier["history"] == []
+    assert dossier["latest_run_id"] is None
+    assert dossier["columns"] == []
+    assert dossier["issues"] == []

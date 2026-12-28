@@ -90,7 +90,7 @@ import fnmatch
 import math
 import re
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -323,7 +323,7 @@ def _fragment_not_null(quoted_column: str) -> tuple[tuple[str, ...], tuple[Any, 
     Example:
         expressions, binds = _fragment_not_null('"email"')
     """
-    return (("COUNT(*)", f"COUNT(*) - COUNT({quoted_column})"), ())
+    return ((_COUNT_STAR_SQL, f"{_COUNT_STAR_SQL} - COUNT({quoted_column})"), ())
 
 
 def _fragment_unique(
@@ -401,7 +401,7 @@ def _fragment_range(
 
     # SUM(CASE ...) is the portable filtered count: FILTER (WHERE ...) is
     # standard, and SQL Server does not have it.
-    return (("COUNT(*)", f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"), bind_params)
+    return ((_COUNT_STAR_SQL, f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"), bind_params)
 
 
 def _range_condition(
@@ -493,7 +493,7 @@ def _fragment_regex(
     # reach the match operator is the dialect's business, and a second guard
     # here would duplicate it and invite the two to drift.
     predicate = dialect.regex_not_matching_predicate(quoted_column, pattern, connection_config)
-    return (("COUNT(*)", f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"), (pattern,))
+    return ((_COUNT_STAR_SQL, f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"), (pattern,))
 
 
 def _run_aggregate(
@@ -687,6 +687,13 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
     return float(value)
 
 
+#: The SQL aggregate that counts every row — the measure behind the count-
+#: based expressions and the row-count rules (S1192: one definition, not six).
+_COUNT_STAR_SQL = "COUNT(*)"
+
+#: The completeness check's expression name, spelled once (S1192).
+_NOT_NULL_EXPRESSION = "NOT NULL"
+
 #: The expressions whose verdict is a count of violations — the only ones a
 #: thresholds ladder applies to. The rest have their own knob (FRESHNESS:
 #: max_age; ROW_COUNT: min/max; the reconciliation pair: tolerance) or
@@ -696,7 +703,7 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
 #: HAS a denominator, which is why it is not in _TABLE_LEVEL_COUNT_EXPRESSIONS.
 COUNT_BASED_EXPRESSIONS = frozenset(
     {
-        "NOT NULL",
+        _NOT_NULL_EXPRESSION,
         "UNIQUE",
         "RANGE",
         "REGEX",
@@ -720,7 +727,7 @@ _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
 #: The table-level expressions carry derived-table/CASE shapes that need
 #: per-fragment filter integration, and REFERENCE compares through qualified
 #: references a derived table does not carry; both are refused by name.
-_FILTERABLE_EXPRESSIONS = frozenset({"NOT NULL", "UNIQUE", "RANGE", "REGEX"})
+_FILTERABLE_EXPRESSIONS = frozenset({_NOT_NULL_EXPRESSION, "UNIQUE", "RANGE", "REGEX"})
 
 #: How many rows a failing check's sample carries. An arbitrary bounded
 #: page — no ordering is claimed, because the dialect's LIMIT/TOP returns
@@ -739,7 +746,7 @@ SAMPLE_ROW_LIMIT = 5
 #: still cannot: their verdicts are about a table, not about rows.
 _SAMPLEABLE_EXPRESSIONS = frozenset(
     {
-        "NOT NULL",
+        _NOT_NULL_EXPRESSION,
         "RANGE",
         "CONDITIONAL_NOT_NULL",
         "UNIQUE",
@@ -1012,16 +1019,20 @@ def _apply_thresholds(
     ]
 
 
-def _compile_table_check(
+def _compile_unique_together(
     run_id: str,
     rule: RuleConfig,
     rule_index: int,
     table: DiscoveredTable,
     dialect: Dialect,
-    expression: str,
-    discovered: Sequence[DiscoveredTable],
+    qualified_table: str,
 ) -> _CompiledCheck:
-    """Compile a check that is about a table rather than a column.
+    """Compile a UNIQUE_TOGETHER check: is the column combination unique?
+
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher and each table-level expression's compile lives in one place
+    (S3776). The aggregate, the decode, and the "no denominator" total_rows
+    are unchanged.
 
     Args:
         run_id: The current run.
@@ -1029,145 +1040,166 @@ def _compile_table_check(
         rule_index: Its position in the rule list.
         table: The target table.
         dialect: Resolved dialect.
-        expression: The already-normalised expression keyword.
-        discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
-            resolve its reference without a query.
+        qualified_table: The pre-qualified target table.
 
     Returns:
-        The compiled check, with ``column_name`` set to None.
+        The compiled check.
 
     Raises:
-        RuleEvaluationError: If the rule's parameters do not describe a
-            runnable check.
+        RuleEvaluationError: If params.columns is missing or not a column set.
 
     Example:
-        check = _compile_table_check(
-            run_id, rule, 0, table, dialect, "UNIQUE_TOGETHER", discovered
-        )
+        check = _compile_unique_together("run-1", rule, 0, table, dialect, qt)
     """
-    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+    columns = _require_columns(rule, "columns", table)
+    from_clause, expressions, binds = _fragment_unique_together(qualified_table, columns, dialect)
+    combination = ", ".join(columns)
 
-    # The table-level aggregates do not compute the table's row count, so a
-    # percent threshold has no denominator here. Count thresholds need no
-    # denominator and are fine.
-    if (
-        rule.thresholds is not None
-        and expression in _TABLE_LEVEL_COUNT_EXPRESSIONS
-        and (
-            rule.thresholds.warn_percent_at is not None
-            or rule.thresholds.fail_percent_at is not None
+    def decode_unique_together(values: Sequence[Any]) -> list[DQIssue]:
+        duplicated = int(values[0])
+        if duplicated == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"({combination}) is not unique in '{table.table_name}': "
+                f"{duplicated} combination(s) appear more than once."
+            ),
+            evidence={"columns": list(columns), "duplicated_combinations": duplicated},
         )
-    ):
+        return _apply_thresholds(
+            [issue],
+            # total_rows 0: this aggregate has no row count, and percent
+            # thresholds were refused at compile time — the 0 is the
+            # honest "no denominator", never used.
+            count=duplicated,
+            total_rows=0,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index, table, None, from_clause, expressions, binds, decode_unique_together
+    )
+
+
+def _compile_foreign_key(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a FOREIGN_KEY check: do child rows point at existing parents?
+
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher and each table-level expression's compile lives in one place
+    (S3776). The reference validation, the fragment, and the decode are
+    unchanged.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
+
+    Returns:
+        The compiled check.
+
+    Raises:
+        RuleEvaluationError: If the reference params are missing or malformed.
+
+    Example:
+        check = _compile_foreign_key("run-1", rule, 0, table, dialect, qt)
+    """
+    columns = _require_columns(rule, "columns", table)
+    parent_name = rule.params.get("references_table")
+    if not isinstance(parent_name, str) or not parent_name:
+        raise RuleEvaluationError("FOREIGN_KEY requires params.references_table.")
+    raw_parent_columns = rule.params.get("references_columns")
+    if not isinstance(raw_parent_columns, list | tuple) or not raw_parent_columns:
         raise RuleEvaluationError(
-            f"{expression} does not compute the table's row count, so a percent "
-            "threshold has no denominator here. Use count bounds (warn_at/fail_at), "
-            "or a column-level expression (NOT NULL, UNIQUE, RANGE, REGEX, "
-            "REFERENCE), whose aggregates include the row count."
+            "FOREIGN_KEY requires params.references_columns as a non-empty list."
+        )
+    parent_columns = tuple(str(item) for item in raw_parent_columns)
+    parent_table = dialect.qualified_identifier(
+        rule.params.get("references_schema") or table.schema_name, parent_name
+    )
+    from_clause, expressions, binds = _fragment_foreign_key(
+        qualified_table, columns, parent_table, parent_columns, dialect
+    )
+    child = ", ".join(columns)
+    parent = f"{parent_name}({', '.join(parent_columns)})"
+
+    def decode_foreign_key(values: Sequence[Any]) -> list[DQIssue]:
+        orphans = int(values[0])
+        if orphans == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"{orphans} row(s) in '{table.table_name}' reference a "
+                f"'{parent_name}' row that does not exist ({child} -> {parent})."
+            ),
+            evidence={
+                "orphan_rows": orphans,
+                "columns": list(columns),
+                "references": parent,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=orphans,
+            total_rows=0,  # no row count in this aggregate; percents refused
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
         )
 
-    if expression == "UNIQUE_TOGETHER":
-        columns = _require_columns(rule, "columns", table)
-        from_clause, expressions, binds = _fragment_unique_together(
-            qualified_table, columns, dialect
-        )
-        combination = ", ".join(columns)
+    return _CompiledCheck(
+        rule_index, table, None, from_clause, expressions, binds, decode_foreign_key
+    )
 
-        def decode_unique_together(values: Sequence[Any]) -> list[DQIssue]:
-            duplicated = int(values[0])
-            if duplicated == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                None,
-                message=(
-                    f"({combination}) is not unique in '{table.table_name}': "
-                    f"{duplicated} combination(s) appear more than once."
-                ),
-                evidence={"columns": list(columns), "duplicated_combinations": duplicated},
-            )
-            return _apply_thresholds(
-                [issue],
-                # total_rows 0: this aggregate has no row count, and percent
-                # thresholds were refused at compile time — the 0 is the
-                # honest "no denominator", never used.
-                count=duplicated,
-                total_rows=0,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
 
-        return _CompiledCheck(
-            rule_index, table, None, from_clause, expressions, binds, decode_unique_together
-        )
+def _compile_conditional_not_null(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a CONDITIONAL_NOT_NULL check: then_column when when_column = X.
 
-    if expression == "FOREIGN_KEY":
-        columns = _require_columns(rule, "columns", table)
-        parent_name = rule.params.get("references_table")
-        if not isinstance(parent_name, str) or not parent_name:
-            raise RuleEvaluationError("FOREIGN_KEY requires params.references_table.")
-        raw_parent_columns = rule.params.get("references_columns")
-        if not isinstance(raw_parent_columns, list | tuple) or not raw_parent_columns:
-            raise RuleEvaluationError(
-                "FOREIGN_KEY requires params.references_columns as a non-empty list."
-            )
-        parent_columns = tuple(str(item) for item in raw_parent_columns)
-        parent_table = dialect.qualified_identifier(
-            rule.params.get("references_schema") or table.schema_name, parent_name
-        )
-        from_clause, expressions, binds = _fragment_foreign_key(
-            qualified_table, columns, parent_table, parent_columns, dialect
-        )
-        child = ", ".join(columns)
-        parent = f"{parent_name}({', '.join(parent_columns)})"
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher and each table-level expression's compile lives in one place
+    (S3776). The fragment, the sample, and the decode are unchanged.
 
-        def decode_foreign_key(values: Sequence[Any]) -> list[DQIssue]:
-            orphans = int(values[0])
-            if orphans == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                None,
-                message=(
-                    f"{orphans} row(s) in '{table.table_name}' reference a "
-                    f"'{parent_name}' row that does not exist ({child} -> {parent})."
-                ),
-                evidence={
-                    "orphan_rows": orphans,
-                    "columns": list(columns),
-                    "references": parent,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=orphans,
-                total_rows=0,  # no row count in this aggregate; percents refused
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
 
-        return _CompiledCheck(
-            rule_index, table, None, from_clause, expressions, binds, decode_foreign_key
-        )
+    Returns:
+        The compiled check, with its sample statement.
 
-    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
-        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+    Raises:
+        RuleEvaluationError: If the when/then columns or when_equals are missing.
 
-    if expression == "FRESHNESS":
-        return _compile_freshness(run_id, rule, rule_index, table, dialect)
-
-    if expression == "ROW_COUNT":
-        return _compile_row_count(run_id, rule, rule_index, table, dialect)
-
-    if expression == "SCHEMA_MATCH":
-        return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
-
-    if expression == "DATE_GAP":
-        return _compile_date_gap(run_id, rule, rule_index, table, dialect)
-
+    Example:
+        check = _compile_conditional_not_null("run-1", rule, 0, table, dialect, qt)
+    """
     when_column = _require_columns(rule, "when_column", table)
     then_column = _require_columns(rule, "then_column", table)
     if "when_equals" not in rule.params:
@@ -1225,10 +1257,245 @@ def _compile_table_check(
     )
 
 
+def _compile_table_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    expression: str,
+    discovered: Sequence[DiscoveredTable],
+) -> _CompiledCheck:
+    """Compile a check that is about a table rather than a column.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        expression: The already-normalised expression keyword.
+        discovered: The run's discovered tables, so ``SCHEMA_MATCH`` can
+            resolve its reference without a query.
+
+    Returns:
+        The compiled check, with ``column_name`` set to None.
+
+    Raises:
+        RuleEvaluationError: If the rule's parameters do not describe a
+            runnable check.
+
+    Example:
+        check = _compile_table_check(
+            run_id, rule, 0, table, dialect, "UNIQUE_TOGETHER", discovered
+        )
+    """
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+
+    # The table-level aggregates do not compute the table's row count, so a
+    # percent threshold has no denominator here. Count thresholds need no
+    # denominator and are fine.
+    if (
+        rule.thresholds is not None
+        and expression in _TABLE_LEVEL_COUNT_EXPRESSIONS
+        and (
+            rule.thresholds.warn_percent_at is not None
+            or rule.thresholds.fail_percent_at is not None
+        )
+    ):
+        raise RuleEvaluationError(
+            f"{expression} does not compute the table's row count, so a percent "
+            "threshold has no denominator here. Use count bounds (warn_at/fail_at), "
+            "or a column-level expression (NOT NULL, UNIQUE, RANGE, REGEX, "
+            "REFERENCE), whose aggregates include the row count."
+        )
+
+    if expression == "UNIQUE_TOGETHER":
+        return _compile_unique_together(run_id, rule, rule_index, table, dialect, qualified_table)
+
+    if expression == "FOREIGN_KEY":
+        return _compile_foreign_key(run_id, rule, rule_index, table, dialect, qualified_table)
+
+    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
+        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+
+    if expression == "FRESHNESS":
+        return _compile_freshness(run_id, rule, rule_index, table, dialect)
+
+    if expression == "ROW_COUNT":
+        return _compile_row_count(run_id, rule, rule_index, table, dialect)
+
+    if expression == "SCHEMA_MATCH":
+        return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
+
+    if expression == "DATE_GAP":
+        return _compile_date_gap(run_id, rule, rule_index, table, dialect)
+
+    return _compile_conditional_not_null(run_id, rule, rule_index, table, dialect, qualified_table)
+
+
 #: The aggregate functions ``AGGREGATE_MATCH`` reconciles, a closed set for
 #: the same reason the expressions are one: a rule file is trusted input,
 #: and "trusted" still does not mean "arbitrary SQL".
 _RECONCILIATION_AGGREGATES = ("SUM", "AVG", "MIN", "MAX", "COUNT")
+
+
+def _reconciliation_measure(
+    rule: RuleConfig, table: DiscoveredTable, dialect: Dialect, expression: str
+) -> tuple[str | None, str, str, str]:
+    """Determine the measure a reconciliation compares, and its label.
+
+    Split out of :func:`_compile_reconciliation` so the measure discipline —
+    ROW_COUNT_MATCH measures ``COUNT(*)``; AGGREGATE_MATCH validates its
+    column, its aggregate against the closed set, and the dialect's support
+    for that aggregate over the column's type — lives in one place (S3776).
+
+    Args:
+        rule: The rule to compile.
+        table: The target table.
+        dialect: Resolved dialect.
+        expression: ``ROW_COUNT_MATCH`` or ``AGGREGATE_MATCH``.
+
+    Returns:
+        The reconciled column (None for ROW_COUNT_MATCH), the aggregate, the
+        SQL measure, and the human label.
+
+    Raises:
+        RuleEvaluationError: If the params do not describe a runnable measure.
+
+    Example:
+        column, aggregate, measure, label = _reconciliation_measure(
+            rule, table, dialect, "AGGREGATE_MATCH"
+        )
+    """
+    if expression == "ROW_COUNT_MATCH":
+        return None, "", _COUNT_STAR_SQL, _COUNT_STAR_SQL
+    columns = _require_columns(rule, "column", table)
+    if len(columns) != 1:
+        raise RuleEvaluationError(
+            f"AGGREGATE_MATCH takes exactly one column in params.column, got {len(columns)}."
+        )
+    column = columns[0]
+    raw_aggregate = rule.params.get("aggregate")
+    aggregate = raw_aggregate.strip().upper() if isinstance(raw_aggregate, str) else ""
+    if aggregate not in _RECONCILIATION_AGGREGATES:
+        allowed = ", ".join(_RECONCILIATION_AGGREGATES)
+        raise RuleEvaluationError(
+            f"AGGREGATE_MATCH requires params.aggregate from the closed set ({allowed}), "
+            f"got {raw_aggregate!r}."
+        )
+    data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
+    if aggregate in ("SUM", "AVG") and not dialect.supports_mean(data_type):
+        raise RuleEvaluationError(
+            f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
+            "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
+            "this type supports."
+        )
+    if aggregate in ("MIN", "MAX") and not dialect.supports_min_max(data_type):
+        raise RuleEvaluationError(
+            f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
+            "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
+            "this type supports."
+        )
+    return (
+        column,
+        aggregate,
+        f"{aggregate}({dialect.quote_identifier(column)})",
+        f"{aggregate}({column})",
+    )
+
+
+def _reconciliation_decode(
+    values: Sequence[Any],
+    run_id: str,
+    rule: RuleConfig,
+    table: DiscoveredTable,
+    column: str | None,
+    aggregate: str,
+    expression: str,
+    measure_label: str,
+    reference_name: str,
+    tolerance: float | None,
+    tolerance_percent: float | None,
+) -> list[DQIssue]:
+    """Turn one reconciliation row into issues: the two sides' values, compared.
+
+    Split out of :func:`_compile_reconciliation` so the decode lives in one
+    place and the compiler reads as the compile it is (S3776). The NULL
+    agreements, the one-sided NULL, the tolerance comparison, and the evidence
+    fields are the settled NEW-P semantics, unchanged.
+
+    Args:
+        values: The primary and reference aggregate values, in order.
+        run_id: The current run.
+        rule: The rule being compiled.
+        table: The target table.
+        column: The reconciled column, or None for ROW_COUNT_MATCH.
+        aggregate: The aggregate, or "" for ROW_COUNT_MATCH.
+        expression: The expression keyword, for the message.
+        measure_label: The human label of the measure.
+        reference_name: The reference table's name, for the message.
+        tolerance: The absolute tolerance, or None.
+        tolerance_percent: The percent tolerance, or None.
+
+    Returns:
+        The issues: empty when the two sides agree within tolerance.
+
+    Example:
+        issues = _reconciliation_decode(values, "run-1", rule, table, None, "",
+                                        "ROW_COUNT_MATCH", "COUNT(*)", "ref", 0.0, None)
+    """
+    primary, reference = values[0], values[1]
+    evidence: dict[str, Any] = {
+        "primary_table": table.table_name,
+        "reference_table": reference_name,
+        "primary_value": _json_safe_evidence_value(primary),
+        "reference_value": _json_safe_evidence_value(reference),
+        "tolerance": tolerance,
+        "tolerance_percent": tolerance_percent,
+    }
+    if column is not None:
+        evidence["column"] = column
+        evidence["aggregate"] = aggregate
+    if primary is None and reference is None:
+        # Both sides agree there is no value: SUM over an all-NULL
+        # column on both tables. Agreeing on nothing is agreement.
+        return []
+    if primary is None or reference is None:
+        present = reference if primary is None else primary
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"{expression}: {measure_label} on '{table.table_name}' is NULL "
+                    f"but on reference '{reference_name}' it is {present} — one side "
+                    "has no value to compare."
+                ),
+                evidence=evidence | {"difference": None},
+            )
+        ]
+    difference = abs(primary - reference)
+    if _within_tolerance(difference, reference, tolerance, tolerance_percent):
+        return []
+    return [
+        _issue(
+            run_id,
+            rule,
+            table,
+            column,
+            message=(
+                f"{expression}: {measure_label} on '{table.table_name}' is "
+                f"{_json_safe_evidence_value(primary)} but "
+                f"{_json_safe_evidence_value(reference)} on reference "
+                f"'{reference_name}' (difference "
+                f"{_json_safe_evidence_value(difference)})."
+            ),
+            evidence=evidence | {"difference": _json_safe_evidence_value(difference)},
+        )
+    ]
 
 
 def _compile_reconciliation(
@@ -1289,41 +1556,9 @@ def _compile_reconciliation(
     )
     qualified_primary = dialect.qualified_identifier(table.schema_name, table.table_name)
 
-    column: str | None = None
-    aggregate = ""
-    if expression == "ROW_COUNT_MATCH":
-        measure = "COUNT(*)"
-        measure_label = "COUNT(*)"
-    else:
-        columns = _require_columns(rule, "column", table)
-        if len(columns) != 1:
-            raise RuleEvaluationError(
-                f"AGGREGATE_MATCH takes exactly one column in params.column, got {len(columns)}."
-            )
-        column = columns[0]
-        raw_aggregate = rule.params.get("aggregate")
-        aggregate = raw_aggregate.strip().upper() if isinstance(raw_aggregate, str) else ""
-        if aggregate not in _RECONCILIATION_AGGREGATES:
-            allowed = ", ".join(_RECONCILIATION_AGGREGATES)
-            raise RuleEvaluationError(
-                f"AGGREGATE_MATCH requires params.aggregate from the closed set ({allowed}), "
-                f"got {raw_aggregate!r}."
-            )
-        data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
-        if aggregate in ("SUM", "AVG") and not dialect.supports_mean(data_type):
-            raise RuleEvaluationError(
-                f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
-                "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
-                "this type supports."
-            )
-        if aggregate in ("MIN", "MAX") and not dialect.supports_min_max(data_type):
-            raise RuleEvaluationError(
-                f"{aggregate} over '{column}' is not meaningful on {data_type} in this "
-                "dialect; the closed set is SUM, AVG, MIN, MAX, COUNT — pick the one "
-                "this type supports."
-            )
-        measure = f"{aggregate}({dialect.quote_identifier(column)})"
-        measure_label = f"{aggregate}({column})"
+    column, aggregate, measure, measure_label = _reconciliation_measure(
+        rule, table, dialect, expression
+    )
 
     tolerance = _reconciliation_tolerance(rule, "tolerance")
     tolerance_percent = _reconciliation_tolerance(rule, "tolerance_percent")
@@ -1335,57 +1570,19 @@ def _compile_reconciliation(
     expressions = ("dqt_primary.dqt_value", "dqt_reference.dqt_value")
 
     def decode_reconciliation(values: Sequence[Any]) -> list[DQIssue]:
-        primary, reference = values[0], values[1]
-        evidence: dict[str, Any] = {
-            "primary_table": table.table_name,
-            "reference_table": reference_name,
-            "primary_value": _json_safe_evidence_value(primary),
-            "reference_value": _json_safe_evidence_value(reference),
-            "tolerance": tolerance,
-            "tolerance_percent": tolerance_percent,
-        }
-        if column is not None:
-            evidence["column"] = column
-            evidence["aggregate"] = aggregate
-        if primary is None and reference is None:
-            # Both sides agree there is no value: SUM over an all-NULL
-            # column on both tables. Agreeing on nothing is agreement.
-            return []
-        if primary is None or reference is None:
-            present = reference if primary is None else primary
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"{expression}: {measure_label} on '{table.table_name}' is NULL "
-                        f"but on reference '{reference_name}' it is {present} — one side "
-                        "has no value to compare."
-                    ),
-                    evidence=evidence | {"difference": None},
-                )
-            ]
-        difference = abs(primary - reference)
-        if _within_tolerance(difference, reference, tolerance, tolerance_percent):
-            return []
-        return [
-            _issue(
-                run_id,
-                rule,
-                table,
-                column,
-                message=(
-                    f"{expression}: {measure_label} on '{table.table_name}' is "
-                    f"{_json_safe_evidence_value(primary)} but "
-                    f"{_json_safe_evidence_value(reference)} on reference "
-                    f"'{reference_name}' (difference "
-                    f"{_json_safe_evidence_value(difference)})."
-                ),
-                evidence=evidence | {"difference": _json_safe_evidence_value(difference)},
-            )
-        ]
+        return _reconciliation_decode(
+            values,
+            run_id,
+            rule,
+            table,
+            column,
+            aggregate,
+            expression,
+            measure_label,
+            reference_name,
+            tolerance,
+            tolerance_percent,
+        )
 
     return _CompiledCheck(
         rule_index, table, column, from_clause, expressions, (), decode_reconciliation
@@ -1597,6 +1794,43 @@ def _compile_freshness(
     )
 
 
+def _validate_row_count_range(minimum: Any, maximum: Any) -> None:
+    """Validate a ROW_COUNT rule's min/max bounds, or raise naming the problem.
+
+    Split out of :func:`_compile_row_count` so the compile function stays a
+    compile function and the bound discipline — an integer >= 0 or absent, at
+    least one bound, an empty range refused — lives in one place (S3776).
+
+    Args:
+        minimum: The rule's ``params.min``, or None.
+        maximum: The rule's ``params.max``, or None.
+
+    Raises:
+        RuleEvaluationError: If neither bound is given (a range rule that
+            checks nothing is a false clean bill), a bound is not an integer
+            >= 0, or the range is empty.
+
+    Example:
+        _validate_row_count_range(0, 100)
+    """
+    for name, value in (("min", minimum), ("max", maximum)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise RuleEvaluationError(
+                f"ROW_COUNT params.{name} must be an integer >= 0 (or absent), got {value!r}."
+            )
+    if minimum is None and maximum is None:
+        raise RuleEvaluationError(
+            "ROW_COUNT requires params.min and/or params.max: a range rule with "
+            "neither bound checks nothing, and checks nothing is a false clean bill."
+        )
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise RuleEvaluationError(
+            f"ROW_COUNT min ({minimum}) is above max ({maximum}); the range is empty."
+        )
+
+
 def _compile_row_count(
     run_id: str,
     rule: RuleConfig,
@@ -1630,22 +1864,7 @@ def _compile_row_count(
     """
     minimum = rule.params.get("min")
     maximum = rule.params.get("max")
-    for name, value in (("min", minimum), ("max", maximum)):
-        if value is not None and (
-            isinstance(value, bool) or not isinstance(value, int) or value < 0
-        ):
-            raise RuleEvaluationError(
-                f"ROW_COUNT params.{name} must be an integer >= 0 (or absent), got {value!r}."
-            )
-    if minimum is None and maximum is None:
-        raise RuleEvaluationError(
-            "ROW_COUNT requires params.min and/or params.max: a range rule with "
-            "neither bound checks nothing, and checks nothing is a false clean bill."
-        )
-    if minimum is not None and maximum is not None and minimum > maximum:
-        raise RuleEvaluationError(
-            f"ROW_COUNT min ({minimum}) is above max ({maximum}); the range is empty."
-        )
+    _validate_row_count_range(minimum, maximum)
 
     qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
 
@@ -1670,7 +1889,7 @@ def _compile_row_count(
         ]
 
     return _CompiledCheck(
-        rule_index, table, None, qualified_table, ("COUNT(*)",), (), decode_row_count
+        rule_index, table, None, qualified_table, (_COUNT_STAR_SQL,), (), decode_row_count
     )
 
 
@@ -1965,6 +2184,200 @@ def _date_gap_walk(
     return business, excluded
 
 
+def _parse_date_gap_exclusions(rule: RuleConfig) -> tuple[bool, set[date]]:
+    """Read and validate DATE_GAP's exclusion params.
+
+    Split out of :func:`_compile_date_gap` so the param discipline lives in
+    one place and the compiler reads as the check it is (S3776).
+    ``exclude_weekends`` must be a boolean; ``exclude_dates`` must be a
+    bounded list of strict ISO-8601 days, ASCII digits — a Persian-digit
+    date is refused by name, not misread.
+
+    Args:
+        rule: The rule to compile.
+
+    Returns:
+        The exclude-weekends flag and the parsed holiday set.
+
+    Raises:
+        RuleEvaluationError: If either param is malformed.
+
+    Example:
+        weekends, holidays = _parse_date_gap_exclusions(rule)
+    """
+    raw_weekends = rule.params.get("exclude_weekends", False)
+    if not isinstance(raw_weekends, bool):
+        raise RuleEvaluationError(
+            f"DATE_GAP params.exclude_weekends must be a boolean (got {raw_weekends!r})."
+        )
+
+    exclude_dates: set[date] = set()
+    raw_dates = rule.params.get("exclude_dates")
+    if raw_dates is not None:
+        if not isinstance(raw_dates, list | tuple) or len(raw_dates) > _DATE_GAP_MAX_EXCLUDE_DATES:
+            raise RuleEvaluationError(
+                f"DATE_GAP params.exclude_dates must be a list of at most "
+                f"{_DATE_GAP_MAX_EXCLUDE_DATES} ISO-8601 dates (got {raw_dates!r})."
+            )
+        for item in raw_dates:
+            holiday = _parse_iso_day(item)
+            if holiday is None:
+                raise RuleEvaluationError(
+                    f"DATE_GAP params.exclude_dates: {item!r} is not an ISO-8601 "
+                    "date (YYYY-MM-DD, ASCII digits, Gregorian calendar)."
+                )
+            exclude_dates.add(holiday)
+    return raw_weekends, exclude_dates
+
+
+def _date_gap_verdict(
+    rows: Sequence[Any],
+    run_id: str,
+    rule: RuleConfig,
+    table: DiscoveredTable,
+    column: str,
+    exclude_weekends: bool,
+    exclude_dates: set[date],
+) -> list[DQIssue]:
+    """Compute the DATE_GAP issues from the fetched distinct days.
+
+    Split out of :func:`_compile_date_gap` so the compiler reads as the check
+    it is and the day-walk verdict lives in one place (S3776). The guards
+    (empty, over-cap, non-date, span-cap) and the missing-day computation are
+    the settled parity-1.3b semantics, unchanged.
+
+    Args:
+        rows: The distinct non-NULL day values, as fetched.
+        run_id: The current run.
+        rule: The rule being compiled.
+        table: The target table.
+        column: The target column.
+        exclude_weekends: Drop Saturday and Sunday from the business-day count.
+        exclude_dates: Named holidays to drop.
+
+    Returns:
+        The issues: empty when coverage is complete, one per guard or the
+        missing-day finding.
+
+    Example:
+        issues = _date_gap_verdict(rows, "run-1", rule, table, "day", True, set())
+    """
+    if not rows:
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"DATE_GAP: '{table.table_name}.{column}' has no date values "
+                    "(empty table or all NULL) -- coverage cannot be judged."
+                ),
+                evidence={"column": column},
+            )
+        ]
+    if len(rows) > _DATE_GAP_MAX_SPAN_DAYS:
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"DATE_GAP: '{table.table_name}.{column}' holds more distinct "
+                    f"dates than the bounded-walk cap of "
+                    f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
+                    "grinding an unbounded span."
+                ),
+                evidence={"column": column},
+                severity="error",
+            )
+        ]
+    parsed: list[date] = []
+    for row in rows:
+        day = _parse_date_gap_value(row[0])
+        if day is None:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column,
+                    message=(
+                        f"DATE_GAP: '{table.table_name}.{column}' holds "
+                        f"{row[0]!r}, which is not a date on this dialect; "
+                        "coverage cannot be judged."
+                    ),
+                    evidence={"column": column},
+                    severity="error",
+                )
+            ]
+        parsed.append(day)
+    first, last = min(parsed), max(parsed)
+    span_days = (last - first).days + 1
+    if span_days > _DATE_GAP_MAX_SPAN_DAYS:
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column,
+                message=(
+                    f"DATE_GAP: '{table.table_name}.{column}' spans "
+                    f"{span_days} days ({first.isoformat()} .. "
+                    f"{last.isoformat()}), beyond the bounded-walk cap of "
+                    f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
+                    "walking an unbounded span."
+                ),
+                evidence={"column": column, "span_days": span_days},
+                severity="error",
+            )
+        ]
+    present = set(parsed)
+    business, excluded = _date_gap_walk(first, last, exclude_weekends, exclude_dates)
+    missing = [entry for entry in business if entry not in present]
+    if not missing:
+        return []
+    preview = [entry.isoformat() for entry in missing[:_DATE_GAP_PREVIEW_LIMIT]]
+    shown = ", ".join(preview)
+    if len(missing) > len(preview):
+        shown += f", +{len(missing) - len(preview)} more"
+    issue = _issue(
+        run_id,
+        rule,
+        table,
+        column,
+        message=(
+            f"DATE_GAP: {len(missing)} business day(s) missing from "
+            f"'{table.table_name}.{column}' coverage between "
+            f"{first.isoformat()} and {last.isoformat()} (span {span_days} days, "
+            f"{len(present)} present, {excluded} excluded). Earliest missing: "
+            f"{shown}."
+        ),
+        evidence={
+            "column": column,
+            "span_start": first.isoformat(),
+            "span_end": last.isoformat(),
+            "span_days": span_days,
+            "present_days": len(present),
+            "excluded_days": excluded,
+            "missing_business_days": len(missing),
+            "missing_preview": preview,
+        },
+    )
+    return _apply_thresholds(
+        [issue],
+        count=len(missing),
+        # The denominator is the business days in the span: the one
+        # table-level count expression that has one, so percent bounds
+        # were never refused for this expression. Zero business days
+        # means zero missing days, which returned before this call.
+        total_rows=len(business),
+        thresholds=rule.thresholds,
+        base_severity=rule.severity,
+    )
+
+
 def _compile_date_gap(
     run_id: str,
     rule: RuleConfig,
@@ -2016,28 +2429,7 @@ def _compile_date_gap(
         )
     column = columns[0]
 
-    raw_weekends = rule.params.get("exclude_weekends", False)
-    if not isinstance(raw_weekends, bool):
-        raise RuleEvaluationError(
-            f"DATE_GAP params.exclude_weekends must be a boolean (got {raw_weekends!r})."
-        )
-
-    exclude_dates: set[date] = set()
-    raw_dates = rule.params.get("exclude_dates")
-    if raw_dates is not None:
-        if not isinstance(raw_dates, list | tuple) or len(raw_dates) > _DATE_GAP_MAX_EXCLUDE_DATES:
-            raise RuleEvaluationError(
-                f"DATE_GAP params.exclude_dates must be a list of at most "
-                f"{_DATE_GAP_MAX_EXCLUDE_DATES} ISO-8601 dates (got {raw_dates!r})."
-            )
-        for item in raw_dates:
-            holiday = _parse_iso_day(item)
-            if holiday is None:
-                raise RuleEvaluationError(
-                    f"DATE_GAP params.exclude_dates: {item!r} is not an ISO-8601 "
-                    "date (YYYY-MM-DD, ASCII digits, Gregorian calendar)."
-                )
-            exclude_dates.add(holiday)
+    raw_weekends, exclude_dates = _parse_date_gap_exclusions(rule)
 
     data_type = next((c.data_type for c in table.columns if c.column_name == column), "")
     if not dialect.supports_date_gap(data_type):
@@ -2059,120 +2451,7 @@ def _compile_date_gap(
     )
 
     def verdict(rows: Sequence[Any]) -> list[DQIssue]:
-        if not rows:
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"DATE_GAP: '{table.table_name}.{column}' has no date values "
-                        "(empty table or all NULL) -- coverage cannot be judged."
-                    ),
-                    evidence={"column": column},
-                )
-            ]
-        if len(rows) > _DATE_GAP_MAX_SPAN_DAYS:
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"DATE_GAP: '{table.table_name}.{column}' holds more distinct "
-                        f"dates than the bounded-walk cap of "
-                        f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
-                        "grinding an unbounded span."
-                    ),
-                    evidence={"column": column},
-                    severity="error",
-                )
-            ]
-        parsed: list[date] = []
-        for row in rows:
-            day = _parse_date_gap_value(row[0])
-            if day is None:
-                return [
-                    _issue(
-                        run_id,
-                        rule,
-                        table,
-                        column,
-                        message=(
-                            f"DATE_GAP: '{table.table_name}.{column}' holds "
-                            f"{row[0]!r}, which is not a date on this dialect; "
-                            "coverage cannot be judged."
-                        ),
-                        evidence={"column": column},
-                        severity="error",
-                    )
-                ]
-            parsed.append(day)
-        first, last = min(parsed), max(parsed)
-        span_days = (last - first).days + 1
-        if span_days > _DATE_GAP_MAX_SPAN_DAYS:
-            return [
-                _issue(
-                    run_id,
-                    rule,
-                    table,
-                    column,
-                    message=(
-                        f"DATE_GAP: '{table.table_name}.{column}' spans "
-                        f"{span_days} days ({first.isoformat()} .. "
-                        f"{last.isoformat()}), beyond the bounded-walk cap of "
-                        f"{_DATE_GAP_MAX_SPAN_DAYS} days -- refusing rather than "
-                        "walking an unbounded span."
-                    ),
-                    evidence={"column": column, "span_days": span_days},
-                    severity="error",
-                )
-            ]
-        present = set(parsed)
-        business, excluded = _date_gap_walk(first, last, raw_weekends, exclude_dates)
-        missing = [entry for entry in business if entry not in present]
-        if not missing:
-            return []
-        preview = [entry.isoformat() for entry in missing[:_DATE_GAP_PREVIEW_LIMIT]]
-        shown = ", ".join(preview)
-        if len(missing) > len(preview):
-            shown += f", +{len(missing) - len(preview)} more"
-        issue = _issue(
-            run_id,
-            rule,
-            table,
-            column,
-            message=(
-                f"DATE_GAP: {len(missing)} business day(s) missing from "
-                f"'{table.table_name}.{column}' coverage between "
-                f"{first.isoformat()} and {last.isoformat()} (span {span_days} days, "
-                f"{len(present)} present, {excluded} excluded). Earliest missing: "
-                f"{shown}."
-            ),
-            evidence={
-                "column": column,
-                "span_start": first.isoformat(),
-                "span_end": last.isoformat(),
-                "span_days": span_days,
-                "present_days": len(present),
-                "excluded_days": excluded,
-                "missing_business_days": len(missing),
-                "missing_preview": preview,
-            },
-        )
-        return _apply_thresholds(
-            [issue],
-            count=len(missing),
-            # The denominator is the business days in the span: the one
-            # table-level count expression that has one, so percent bounds
-            # were never refused for this expression. Zero business days
-            # means zero missing days, which returned before this call.
-            total_rows=len(business),
-            thresholds=rule.thresholds,
-            base_severity=rule.severity,
-        )
+        return _date_gap_verdict(rows, run_id, rule, table, column, raw_weekends, exclude_dates)
 
     return _CompiledCheck(
         rule_index,
@@ -2381,6 +2660,562 @@ def _fragment_conditional_not_null(
     )
 
 
+def _filter_derived_table(
+    rule: RuleConfig,
+    expression: str,
+    qualified_table: str,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> tuple[str, tuple[Any, ...]]:
+    """Build the filtered derived table a row filter runs the aggregates in.
+
+    Split out of :func:`_compile_check` so the filter discipline — refuse a
+    filter on an expression whose shape cannot carry one, before the
+    table-level dispatch misroutes it — lives in one place (S3776).
+
+    Args:
+        rule: The rule to compile.
+        expression: The normalised expression keyword.
+        qualified_table: The pre-qualified target table.
+        table: The target table.
+        dialect: Resolved dialect.
+
+    Returns:
+        The effective FROM (the derived table, or the plain table when there
+        is no filter) and the filter's binds.
+
+    Raises:
+        RuleEvaluationError: If the expression does not take a filter in v1.
+
+    Example:
+        effective, binds = _filter_derived_table(rule, "NOT NULL", qt, table, dialect)
+    """
+    if rule.filter is None:
+        return qualified_table, ()
+    if expression not in _FILTERABLE_EXPRESSIONS:
+        raise RuleEvaluationError(
+            f"{expression} does not take a filter in v1: the filter runs a "
+            "rule's aggregates inside a filtered derived table, and this "
+            "expression's shape does not carry one (the table-level shapes "
+            "need per-fragment integration; REFERENCE compares through "
+            "qualified references a derived table does not carry). Supported "
+            "with a filter in v1: NOT NULL, UNIQUE, RANGE, REGEX."
+        )
+    predicate, filter_binds = _filter_predicate(rule.filter, table, dialect)
+    alias = dialect.quote_identifier("dqt_filtered")
+    return f"(SELECT * FROM {qualified_table} WHERE {predicate}) AS {alias}", filter_binds
+
+
+def _validate_sample_request(rule: RuleConfig, expression: str) -> None:
+    """Validate params.sample_rows before the dispatch, by name.
+
+    Split out of :func:`_compile_check` (S3776). ``sample_rows`` must be a
+    boolean when given, and only the expressions whose violating rows are a
+    single portable WHERE clause carry one; a table-level expression asking
+    for samples is refused by name rather than misrouted.
+
+    Args:
+        rule: The rule to compile.
+        expression: The normalised expression keyword.
+
+    Raises:
+        RuleEvaluationError: If ``sample_rows`` is not a boolean, or the
+            expression does not support samples.
+
+    Example:
+        _validate_sample_request(rule, "NOT NULL")
+    """
+    wants_samples = rule.params.get("sample_rows")
+    if wants_samples is None:
+        return
+    if not isinstance(wants_samples, bool):
+        raise RuleEvaluationError(
+            "params.sample_rows must be a boolean when given: the rule file "
+            f"says true or it says nothing (got {wants_samples!r})."
+        )
+    if wants_samples and expression not in _SAMPLEABLE_EXPRESSIONS:
+        raise RuleEvaluationError(
+            f"{expression} does not support params.sample_rows: its verdict "
+            "is about a table, not about rows, so there is no failing-row "
+            "set to sample. Supported: NOT NULL, RANGE, "
+            "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX."
+        )
+
+
+def _compile_not_null_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a NOT NULL check: count the column's NULL values.
+
+    Split out of :func:`_compile_check` so each column-level expression's
+    compile lives in one place (S3776). The fragment, the sample, and the
+    decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the condition's.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_not_null_check("run-1", rule, 0, table, "email", dialect, qc, et, ())
+    """
+    expressions, binds = _fragment_not_null(quoted_column)
+    # The sample's placeholder order mirrors the statement's: the derived
+    # table's filter binds come from the FROM clause, ahead of the condition's.
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, f"{quoted_column} IS NULL", filter_binds
+    )
+
+    def decode_not_null(values: Sequence[Any]) -> list[DQIssue]:
+        total, null_count = int(values[0]), int(values[1])
+        if null_count == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{null_count} NULL value(s) out of {total} total rows."
+            ),
+            evidence={"null_count": null_count, "total_rows": total},
+        )
+        return _apply_thresholds(
+            [issue],
+            count=null_count,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_not_null,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_unique_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a UNIQUE check: count the duplicate group's "extra" rows.
+
+    Split out of :func:`_compile_check` (S3776). The sample keeps every member
+    of a duplicate group whose rank is > 1, so the sampled rows match the
+    count; NULLs are excluded because the aggregate's COUNT(col) never saw
+    them. The fragment, window, sample, and decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_unique_check("run-1", rule, 0, table, "email", dialect, qc, et, ())
+    """
+    expressions, binds, used_approximation = _fragment_unique(
+        quoted_column,
+        dialect,
+        approximate=bool(rule.params.get("approximate", False)),
+    )
+
+    # The sample extraction (parity 1.6c). The count is the number of "extra"
+    # rows — COUNT(col) - COUNT(DISTINCT col). The window numbers each group's
+    # members and the outer read keeps rank > 1, so the sampled rows match the
+    # count in size. NULLs are excluded because the aggregate never saw them.
+    projected = [dialect.quote_identifier(c.column_name) for c in table.columns]
+    rank = dialect.quote_identifier("dqt_dup_rank")
+    window_alias = dialect.quote_identifier("dqt_duplicates")
+    ranked = (
+        f"(SELECT {', '.join(projected)}, "
+        f"ROW_NUMBER() OVER (PARTITION BY {quoted_column} "
+        f"ORDER BY {quoted_column}) AS {rank} "
+        f"FROM {effective_table} WHERE {quoted_column} IS NOT NULL) "
+        f"AS {window_alias}"
+    )
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        ranked,
+        f"{window_alias}.{rank} > 1",
+        filter_binds,
+        columns=projected,
+    )
+
+    def decode_unique(values: Sequence[Any]) -> list[DQIssue]:
+        total, duplicate_extra = int(values[0]), int(values[1] or 0)
+        if duplicate_extra == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{duplicate_extra} extra duplicate value(s) "
+                "(violates uniqueness)."
+            ),
+            evidence={
+                "duplicate_extra_rows": duplicate_extra,
+                "total_rows": total,
+                # Present whether or not the caller asked, so a reader never
+                # has to guess which kind of number this is.
+                "approximate": used_approximation,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=duplicate_extra,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_unique,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_range_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a RANGE check: count the values outside [min, max].
+
+    Split out of :func:`_compile_check` (S3776). The bounds are bound
+    parameters; the fragment, sample, and decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the range's.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_range_check("run-1", rule, 0, table, "age", dialect, qc, et, ())
+    """
+    min_val = rule.params.get("min")
+    max_val = rule.params.get("max")
+    expressions, binds = _fragment_range(quoted_column, dialect, min_val, max_val)
+    range_condition, range_binds = _range_condition(quoted_column, dialect, min_val, max_val)
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, range_condition, filter_binds + range_binds
+    )
+
+    def decode_range(values: Sequence[Any]) -> list[DQIssue]:
+        total, out_of_range = int(values[0]), int(values[1] or 0)
+        if out_of_range == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{out_of_range} value(s) outside range "
+                f"[{min_val}, {max_val}] out of {total} total rows."
+            ),
+            evidence={
+                "out_of_range_count": out_of_range,
+                "total_rows": total,
+                "min": min_val,
+                "max": max_val,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=out_of_range,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_range,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_regex_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+    connection_config: ConnectionConfig | None,
+) -> _CompiledCheck:
+    """Compile a REGEX check: count the values not matching the pattern.
+
+    Split out of :func:`_compile_check` (S3776). The dialect's own match
+    predicate is asked twice with the same inputs — the aggregate's CASE wraps
+    it, the sample's WHERE is it — so the two cannot drift. The fragment,
+    sample, and decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the pattern's.
+        connection_config: The DSN for capability-probing dialects.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Raises:
+        RuleEvaluationError: If ``params.pattern`` is missing or empty.
+
+    Example:
+        check = _compile_regex_check("run-1", rule, 0, table, "email", dialect, qc, et, (), cfg)
+    """
+    pattern = rule.params.get("pattern")
+    if not pattern:
+        raise RuleEvaluationError("regex rule requires params.pattern.")
+    expressions, binds = _fragment_regex(quoted_column, dialect, str(pattern), connection_config)
+    # The sample extraction (parity 1.6c): the dialect's own match predicate,
+    # asked of the dialect twice with the same inputs. The placeholder order
+    # mirrors the statement: the filtered derived table's binds come from the
+    # FROM clause, ahead of the predicate's.
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        effective_table,
+        dialect.regex_not_matching_predicate(quoted_column, str(pattern), connection_config),
+        filter_binds + (str(pattern),),
+    )
+
+    def decode_regex(values: Sequence[Any]) -> list[DQIssue]:
+        total, non_matching = int(values[0]), int(values[1] or 0)
+        if non_matching == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{non_matching} value(s) not matching pattern "
+                f"'{pattern}' out of {total} total rows."
+            ),
+            evidence={
+                "non_matching_count": non_matching,
+                "total_rows": total,
+                "pattern": pattern,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=non_matching,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_regex,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_reference_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a REFERENCE check: count the values absent from a reference set.
+
+    Split out of :func:`_compile_check` (S3776). The fragment is the rule
+    engine's own ``unmatched_count_fragment``, so the moved set is the counted
+    set by construction. A joined check pays its own scan (the join changes
+    which rows the other aggregates would see). The fragment, sample, and
+    decode are unchanged.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
+
+    Returns:
+        The compiled check, with its sample and the join's FROM.
+
+    Example:
+        check = _compile_reference_check("run-1", rule, 0, table, "city", dialect, qt)
+    """
+    reference = reference_set_from_params(rule.params)
+    normalized = bool(rule.params.get("normalize_persian", False))
+    fragment = unmatched_count_fragment(
+        dialect,
+        table.schema_name,
+        table.table_name,
+        column_name,
+        reference,
+        normalize_persian=normalized,
+    )
+
+    def decode_reference(values: Sequence[Any]) -> list[DQIssue]:
+        checked_rows, unmatched = int(values[0]), int(values[1] or 0)
+        if unmatched == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{unmatched} value(s) absent from its reference set, "
+                f"out of {checked_rows} non-NULL value(s) checked."
+            ),
+            evidence={
+                "unmatched_count": unmatched,
+                "checked_rows": checked_rows,
+                # Present whether or not folding was asked for, so a reader
+                # never has to guess whether two spellings of one word were
+                # treated as one value.
+                "normalized": normalized,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            # REFERENCE's denominator is the non-NULL checked count, not the
+            # table's rows: NULLs are not checked, so they are not in the
+            # population a percent of means.
+            count=unmatched,
+            total_rows=checked_rows,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    # The sample extraction (parity 1.6c): the fragment carries the violation
+    # condition it was built with, so the sampled rows and the counted rows
+    # cannot drift apart. The projection is explicit because a table reference's
+    # join carries the reference value column, and ``*`` would smuggle it in.
+    sample_columns = [dialect.quote_identifier(c.column_name) for c in table.columns]
+    sample_statement, sample_binds = _maybe_sample(
+        rule,
+        dialect,
+        f"{qualified_table}{fragment.join_clause or ''}",
+        fragment.violation_condition,
+        fragment.binds,
+        columns=sample_columns,
+    )
+
+    # A joined check cannot share a query: the join changes which rows the
+    # other aggregates would see. It pays its own scan, and says so.
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        f"{qualified_table}{fragment.join_clause or ''}",
+        fragment.expressions,
+        fragment.binds,
+        decode_reference,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+    )
+
+
 def _compile_check(
     run_id: str,
     rule: RuleConfig,
@@ -2437,43 +3272,14 @@ def _compile_check(
     # A row filter runs the rule's aggregates inside a filtered derived
     # table. The refusal is checked before the table-level dispatch, so a
     # table-level expression with a filter is refused by name rather than
-    # misrouted; the derived-table construction below serves the four
-    # column-level branches, which quote columns bare and run unchanged
-    # inside it.
-    effective_table = qualified_table
-    filter_binds: tuple[Any, ...] = ()
-    if rule.filter is not None:
-        if expression not in _FILTERABLE_EXPRESSIONS:
-            raise RuleEvaluationError(
-                f"{expression} does not take a filter in v1: the filter runs a "
-                "rule's aggregates inside a filtered derived table, and this "
-                "expression's shape does not carry one (the table-level shapes "
-                "need per-fragment integration; REFERENCE compares through "
-                "qualified references a derived table does not carry). Supported "
-                "with a filter in v1: NOT NULL, UNIQUE, RANGE, REGEX."
-            )
-        predicate, filter_binds = _filter_predicate(rule.filter, table, dialect)
-        alias = dialect.quote_identifier("dqt_filtered")
-        effective_table = f"(SELECT * FROM {qualified_table} WHERE {predicate}) AS {alias}"
+    # misrouted; the derived-table construction serves the column-level
+    # branches, which quote columns bare and run unchanged inside it.
+    effective_table, filter_binds = _filter_derived_table(
+        rule, expression, qualified_table, table, dialect
+    )
 
-    # params.sample_rows is a boolean, and only the expressions whose
-    # violating rows are a single portable WHERE clause carry one. Both are
-    # checked here, before the dispatch, so a table-level expression asking
-    # for samples is refused by name rather than misrouted.
-    wants_samples = rule.params.get("sample_rows")
-    if wants_samples is not None:
-        if not isinstance(wants_samples, bool):
-            raise RuleEvaluationError(
-                "params.sample_rows must be a boolean when given: the rule file "
-                f"says true or it says nothing (got {wants_samples!r})."
-            )
-        if wants_samples and expression not in _SAMPLEABLE_EXPRESSIONS:
-            raise RuleEvaluationError(
-                f"{expression} does not support params.sample_rows: its verdict "
-                "is about a table, not about rows, so there is no failing-row "
-                "set to sample. Supported: NOT NULL, RANGE, "
-                "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX."
-            )
+    # params.sample_rows is checked before the dispatch, by name.
+    _validate_sample_request(rule, expression)
 
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
@@ -2494,319 +3300,62 @@ def _compile_check(
 
     quoted_column = dialect.quote_identifier(column_name)
 
-    if expression == "NOT NULL":
-        expressions, binds = _fragment_not_null(quoted_column)
-        # The sample's placeholder order mirrors the statement's: the
-        # derived table's filter binds come from the FROM clause, ahead of
-        # the condition's own binds.
-        sample_statement, sample_binds = _maybe_sample(
-            rule, dialect, effective_table, f"{quoted_column} IS NULL", filter_binds
-        )
-
-        def decode_not_null(values: Sequence[Any]) -> list[DQIssue]:
-            total, null_count = int(values[0]), int(values[1])
-            if null_count == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{null_count} NULL value(s) out of {total} total rows."
-                ),
-                evidence={"null_count": null_count, "total_rows": total},
-            )
-            return _apply_thresholds(
-                [issue],
-                count=null_count,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
+    if expression == _NOT_NULL_EXPRESSION:
+        return _compile_not_null_check(
+            run_id,
+            rule,
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_not_null,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
         )
 
     if expression == "UNIQUE":
-        expressions, binds, used_approximation = _fragment_unique(
-            quoted_column,
-            dialect,
-            approximate=bool(rule.params.get("approximate", False)),
-        )
-
-        # The sample extraction (parity 1.6c). The count is the number of
-        # "extra" rows — COUNT(col) - COUNT(DISTINCT col), every duplicate
-        # group contributing its members minus one. The window below numbers
-        # each group's members and the outer read keeps rank > 1, so the
-        # sampled rows match the count in size: one arbitrary member of each
-        # group stays behind, and which one is not promised — no ordering is
-        # claimed anywhere in the sample contract. NULLs are excluded here
-        # because the aggregate's COUNT(col) never saw them either. With
-        # ``approximate`` the count is an estimate; the sample is always
-        # real rows — the evidence carries ``approximate`` for the count's
-        # kind.
-        projected = [dialect.quote_identifier(c.column_name) for c in table.columns]
-        rank = dialect.quote_identifier("dqt_dup_rank")
-        window_alias = dialect.quote_identifier("dqt_duplicates")
-        ranked = (
-            f"(SELECT {', '.join(projected)}, "
-            f"ROW_NUMBER() OVER (PARTITION BY {quoted_column} "
-            f"ORDER BY {quoted_column}) AS {rank} "
-            f"FROM {effective_table} WHERE {quoted_column} IS NOT NULL) "
-            f"AS {window_alias}"
-        )
-        sample_statement, sample_binds = _maybe_sample(
+        return _compile_unique_check(
+            run_id,
             rule,
-            dialect,
-            ranked,
-            f"{window_alias}.{rank} > 1",
-            filter_binds,
-            columns=projected,
-        )
-
-        def decode_unique(values: Sequence[Any]) -> list[DQIssue]:
-            total, duplicate_extra = int(values[0]), int(values[1] or 0)
-            if duplicate_extra == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{duplicate_extra} extra duplicate value(s) "
-                    "(violates uniqueness)."
-                ),
-                evidence={
-                    "duplicate_extra_rows": duplicate_extra,
-                    "total_rows": total,
-                    # Present whether or not the caller asked, so a reader
-                    # never has to guess which kind of number this is.
-                    "approximate": used_approximation,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=duplicate_extra,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_unique,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
         )
 
     if expression == "RANGE":
-        min_val = rule.params.get("min")
-        max_val = rule.params.get("max")
-        expressions, binds = _fragment_range(quoted_column, dialect, min_val, max_val)
-        range_condition, range_binds = _range_condition(quoted_column, dialect, min_val, max_val)
-        sample_statement, sample_binds = _maybe_sample(
-            rule, dialect, effective_table, range_condition, filter_binds + range_binds
-        )
-
-        def decode_range(values: Sequence[Any]) -> list[DQIssue]:
-            total, out_of_range = int(values[0]), int(values[1] or 0)
-            if out_of_range == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{out_of_range} value(s) outside range "
-                    f"[{min_val}, {max_val}] out of {total} total rows."
-                ),
-                evidence={
-                    "out_of_range_count": out_of_range,
-                    "total_rows": total,
-                    "min": min_val,
-                    "max": max_val,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=out_of_range,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
+        return _compile_range_check(
+            run_id,
+            rule,
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_range,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
         )
 
     if expression == "REGEX":
-        pattern = rule.params.get("pattern")
-        if not pattern:
-            raise RuleEvaluationError("regex rule requires params.pattern.")
-        expressions, binds = _fragment_regex(
-            quoted_column, dialect, str(pattern), connection_config
-        )
-        # The sample extraction (parity 1.6c): the dialect's own match
-        # predicate, asked of the dialect twice with the same inputs — the
-        # aggregate's CASE wraps it, the sample's WHERE is it. Same pure
-        # function, same arguments, so the two cannot drift; whether a NULL
-        # reaches the operator stays the dialect's business on both sides.
-        # The placeholder order mirrors the statement: the filtered derived
-        # table's binds come from the FROM clause, ahead of the predicate's.
-        sample_statement, sample_binds = _maybe_sample(
+        return _compile_regex_check(
+            run_id,
             rule,
-            dialect,
-            effective_table,
-            dialect.regex_not_matching_predicate(quoted_column, str(pattern), connection_config),
-            filter_binds + (str(pattern),),
-        )
-
-        def decode_regex(values: Sequence[Any]) -> list[DQIssue]:
-            total, non_matching = int(values[0]), int(values[1] or 0)
-            if non_matching == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{non_matching} value(s) not matching pattern "
-                    f"'{pattern}' out of {total} total rows."
-                ),
-                evidence={
-                    "non_matching_count": non_matching,
-                    "total_rows": total,
-                    "pattern": pattern,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                count=non_matching,
-                total_rows=total,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        return _CompiledCheck(
             rule_index,
             table,
             column_name,
+            dialect,
+            quoted_column,
             effective_table,
-            expressions,
-            binds,
-            decode_regex,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
-            filter_binds=filter_binds,
+            filter_binds,
+            connection_config,
         )
 
     if expression == "REFERENCE":
-        reference = reference_set_from_params(rule.params)
-        normalized = bool(rule.params.get("normalize_persian", False))
-        fragment = unmatched_count_fragment(
-            dialect,
-            table.schema_name,
-            table.table_name,
-            column_name,
-            reference,
-            normalize_persian=normalized,
-        )
-
-        def decode_reference(values: Sequence[Any]) -> list[DQIssue]:
-            checked_rows, unmatched = int(values[0]), int(values[1] or 0)
-            if unmatched == 0:
-                return []
-            issue = _issue(
-                run_id,
-                rule,
-                table,
-                column_name,
-                message=(
-                    f"Column '{column_name}' in '{table.table_name}' has "
-                    f"{unmatched} value(s) absent from its reference set, "
-                    f"out of {checked_rows} non-NULL value(s) checked."
-                ),
-                evidence={
-                    "unmatched_count": unmatched,
-                    "checked_rows": checked_rows,
-                    # Present whether or not folding was asked for, so a
-                    # reader never has to guess whether two spellings of
-                    # one word were treated as one value.
-                    "normalized": normalized,
-                },
-            )
-            return _apply_thresholds(
-                [issue],
-                # REFERENCE's denominator is the non-NULL checked count, not
-                # the table's rows: NULLs are not checked, so they are not in
-                # the population a percent of means.
-                count=unmatched,
-                total_rows=checked_rows,
-                thresholds=rule.thresholds,
-                base_severity=rule.severity,
-            )
-
-        # The sample extraction (parity 1.6c): the fragment carries the
-        # violation condition it was built with, so the sampled rows and the
-        # counted rows cannot drift apart — the 1.6b lesson applied to the
-        # joined shape. The projection is explicit because a table
-        # reference's join carries the reference value column, and ``*``
-        # would smuggle it into the evidence as if it were data.
-        sample_columns = [dialect.quote_identifier(c.column_name) for c in table.columns]
-        sample_statement, sample_binds = _maybe_sample(
-            rule,
-            dialect,
-            f"{qualified_table}{fragment.join_clause or ''}",
-            fragment.violation_condition,
-            fragment.binds,
-            columns=sample_columns,
-        )
-
-        # A joined check cannot share a query: the join changes which rows the
-        # other aggregates would see. It pays its own scan, and says so.
-        return _CompiledCheck(
-            rule_index,
-            table,
-            column_name,
-            f"{qualified_table}{fragment.join_clause or ''}",
-            fragment.expressions,
-            fragment.binds,
-            decode_reference,
-            sample_statement=sample_statement,
-            sample_binds=sample_binds,
+        return _compile_reference_check(
+            run_id, rule, rule_index, table, column_name, dialect, qualified_table
         )
 
     def decode_unknown(_: Sequence[Any]) -> list[DQIssue]:
@@ -2973,6 +3522,105 @@ def _run_alone(
 # ---------------------------------------------------------------------------
 
 
+def _rule_targets(
+    rule: RuleConfig, table_level: bool, discovered_tables: list[DiscoveredTable]
+) -> Iterator[tuple[DiscoveredTable, str | None]]:
+    """Yield every (table, column) target a rule applies to, in order.
+
+    A table-scoped rule has one target per table (``None`` column), whatever
+    the column count; a column-scoped rule has one per column. Split out of
+    :func:`apply_rules` so the compile loop is one loop, not three nested
+    ones (S3776).
+
+    Args:
+        rule: The rule to compile.
+        table_level: Whether the rule is table-scoped.
+        discovered_tables: The run's discovered tables.
+
+    Yields:
+        Each (table, column_name) pair the rule applies to.
+
+    Example:
+        for table, column in _rule_targets(rule, False, tables):
+            ...
+    """
+    for table in discovered_tables:
+        columns: list[str | None] = (
+            [None] if table_level else [c.column_name for c in table.columns]
+        )
+        for column_name in columns:
+            yield table, column_name
+
+
+def _compile_all_checks(
+    run_id: str,
+    rules: list[RuleConfig],
+    discovered_tables: list[DiscoveredTable],
+    dialect: Dialect,
+    connection_config: ConnectionConfig,
+) -> tuple[list[_CompiledCheck], dict[int, list[DQIssue]], list[int], list[int]]:
+    """Compile every rule's matching targets into shareable checks.
+
+    Split out of :func:`apply_rules` so the compile phase — compile first,
+    connect second, because a misconfigured rule is a configuration mistake
+    that costs no database work — lives in one place, and the runner reads as
+    compile, run, summarize (S3776).
+
+    Args:
+        run_id: Pipeline run identifier.
+        rules: The validated rules, in file order.
+        discovered_tables: The run's discovered tables.
+        dialect: Resolved dialect.
+        connection_config: The DSN passed to capability-probing dialects.
+
+    Returns:
+        The compiled checks, the per-rule issue lists, the per-rule checked
+        counts, and the per-rule compile-error counts.
+
+    Example:
+        compiled, by_rule, checked, errored = _compile_all_checks(
+            "run-1", rules, tables, dialect, config
+        )
+    """
+    compiled: list[_CompiledCheck] = []
+    issues_by_rule: dict[int, list[DQIssue]] = {index: [] for index in range(len(rules))}
+    targets_checked = [0] * len(rules)
+    targets_error = [0] * len(rules)
+
+    for rule_index, rule in enumerate(rules):
+        if not rule.enabled:
+            # The summary still names this rule, with zero targets: a disabled
+            # rule is a decision the rule file recorded, and the run report
+            # showing it did nothing is where that decision stays visible.
+            # Silence would repeat NEW-Q.
+            continue
+        table_level = rule.expression.strip().upper() in TABLE_LEVEL_EXPRESSIONS
+        for table, column_name in _rule_targets(rule, table_level, discovered_tables):
+            if not _matches_scope(table, column_name, rule):
+                continue
+            targets_checked[rule_index] += 1
+            try:
+                compiled.append(
+                    _compile_check(
+                        run_id,
+                        rule,
+                        rule_index,
+                        table,
+                        column_name,
+                        dialect,
+                        discovered_tables,
+                        connection_config,
+                    )
+                )
+            except Exception as error:  # noqa: BLE001
+                issues_by_rule[rule_index].append(
+                    _evaluation_error_issue(run_id, rule, table, column_name, error)
+                )
+                targets_error[rule_index] += 1
+
+    return compiled, issues_by_rule, targets_checked, targets_error
+
+
 def apply_rules(
     run_id: str,
     connection_config: ConnectionConfig | None = None,
@@ -3022,51 +3670,9 @@ def apply_rules(
         return [], []
 
     dialect = get_dialect_for(connection_config)
-    compiled: list[_CompiledCheck] = []
-    issues_by_rule: dict[int, list[DQIssue]] = {index: [] for index in range(len(rules))}
-    targets_checked = [0] * len(rules)
-    targets_error = [0] * len(rules)
-
-    # Compile first, connect second. A rule whose parameters cannot describe a
-    # check is a configuration mistake, and finding it costs no database work.
-    for rule_index, rule in enumerate(rules):
-        if not rule.enabled:
-            # The summary below still names this rule, with zero targets: a
-            # disabled rule is a decision the rule file recorded, and the run
-            # report showing it did nothing is where that decision stays
-            # visible. Silence would repeat NEW-Q.
-            continue
-        table_level = rule.expression.strip().upper() in TABLE_LEVEL_EXPRESSIONS
-        for table in discovered_tables:
-            # A table-scoped rule has one target per table, whatever the
-            # column count. Compiling it per column would evaluate the same
-            # check once for every column and report the table as failing
-            # once per column with it.
-            targets: list[str | None] = (
-                [None] if table_level else [c.column_name for c in table.columns]
-            )
-            for column_name in targets:
-                if not _matches_scope(table, column_name, rule):
-                    continue
-                targets_checked[rule_index] += 1
-                try:
-                    compiled.append(
-                        _compile_check(
-                            run_id,
-                            rule,
-                            rule_index,
-                            table,
-                            column_name,
-                            dialect,
-                            discovered_tables,
-                            connection_config,
-                        )
-                    )
-                except Exception as error:  # noqa: BLE001
-                    issues_by_rule[rule_index].append(
-                        _evaluation_error_issue(run_id, rule, table, column_name, error)
-                    )
-                    targets_error[rule_index] += 1
+    compiled, issues_by_rule, targets_checked, targets_error = _compile_all_checks(
+        run_id, rules, discovered_tables, dialect, connection_config
+    )
 
     # Checks reading the same table reference share one scan. That is the
     # whole point: `AGENTS.md` "Performance rules" asks for a table to be read once, not

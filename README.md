@@ -6,7 +6,7 @@
 
 ## Status: stable
 
-Version `1.16.0`. The `1.x` line means the public API will not break without
+Version `1.17.0`. The `1.x` line means the public API will not break without
 a major version. Four surfaces are frozen and each is held by a test: the
 export list, the CLI's flags and exit codes, the config file's keys and
 defaults, and the six JSON endpoints. The HTML screens are deliberately
@@ -124,8 +124,12 @@ computed with SQL, against the live database, without extracting the data.
   library is heavy and a lean install is worth more.
 - **Read-only HTTP API and dashboard** — an optional FastAPI surface over the
   stored results, with server-rendered screens: overview, run, **columns**
-  (every statistic profiling computed), issues, and rules with a pass-rate
-  trend. The run screen leads with what got worse since the previous run.
+  (every statistic profiling computed), issues, rules with a pass-rate
+  trend, score **trends**, the connection **fleet** view, and a
+  self-refreshing **wallboard**. `/health/ready` publishes a compact JSON
+  health report — run-store readability, pipeline freshness, score floor —
+  for external uptime monitors. The run screen leads with what got worse
+  since the previous run.
 
 Supported databases: **SQLite**, **PostgreSQL** and **SQL Server**, all three
 exercised against a live server in CI. MySQL is not supported.
@@ -170,6 +174,7 @@ Requires Python 3.11 or newer.
 
 ```bash
 dqt profile --dsn "sqlite:///path/to/database.db"   # profile, rules, report
+dqt fleet   --config fleet.yaml                     # many databases, concurrently, one store
 dqt check   --dsn "..." --rules rules.yaml          # rules only, for CI
 dqt serve   --store dqt_runs.db                     # the read-only dashboard
 dqt suggest-rules --dsn "..." --output rules.json   # candidate rules to review

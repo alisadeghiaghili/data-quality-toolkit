@@ -184,8 +184,9 @@ class TestFromYamlConfig:
 
         import pytest
 
+        path = Path(tmp_path) / "not-there.yaml"
         with pytest.raises(FileNotFoundError):
-            from_yaml_config(Path(tmp_path) / "not-there.yaml")  # type: ignore[arg-type]
+            from_yaml_config(path)  # type: ignore[arg-type]
 
     def test_an_invalid_config_raises_with_the_file_in_the_message(
         self,

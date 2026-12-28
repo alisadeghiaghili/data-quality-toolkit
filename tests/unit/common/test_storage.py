@@ -8,6 +8,8 @@ isolated, and leave no files on disk.
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -18,6 +20,7 @@ import pytest
 from dqt.common.models import (
     DQIssue,
     DQMetric,
+    ExcludedTable,
     PipelineResult,
     RuleRunResult,
 )
@@ -128,6 +131,29 @@ class TestSaveRun:
         assert i["evidence"] == {"count": 42}
         assert i["rule_name"] == "email_format_check"
 
+    def test_saves_excluded_tables(self, store: RunStore) -> None:
+        """save_run persists the excluded tables; load_excluded_tables reads them back."""
+        result = PipelineResult(
+            run_id="run-001",
+            connection_id="pg-test",
+            started_at=datetime(2026, 7, 3, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 3, 10, 5, 0, tzinfo=UTC),
+            status="success",
+            excluded_tables=[
+                ExcludedTable(
+                    schema_name="main",
+                    table_name="tmp_log",
+                    reason="table 'tmp_log' matches exclude_tables",
+                ),
+            ],
+        )
+        store.save_run(result)
+        excluded = store.load_excluded_tables("run-001")
+        assert len(excluded) == 1
+        assert excluded[0]["schema_name"] == "main"
+        assert excluded[0]["table_name"] == "tmp_log"
+        assert excluded[0]["reason"] == "table 'tmp_log' matches exclude_tables"
+
     def test_idempotent_on_duplicate_run_id(
         self, store: RunStore, simple_result: PipelineResult
     ) -> None:
@@ -231,6 +257,467 @@ class TestSaveRun:
 # ---------------------------------------------------------------------------
 
 
+class TestFleetSummary:
+    """The fleet view's data: one aggregated-health row per connection."""
+
+    @staticmethod
+    def _result(
+        run_id: str, connection_id: str, day: int, status: str = "success"
+    ) -> PipelineResult:
+        """Build a minimal run result for fleet-aggregation tests."""
+        return PipelineResult(
+            run_id=run_id,
+            connection_id=connection_id,
+            started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+            status=status,
+        )
+
+    def test_load_fleet_summary_aggregates_per_connection(self, store: RunStore) -> None:
+        """One row per connection: counts + the latest run's status."""
+        store.save_run(self._result("run-a1", "conn-a", 1))
+        store.save_run(self._result("run-a2", "conn-a", 2))
+        store.save_run(self._result("run-b1", "conn-b", 1, status="failed"))
+
+        summary = store.load_fleet_summary()
+
+        assert len(summary) == 2
+        by_conn = {row["connection_id"]: row for row in summary}
+        assert by_conn["conn-a"]["run_count"] == 2
+        assert by_conn["conn-a"]["failed_count"] == 0
+        assert by_conn["conn-a"]["latest_run_id"] == "run-a2"
+        assert by_conn["conn-a"]["latest_status"] == "success"
+        assert by_conn["conn-b"]["run_count"] == 1
+        assert by_conn["conn-b"]["failed_count"] == 1
+        assert by_conn["conn-b"]["latest_run_id"] == "run-b1"
+        assert by_conn["conn-b"]["latest_status"] == "failed"
+
+    def test_load_fleet_summary_is_empty_for_an_empty_store(self, store: RunStore) -> None:
+        """No runs means no connections: an empty list, not an error."""
+        assert store.load_fleet_summary() == []
+
+    def test_load_fleet_summary_carries_the_latest_score(self, store: RunStore) -> None:
+        """The fleet's score column: the newest run's mean run-level rollup."""
+        result = self._result("run-a1", "conn-a", 1)
+        result.metrics = [
+            DQMetric(
+                run_id="run-a1",
+                dimension="completeness",
+                score=0.8,
+                metadata={"scope": "run", "rolled_up_from": 2},
+            ),
+            DQMetric(
+                run_id="run-a1",
+                dimension="validity",
+                score=0.9,
+                metadata={"scope": "run", "rolled_up_from": 2},
+            ),
+        ]
+        store.save_run(result)
+
+        summary = store.load_fleet_summary()
+
+        assert summary[0]["latest_score"] == pytest.approx(0.85)
+
+    def test_latest_score_is_none_without_run_level_rollups(self, store: RunStore) -> None:
+        """A run that rolled nothing up has no score to show -- None, not 0."""
+        store.save_run(self._result("run-a1", "conn-a", 1))
+
+        summary = store.load_fleet_summary()
+
+        assert summary[0]["latest_score"] is None
+
+
+class TestDimensionScoreHistory:
+    """The sparkline data: run-level rollups for the newest runs."""
+
+    @staticmethod
+    def _run_with_rollups(run_id: str, day: int, scores: dict[str, float]) -> PipelineResult:
+        """A run whose metrics are run-scope rollups, as the pipeline stores them."""
+        return PipelineResult(
+            run_id=run_id,
+            connection_id="conn-a",
+            started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+            status="success",
+            metrics=[
+                DQMetric(
+                    run_id=run_id,
+                    dimension=dimension,
+                    score=score,
+                    metadata={"scope": "run", "rolled_up_from": 3},
+                )
+                for dimension, score in scores.items()
+            ],
+        )
+
+    def test_history_returns_oldest_first(self, store: RunStore) -> None:
+        store.save_run(self._run_with_rollups("run-1", 1, {"completeness": 0.5}))
+        store.save_run(self._run_with_rollups("run-2", 2, {"completeness": 0.9}))
+
+        rows = store.load_dimension_score_history()
+
+        assert [row["score"] for row in rows] == [0.5, 0.9]
+        assert {row["dimension"] for row in rows} == {"completeness"}
+        assert str(rows[0]["started_at"]).startswith("2026-07-01")
+
+    def test_limit_picks_the_newest_runs(self, store: RunStore) -> None:
+        for day in (1, 2, 3):
+            store.save_run(self._run_with_rollups(f"run-{day}", day, {"validity": 0.5}))
+
+        rows = store.load_dimension_score_history(limit=2)
+
+        assert len(rows) == 2
+        assert str(rows[0]["started_at"]).startswith("2026-07-02")
+
+    def test_an_empty_store_has_no_history(self, store: RunStore) -> None:
+        assert store.load_dimension_score_history() == []
+
+    def test_column_level_scores_are_not_history(self, store: RunStore) -> None:
+        """Only run-scope rollups feed the sparkline; a column score would
+        make the line mean one column, not the run."""
+        store.save_run(
+            PipelineResult(
+                run_id="run-1",
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id="run-1",
+                        dimension="completeness",
+                        score=0.5,
+                        schema_name="main",
+                        table_name="t",
+                        column_name="c",
+                        metadata={},
+                    )
+                ],
+            )
+        )
+
+        assert store.load_dimension_score_history() == []
+
+
+class TestSearchEntities:
+    """The search page's data: tables, rules and runs whose names match.
+
+    Seeded through the real save path (a run with metrics, issues and rule
+    results), so the search reads exactly what a pipeline run leaves behind.
+    """
+
+    @staticmethod
+    def _seed_run(store: RunStore, run_id: str, day: int) -> None:
+        """A run that profiled ``main.customers`` and flagged its email."""
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        score=0.9,
+                        schema_name="main",
+                        table_name="customers",
+                        column_name="email",
+                        metadata={},
+                    ),
+                ],
+                issues=[
+                    DQIssue(
+                        issue_id=f"{run_id}:customers:email",
+                        run_id=run_id,
+                        dimension="completeness",
+                        severity="error",
+                        message="null email",
+                        schema_name="main",
+                        table_name="customers",
+                        column_name="email",
+                    ),
+                ],
+                rules_run=[
+                    RuleRunResult(
+                        run_id=run_id,
+                        rule_name="not_null_email",
+                        targets_checked=10,
+                        targets_failed=1,
+                        targets_error=0,
+                    ),
+                ],
+            )
+        )
+
+    def test_a_table_matching_from_metrics_is_found_once(self, store: RunStore) -> None:
+        """Metrics and issues both reference customers; DISTINCT folds the
+        two sources into one result row."""
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("custom")
+
+        assert results["tables"] == [{"schema_name": "main", "table_name": "customers"}]
+
+    def test_a_rule_name_matches(self, store: RunStore) -> None:
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("not_null")
+
+        assert results["rules"] == [{"rule_name": "not_null_email"}]
+        assert results["tables"] == []
+
+    def test_a_run_id_matches(self, store: RunStore) -> None:
+        self._seed_run(store, "run-77", 1)
+
+        results = store.search_entities("run-77")
+
+        assert [row["run_id"] for row in results["runs"]] == ["run-77"]
+        assert results["runs"][0]["status"] == "success"
+
+    def test_like_metacharacters_are_matched_literally(self, store: RunStore) -> None:
+        """A user typing ``%`` means the percent sign, not a wildcard: the
+        pattern is escaped, so search behaves like search, not like SQL."""
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("%")
+
+        assert results == {"tables": [], "rules": [], "runs": []}
+
+    def test_no_match_is_empty_everywhere(self, store: RunStore) -> None:
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("zzz-nothing")
+
+        assert results == {"tables": [], "rules": [], "runs": []}
+
+    def test_an_empty_store_finds_nothing(self, store: RunStore) -> None:
+        assert store.search_entities("anything") == {
+            "tables": [],
+            "rules": [],
+            "runs": [],
+        }
+
+
+class TestTableHistory:
+    """The dossier's backbone: the runs that profiled one table."""
+
+    @staticmethod
+    def _profile_run(
+        store: RunStore, run_id: str, day: int, table: str, schema: str = "main"
+    ) -> None:
+        """A run whose only metric is one column of one table."""
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        score=0.9,
+                        schema_name=schema,
+                        table_name=table,
+                        column_name="email",
+                        metadata={},
+                    ),
+                ],
+            )
+        )
+
+    def test_history_lists_the_runs_that_profiled_it(self, store: RunStore) -> None:
+        self._profile_run(store, "run-1", 1, "customers")
+        self._profile_run(store, "run-2", 2, "orders")
+        self._profile_run(store, "run-3", 3, "customers")
+
+        history = store.load_table_history("customers")
+
+        # Newest first; the orders run is not in the list.
+        assert [row["run_id"] for row in history] == ["run-3", "run-1"]
+
+    def test_schema_narrows_the_history(self, store: RunStore) -> None:
+        """Two schemas may hold the same table name; they are different
+        tables and the dossier must not mix them."""
+        self._profile_run(store, "run-main", 1, "customers", schema="main")
+        self._profile_run(store, "run-arch", 2, "customers", schema="archive")
+
+        history = store.load_table_history("customers", schema_name="archive")
+
+        assert [row["run_id"] for row in history] == ["run-arch"]
+
+    def test_a_table_never_profiled_has_no_history(self, store: RunStore) -> None:
+        assert store.load_table_history("ghosts") == []
+
+    def test_limit_caps_the_window(self, store: RunStore) -> None:
+        for day in (1, 2, 3):
+            self._profile_run(store, f"run-{day}", day, "customers")
+
+        history = store.load_table_history("customers", limit=2)
+
+        assert [row["run_id"] for row in history] == ["run-3", "run-2"]
+
+
+class TestIssueGroups:
+    """The aggregated view's feed: GROUP BY folds issues in the database."""
+
+    @staticmethod
+    def _run_with_issues(store: RunStore) -> None:
+        """One run, three issues: two errors on orders.email, one warning on orders.phone."""
+        store.save_run(
+            PipelineResult(
+                run_id="run-1",
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                issues=[
+                    DQIssue(
+                        issue_id="i1",
+                        run_id="run-1",
+                        dimension="completeness",
+                        severity="error",
+                        message="null email",
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="email",
+                    ),
+                    DQIssue(
+                        issue_id="i2",
+                        run_id="run-1",
+                        dimension="completeness",
+                        severity="error",
+                        message="also null",
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="email",
+                    ),
+                    DQIssue(
+                        issue_id="i3",
+                        run_id="run-1",
+                        dimension="validity",
+                        severity="warning",
+                        message="bad phone",
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="phone",
+                    ),
+                ],
+            )
+        )
+
+    def test_groups_fold_by_scope_and_severity(self, store: RunStore) -> None:
+        self._run_with_issues(store)
+
+        groups = store.load_issue_groups("run-1")
+
+        assert len(groups) == 2
+        by_dim = {str(group["dimension"]): group for group in groups}
+        assert by_dim["completeness"]["issue_count"] == 2
+        assert by_dim["validity"]["issue_count"] == 1
+
+    def test_the_sample_message_is_deterministic(self, store: RunStore) -> None:
+        """MIN(message) picks the lexicographically first -- an example, not
+        a claim about which issue matters most."""
+        self._run_with_issues(store)
+
+        groups = store.load_issue_groups("run-1")
+
+        by_dim = {str(group["dimension"]): group for group in groups}
+        assert by_dim["completeness"]["sample_message"] == "also null"
+
+    def test_an_empty_run_has_no_groups(self, store: RunStore) -> None:
+        store.save_run(
+            PipelineResult(
+                run_id="run-1",
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+                status="success",
+            )
+        )
+
+        assert store.load_issue_groups("run-1") == []
+
+
+class TestConcurrentWriters:
+    """The fleet runs several pipelines against one store at the same time.
+
+    SQLite serialises writers; the question is whether a queued writer waits
+    or dies. The default five-second busy handler is shorter than a realistic
+    busy moment, so the store asks for thirty -- and these two tests pin that
+    a waiter survives a lock longer than the default, and that simultaneous
+    writers all land.
+    """
+
+    @staticmethod
+    def _result(run_id: str) -> PipelineResult:
+        return PipelineResult(
+            run_id=run_id,
+            connection_id="conn-a",
+            started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+            status="success",
+        )
+
+    def test_a_writer_waits_out_a_locked_store_instead_of_failing(self, tmp_path: Path) -> None:
+        """An open transaction holds the write lock; a concurrent fleet run's
+        writer queues behind it instead of raising "database is locked"."""
+        database = tmp_path / "locked.db"
+        blocker = RunStore(db_path=database)
+        blocker.init_schema()
+        holder = sqlite3.connect(database)
+        holder.execute("BEGIN")
+        holder.execute(
+            "INSERT INTO runs (run_id, connection_id, started_at, ended_at,"
+            " status, dqt_version) VALUES (?, ?, ?, ?, ?, ?)",
+            ("run-held", "conn-a", "2026-01-01", "2026-01-01", "success", "x"),
+        )  # uncommitted: holds the write lock
+
+        failures: list[Exception] = []
+
+        def save() -> None:
+            try:
+                RunStore(db_path=database).save_run(self._result("run-waiter"))
+            except Exception as exc:  # captured to assert on, not swallowed
+                failures.append(exc)
+
+        thread = threading.Thread(target=save)
+        thread.start()
+        time.sleep(6.0)  # longer than the default five-second busy handler
+        holder.commit()
+        thread.join(timeout=15)
+        holder.close()
+
+        assert failures == []
+        loaded = {row["run_id"] for row in RunStore(db_path=database).load_runs(limit=10)}
+        assert loaded == {"run-held", "run-waiter"}
+
+    def test_simultaneous_writers_all_land(self, tmp_path: Path) -> None:
+        """Four threads, released together by a barrier: every run lands."""
+        database = tmp_path / "simultaneous.db"
+        RunStore(db_path=database).init_schema()
+        count = 4
+        barrier = threading.Barrier(count)
+
+        def save(run_id: str) -> None:
+            barrier.wait()
+            RunStore(db_path=database).save_run(self._result(run_id))
+
+        threads = [threading.Thread(target=save, args=(f"run-{i}",)) for i in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        loaded = {row["run_id"] for row in RunStore(db_path=database).load_runs(limit=10)}
+        assert loaded == {f"run-{i}" for i in range(count)}
+
+
 class TestSaveRunIsStrictAboutConstraints:
     """NEW-Y: a save the schema refuses raises — it never silently drops rows.
 
@@ -277,8 +764,9 @@ class TestSaveRunIsStrictAboutConstraints:
         self, store: RunStore, simple_result: PipelineResult
     ) -> None:
         """The row the CHECK refuses must surface, not disappear."""
+        result = self._result_with_bad_issue(simple_result)
         with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
-            store.save_run(self._result_with_bad_issue(simple_result))
+            store.save_run(result)
 
     def test_a_refused_save_persists_nothing(
         self, store: RunStore, simple_result: PipelineResult
@@ -290,8 +778,9 @@ class TestSaveRunIsStrictAboutConstraints:
         holding a run with no issues, when the run had issues, is the silent
         corruption NEW-Y exists to end.
         """
+        result = self._result_with_bad_issue(simple_result)
         with pytest.raises(sqlite3.IntegrityError):
-            store.save_run(self._result_with_bad_issue(simple_result))
+            store.save_run(result)
 
         assert store.load_runs() == []
         assert store.load_issues("run-001") == []
