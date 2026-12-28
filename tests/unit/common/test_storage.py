@@ -560,6 +560,88 @@ class TestTableHistory:
         assert [row["run_id"] for row in history] == ["run-3", "run-2"]
 
 
+class TestIssueGroups:
+    """The aggregated view's feed: GROUP BY folds issues in the database."""
+
+    @staticmethod
+    def _run_with_issues(store: RunStore) -> None:
+        """One run, three issues: two errors on orders.email, one warning on orders.phone."""
+        store.save_run(
+            PipelineResult(
+                run_id="run-1",
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                issues=[
+                    DQIssue(
+                        issue_id="i1",
+                        run_id="run-1",
+                        dimension="completeness",
+                        severity="error",
+                        message="null email",
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="email",
+                    ),
+                    DQIssue(
+                        issue_id="i2",
+                        run_id="run-1",
+                        dimension="completeness",
+                        severity="error",
+                        message="also null",
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="email",
+                    ),
+                    DQIssue(
+                        issue_id="i3",
+                        run_id="run-1",
+                        dimension="validity",
+                        severity="warning",
+                        message="bad phone",
+                        schema_name="main",
+                        table_name="orders",
+                        column_name="phone",
+                    ),
+                ],
+            )
+        )
+
+    def test_groups_fold_by_scope_and_severity(self, store: RunStore) -> None:
+        self._run_with_issues(store)
+
+        groups = store.load_issue_groups("run-1")
+
+        assert len(groups) == 2
+        by_dim = {str(group["dimension"]): group for group in groups}
+        assert by_dim["completeness"]["issue_count"] == 2
+        assert by_dim["validity"]["issue_count"] == 1
+
+    def test_the_sample_message_is_deterministic(self, store: RunStore) -> None:
+        """MIN(message) picks the lexicographically first -- an example, not
+        a claim about which issue matters most."""
+        self._run_with_issues(store)
+
+        groups = store.load_issue_groups("run-1")
+
+        by_dim = {str(group["dimension"]): group for group in groups}
+        assert by_dim["completeness"]["sample_message"] == "also null"
+
+    def test_an_empty_run_has_no_groups(self, store: RunStore) -> None:
+        store.save_run(
+            PipelineResult(
+                run_id="run-1",
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+                status="success",
+            )
+        )
+
+        assert store.load_issue_groups("run-1") == []
+
+
 class TestSaveRunIsStrictAboutConstraints:
     """NEW-Y: a save the schema refuses raises — it never silently drops rows.
 

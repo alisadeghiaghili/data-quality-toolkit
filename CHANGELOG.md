@@ -120,6 +120,25 @@ Dates are the merge dates on `main`.
   became "JavaScript is not required": the two trusted scripts are stripped
   and asserted known, and any other script or inline handler still fails
   the suite.
+- **Global search, table dossier, grouped issues, run comparison — the
+  DBA's questions, answered in pages.** `/ui/search?q=` finds tables
+  (union of metric and issue references), rules and runs by name, with
+  LIKE metacharacters escaped so a query is a substring, not SQL;
+  `/ui/tables/{name}` is the dossier — the runs that profiled a table,
+  the newest run's column statistics for it, and that run's issues, with
+  an unknown table answered honestly instead of 404'd. The issues list
+  gains a grouped lens (`/issues/grouped`): one row per problem shape
+  with counts and a sample message, folded in the database by GROUP BY,
+  worst severity first — the dozen, not the four thousand.
+  `/ui/compare?a=&b=` puts two runs side by side: dimension deltas
+  coloured by direction (biggest movers first; a dimension one run never
+  measured is n/a, never an invented zero) and the new/resolved/changed
+  issue-group diffs, keyed by problem shape because issue ids carry their
+  run. Every screen carries the search form; the run explorer's table
+  names link to their dossiers. A source-parsing test now fails on any
+  glossary key defined twice — a duplicated key is silently overwritten
+  by Python's dict semantics, and a test comparing `translate()` with
+  `translate()` cannot see it.
 
 ### Docs
 

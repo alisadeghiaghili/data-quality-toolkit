@@ -24,6 +24,7 @@ Example::
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -378,6 +379,167 @@ def get_table_dossier(
         "latest_run_id": latest_run_id,
         "columns": columns,
         "issues": issues,
+    }
+
+
+#: Severity order for the aggregated view: what hurts most leads. An
+#: unknown severity sorts after every known one, never before.
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "error": 1,
+    "warning": 2,
+    "info": 3,
+}
+
+
+def get_issue_groups(store_path: str | Path, run_id: str) -> list[dict[str, Any]]:
+    """Return the run's issues grouped by scope and severity, worst first.
+
+    The aggregated view's feed: the store folds by (schema, table, column,
+    dimension, severity) in one GROUP BY; this orders the groups by what
+    hurts most -- severity rank, then count descending -- which is the
+    order a DBA triages in.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        run_id: The run whose issues to group.
+
+    Returns:
+        Group rows (``schema_name``, ``table_name``, ``column_name``,
+        ``dimension``, ``severity``, ``issue_count``, ``sample_message``),
+        worst first.  Empty when the run has no issues.
+
+    Example:
+        groups = get_issue_groups("dqt_runs.db", "run-001")
+    """
+    groups = _store(store_path).load_issue_groups(run_id)
+    groups.sort(
+        key=lambda group: (
+            _SEVERITY_RANK.get(str(group.get("severity", "")), len(_SEVERITY_RANK)),
+            -int(group.get("issue_count", 0)),
+        )
+    )
+    return groups
+
+
+def _group_key(group: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    """The structural identity of an issue group, comparable across runs.
+
+    Issue ids carry the run they came from, so two runs' ids never match;
+    the shape of the problem -- dimension, scope, severity -- is what "the
+    same issue" means across time.
+
+    Args:
+        group: One group row from ``load_issue_groups``.
+
+    Returns:
+        The five-part identity key.
+
+    Example:
+        key = _group_key({"dimension": "completeness", "severity": "error"})
+    """
+    return (
+        str(group.get("dimension") or ""),
+        str(group.get("schema_name") or ""),
+        str(group.get("table_name") or ""),
+        str(group.get("column_name") or ""),
+        str(group.get("severity") or ""),
+    )
+
+
+def _run_rollups(store: RunStore, run_id: str) -> dict[str, float]:
+    """One run's run-level dimension scores, by dimension."""
+    return {
+        str(row["dimension"]): float(row["score"])
+        for row in store.load_metrics(run_id)
+        if (row["metadata"] or {}).get("scope") == "run"
+    }
+
+
+def get_run_comparison(store_path: str | Path, run_id_a: str, run_id_b: str) -> dict[str, Any]:
+    """Compare two runs: dimension deltas and new/resolved/changed issues.
+
+    "Did my fix work" answered in one page. Scores come from the two runs'
+    run-level rollups -- a dimension one run never measured gets ``None``
+    on that side, never an invented zero -- ordered biggest movers first.
+    Issues are compared as groups (the store's GROUP BY rows), keyed by
+    problem shape rather than issue id: ids carry their run, shapes don't.
+    A group present only in B is new, only in A is resolved, and in both
+    with different counts is changed.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        run_id_a: The older run (the "before").
+        run_id_b: The newer run (the "after").
+
+    Returns:
+        ``dimensions`` (each ``dimension``/``a``/``b``/``delta``),
+        ``new_groups``, ``resolved_groups`` and ``changed_groups`` (each
+        ``a_count``/``b_count``/``delta``).
+
+    Example:
+        comparison = get_run_comparison("dqt_runs.db", "run-old", "run-new")
+    """
+    store = _store(store_path)
+    scores_a = _run_rollups(store, run_id_a)
+    scores_b = _run_rollups(store, run_id_b)
+
+    dimensions: list[dict[str, Any]] = []
+    for dimension in sorted(set(scores_a) | set(scores_b)):
+        a = scores_a.get(dimension)
+        b = scores_b.get(dimension)
+        dimensions.append(
+            {
+                "dimension": dimension,
+                "a": a,
+                "b": b,
+                "delta": (b - a) if (a is not None and b is not None) else None,
+            }
+        )
+
+    def _mover_key(row: dict[str, Any]) -> tuple[int, float]:
+        delta = row["delta"]
+        return (1 if delta is None else 0, -(abs(delta) if delta is not None else 0.0))
+
+    dimensions.sort(key=_mover_key)
+
+    groups_a = {_group_key(group): group for group in store.load_issue_groups(run_id_a)}
+    groups_b = {_group_key(group): group for group in store.load_issue_groups(run_id_b)}
+
+    def _severity_key(group: Mapping[str, Any]) -> tuple[int, int]:
+        return (
+            _SEVERITY_RANK.get(str(group.get("severity", "")), len(_SEVERITY_RANK)),
+            -int(group.get("issue_count", 0)),
+        )
+
+    new_groups = sorted(
+        (groups_b[key] for key in groups_b.keys() - groups_a.keys()), key=_severity_key
+    )
+    resolved_groups = sorted(
+        (groups_a[key] for key in groups_a.keys() - groups_b.keys()), key=_severity_key
+    )
+    changed_groups: list[dict[str, Any]] = []
+    for key in groups_a.keys() & groups_b.keys():
+        a_count = int(groups_a[key]["issue_count"])
+        b_count = int(groups_b[key]["issue_count"])
+        if a_count != b_count:
+            changed_groups.append(
+                {
+                    "dimension": key[0],
+                    "severity": key[4],
+                    "table_name": groups_a[key].get("table_name"),
+                    "column_name": groups_a[key].get("column_name"),
+                    "a_count": a_count,
+                    "b_count": b_count,
+                    "delta": b_count - a_count,
+                }
+            )
+
+    return {
+        "dimensions": dimensions,
+        "new_groups": new_groups,
+        "resolved_groups": resolved_groups,
+        "changed_groups": changed_groups,
     }
 
 

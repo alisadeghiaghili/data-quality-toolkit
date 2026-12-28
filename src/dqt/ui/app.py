@@ -73,8 +73,10 @@ from dqt.ui.api import (
     get_health_report,
     get_issue_counts_by_dimension,
     get_issue_counts_by_severity,
+    get_issue_groups,
     get_metric_score_trend,
     get_rule_history,
+    get_run_comparison,
     get_run_excluded_tables,
     get_run_issues,
     get_run_metrics,
@@ -91,8 +93,11 @@ from dqt.ui.health import UNHEALTHY, format_duration
 from dqt.ui.pages import (
     ISSUE_PAGE_SIZE,
     columns_page,
+    compare_form_page,
+    compare_page,
     dossier_page,
     fleet_page,
+    issues_grouped_page,
     issues_page,
     overview_page,
     rule_history_page,
@@ -776,6 +781,91 @@ def screen_issues(request: Request, run_id: str) -> str:
             total=len(issues),
             language=language,
         ),
+        switch,
+        _screen_theme(request),
+    )
+
+
+@app.get("/ui/runs/{run_id}/issues/grouped", tags=["screens"], response_class=HTMLResponse)
+def screen_issues_grouped(request: Request, run_id: str) -> str:
+    """Render the run's issues grouped by scope and severity, worst first.
+
+    The aggregated lens on the issue list: one row per problem shape with
+    its count and a sample message, for the DBA triaging a run with
+    thousands of issues. The full list stays one click away.
+
+    Args:
+        request: The HTTP request; drives the language switch.
+        run_id: The run to show.
+
+    Returns:
+        The page HTML.
+
+    Raises:
+        HTTPException: 404 if the run is unknown.
+
+    Example::
+
+        GET /ui/runs/run-001/issues/grouped
+    """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
+    store = _store_path()
+    run = _require_run(store, run_id)
+    groups = get_issue_groups(store, run_id)
+    # The groups partition the issue set, so their counts sum to the total:
+    # one fewer query than counting the set again.
+    total = sum(int(group["issue_count"]) for group in groups)
+    return _framed(
+        issues_grouped_page(run=run, groups=groups, total=total, language=language),
+        switch,
+        _screen_theme(request),
+    )
+
+
+@app.get("/ui/compare", tags=["screens"], response_class=HTMLResponse)
+def screen_compare(
+    request: Request,
+    a: Annotated[str, Query(description="The older run (the before)")] = "",
+    b: Annotated[str, Query(description="The newer run (the after)")] = "",
+) -> str:
+    """Render the run comparison: dimension deltas and issue diffs.
+
+    Without both parameters the screen is the picker -- two selects over
+    the recent runs, preselected with the two newest. An unknown run id is
+    a 404, consistent with every other run-scoped screen.
+
+    Args:
+        request: The HTTP request; drives the language switch.
+        a: The older run's id, or empty for the picker.
+        b: The newer run's id, or empty for the picker.
+
+    Returns:
+        The page HTML.
+
+    Raises:
+        HTTPException: 404 if either run is unknown.
+
+    Example::
+
+        GET /ui/compare?a=run-old&b=run-new
+    """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
+    store = _store_path()
+    run_a_id = a.strip()
+    run_b_id = b.strip()
+    if not run_a_id or not run_b_id:
+        return _framed(
+            compare_form_page(runs=list_runs(store_path=store, limit=50), language=language),
+            switch,
+            _screen_theme(request),
+        )
+    run_a = _require_run(store, run_a_id)
+    run_b = _require_run(store, run_b_id)
+    comparison = get_run_comparison(store, run_a_id, run_b_id)
+    return _framed(
+        compare_page(run_a=run_a, run_b=run_b, comparison=comparison, language=language),
         switch,
         _screen_theme(request),
     )

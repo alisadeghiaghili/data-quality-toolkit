@@ -1070,6 +1070,42 @@ class RunStore:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def load_issue_groups(self, run_id: str) -> list[dict[str, Any]]:
+        """One run's issues, grouped by scope and severity, with counts.
+
+        The aggregated view's feed: a run with four thousand issues is
+        usually a few dozen problems wearing many coats, and GROUP BY does
+        the folding in the database -- the query returns one row per group,
+        never one per issue, so the evidence-bound rule holds for
+        aggregation too. ``MIN(message)`` is a deterministic representative:
+        the lexicographically first message of the group, standing in for
+        "an example of this problem".
+
+        Args:
+            run_id: The run whose issues to group.
+
+        Returns:
+            Plain dicts (``schema_name``, ``table_name``, ``column_name``,
+            ``dimension``, ``severity``, ``issue_count``,
+            ``sample_message``), most populous first.  Empty when the run
+            has no issues.
+
+        Example:
+            groups = store.load_issue_groups("run-001")
+        """
+        sql = """
+            SELECT schema_name, table_name, column_name, dimension, severity,
+                   COUNT(*) AS issue_count,
+                   MIN(message) AS sample_message
+            FROM run_issues
+            WHERE run_id = ?
+            GROUP BY schema_name, table_name, column_name, dimension, severity
+            ORDER BY issue_count DESC
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(sql, (run_id,)).fetchall()
+        return [dict(r) for r in rows]
+
     def load_metrics(
         self,
         run_id: str,

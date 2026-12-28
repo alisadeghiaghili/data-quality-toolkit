@@ -30,8 +30,11 @@ from typing import Any
 from dqt.i18n import translate
 from dqt.ui._script import SCREEN_SCRIPT, THEME_BOOTSTRAP
 from dqt.ui.pages import (
+    compare_form_page,
+    compare_page,
     dossier_page,
     fleet_page,
+    issues_grouped_page,
     issues_page,
     overview_page,
     run_page,
@@ -173,6 +176,9 @@ class TestTheOverviewAnswersItsQuestion:
     def test_the_overview_links_to_the_wall(self) -> None:
         """The wallboard is one click from the hub, like trends and fleet."""
         assert "/ui/wall" in _overview()
+
+    def test_the_overview_links_to_the_comparison(self) -> None:
+        assert "/ui/compare" in _overview()
 
     def test_the_overview_draws_a_sparkline_where_history_exists(self) -> None:
         """The dimension cards show the trend, not only the current score:
@@ -635,6 +641,167 @@ class TestSearchAndDossierPages:
         )
 
         assert "has not been profiled" in html
+
+
+class TestTheGroupedIssuesView:
+    """The dozen, not the four thousand: groups with counts and samples."""
+
+    def test_groups_show_counts_samples_and_dossier_links(self) -> None:
+        html = issues_grouped_page(
+            run=_run(),
+            groups=[
+                {
+                    "schema_name": "main",
+                    "table_name": "orders",
+                    "column_name": "email",
+                    "dimension": "completeness",
+                    "severity": "error",
+                    "issue_count": 300,
+                    "sample_message": "null email",
+                },
+            ],
+            total=300,
+        )
+
+        assert "Grouped issues" in html
+        assert "null email" in html
+        assert ">300<" in html
+        assert 'href="/ui/tables/orders?schema=main"' in html
+
+    def test_the_grouped_page_links_back_to_the_full_list(self) -> None:
+        html = issues_grouped_page(run=_run(), groups=[], total=0)
+
+        assert 'href="/ui/runs/run-1/issues"' in html
+
+    def test_the_issues_page_links_to_the_grouped_view(self) -> None:
+        html = issues_page(
+            run=_run(),
+            issues=[
+                {
+                    "severity": "error",
+                    "dimension": "completeness",
+                    "table_name": "t",
+                    "column_name": "c",
+                    "message": "m",
+                }
+            ],
+            total=1,
+        )
+
+        assert "/ui/runs/run-1/issues/grouped" in html
+
+
+class TestTheComparisonView:
+    """Two runs side by side: dimension deltas and issue diffs."""
+
+    def test_the_form_preselects_the_two_newest_runs(self) -> None:
+        html = compare_form_page(
+            runs=[
+                {"run_id": "r2", "started_at": "2026-12-02T10:00:00+00:00"},
+                {"run_id": "r1", "started_at": "2026-12-01T10:00:00+00:00"},
+                {"run_id": "r0", "started_at": "2026-11-01T10:00:00+00:00"},
+            ]
+        )
+
+        # Two selects, one preselected each: r2 for A, r1 for B.
+        assert html.count('selected="selected"') == 2
+        assert 'value="r2"' in html
+        assert 'value="r0"' in html
+
+    def test_the_form_asks_for_two_runs_when_there_aren_two(self) -> None:
+        html = compare_form_page(runs=[{"run_id": "r1"}])
+
+        assert "At least two runs" in html
+
+    def test_scores_show_signed_deltas_coloured_by_direction(self) -> None:
+        html = compare_page(
+            run_a={"run_id": "a"},
+            run_b={"run_id": "b"},
+            comparison={
+                "dimensions": [
+                    {"dimension": "completeness", "a": 0.9, "b": 0.95, "delta": 0.05},
+                    {"dimension": "validity", "a": 0.8, "b": 0.7, "delta": -0.1},
+                    {"dimension": "uniqueness", "a": None, "b": None, "delta": None},
+                    {"dimension": "consistency", "a": 0.5, "b": 0.5, "delta": 0.0},
+                ],
+                "new_groups": [],
+                "resolved_groups": [],
+                "changed_groups": [],
+            },
+        )
+
+        assert "+0.05" in html
+        assert "-0.10" in html
+        assert "badge ok" in html
+        assert "badge err" in html
+        assert "n/a" in html
+        # Zero is neutral: no sign, no colour claim.
+        assert "0.00" in html
+
+    def test_new_resolved_and_changed_groups_render_their_sections(self) -> None:
+        html = compare_page(
+            run_a={"run_id": "a"},
+            run_b={"run_id": "b"},
+            comparison={
+                "dimensions": [],
+                "new_groups": [
+                    {
+                        "schema_name": None,
+                        "table_name": "t",
+                        "column_name": "e",
+                        "dimension": "uniqueness",
+                        "severity": "critical",
+                        "issue_count": 3,
+                        "sample_message": "dup",
+                    }
+                ],
+                "resolved_groups": [
+                    {
+                        "schema_name": None,
+                        "table_name": "t",
+                        "column_name": "d",
+                        "dimension": "validity",
+                        "severity": "warning",
+                        "issue_count": 1,
+                        "sample_message": "old",
+                    }
+                ],
+                "changed_groups": [
+                    {
+                        "dimension": "completeness",
+                        "severity": "error",
+                        "table_name": "t",
+                        "column_name": "c",
+                        "a_count": 1,
+                        "b_count": 2,
+                        "delta": 1,
+                    }
+                ],
+            },
+        )
+
+        assert "New issues" in html
+        assert "Resolved issues" in html
+        assert "Changed issues" in html
+        # A group that grew by one is a regression: signed, and red.
+        assert "+1" in html
+        assert "badge err" in html
+
+    def test_empty_sections_say_so(self) -> None:
+        html = compare_page(
+            run_a={"run_id": "a"},
+            run_b={"run_id": "b"},
+            comparison={
+                "dimensions": [],
+                "new_groups": [],
+                "resolved_groups": [],
+                "changed_groups": [],
+            },
+        )
+
+        assert "No new issues" in html
+        assert "No resolved issues" in html
+        assert "No changed issues" in html
 
 
 class TestTheIssueListIsReadableAndBounded:

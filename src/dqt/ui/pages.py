@@ -368,6 +368,12 @@ def overview_page(
             element("a", translate("fleet", language), attrs={"href": "/ui/fleet"}),
             " · ",
             element("a", translate("wall", language), attrs={"href": "/ui/wall"}),
+            " · ",
+            element(
+                "a",
+                translate("compare_runs", language),
+                attrs={"href": "/ui/compare"},
+            ),
         ),
         _dimension_cards(dimension_scores, language, dimension_trends),
         _counts_chart(
@@ -1329,7 +1335,352 @@ def issues_page(
         _run_header(run, language),
         element("h2", translate("issues", language)),
         shown,
+        element(
+            "p",
+            element(
+                "a",
+                translate("view_grouped", language),
+                attrs={"href": f"/ui/runs/{run['run_id']}/issues/grouped"},
+            ),
+        ),
         body,
+    )
+
+
+def issues_grouped_page(
+    *,
+    run: Mapping[str, Any],
+    groups: Sequence[Mapping[str, Any]],
+    total: int,
+    language: Language = "en",
+) -> str:
+    """Render the run's issues grouped: the dozen, not the four thousand.
+
+    A run with four thousand issues is usually a few dozen problems wearing
+    many coats, and a DBA triaging at speed wants the dozen: one row per
+    (table, column, dimension, severity), with the count and one sample
+    message, ordered by what hurts most. Table names link to their dossier.
+    The full list stays one click away -- grouping is a lens, not a
+    replacement.
+
+    Args:
+        run: The run the issues belong to.
+        groups: Grouped rows from ``get_issue_groups``.
+        total: How many issues the groups cover in all -- the groups
+            partition the set, so this is the sum of the counts.
+        language: Which language to render in.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = issues_grouped_page(run=run, groups=[], total=0)
+    """
+    rows: list[list[object]] = [
+        [
+            _severity_cell(str(group.get("severity", "")), language),
+            _translated_or_raw(str(group.get("dimension", "")), language),
+            element(
+                "a",
+                Raw(ltr_span(str(group.get("table_name") or ""))),
+                attrs={"href": _table_href(group.get("schema_name"), group.get("table_name"))},
+            ),
+            Raw(ltr_span(str(group.get("column_name") or ""))),
+            Raw(ltr_span(group.get("issue_count", 0))),
+            str(group.get("sample_message") or ""),
+        ]
+        for group in groups
+    ]
+    body = (
+        _searchable_table(
+            [
+                translate("severity", language),
+                translate("dimension", language),
+                translate("table", language),
+                translate("column", language),
+                translate("count", language),
+                translate("sample", language),
+            ],
+            rows,
+            language,
+        )
+        if rows
+        else element("p", translate("no_issues", language), attrs={"class": "empty"})
+    )
+    covered = element(
+        "p",
+        Raw(ltr_span(len(groups))),
+        " / ",
+        Raw(ltr_span(total)),
+        attrs={"class": "meta"},
+    )
+    heading = f"{translate('issues_grouped', language)} - {run['run_id']}"
+
+    return _page(
+        heading,
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (
+                f"{translate('run', language)} {run['run_id']}",
+                f"/ui/runs/{run['run_id']}",
+            ),
+            (translate("issues_grouped", language), None),
+        ),
+        _run_header(run, language),
+        covered,
+        body,
+        element(
+            "p",
+            element(
+                "a",
+                translate("view_list", language),
+                attrs={"href": f"/ui/runs/{run['run_id']}/issues"},
+            ),
+        ),
+    )
+
+
+def _delta_cell(delta: object, *, higher_is_better: bool = True) -> Raw:
+    """A delta as a signed, direction-coloured number.
+
+    Scores go up when quality improves, so a positive delta is green; issue
+    counts go up when quality worsens, so the caller inverts for those.
+    Zero is neutral, and a missing delta (one run never measured the
+    dimension) is n/a -- never a fabricated zero.
+
+    Args:
+        delta: The difference, or None when not computable.
+        higher_is_better: True for scores; False for issue counts.
+
+    Returns:
+        The cell markup.
+
+    Example:
+        cell = _delta_cell(0.05)
+    """
+    if not isinstance(delta, int | float):
+        return Raw("n/a")
+    value = float(delta)
+    good = value > 0 if higher_is_better else value < 0
+    bad = value < 0 if higher_is_better else value > 0
+    css = "ok" if good else "err" if bad else ""
+    sign = "+" if value > 0 else ""
+    return Raw(element("span", f"{sign}{value:.2f}", attrs={"class": f"badge {css}".strip()}))
+
+
+def compare_form_page(*, runs: Sequence[Mapping[str, Any]], language: Language = "en") -> str:
+    """The comparison's starting point: pick two runs.
+
+    Two selects over the recent runs, preselected with the two newest --
+    the comparison a DBA usually wants ("last night vs the night before"),
+    adjustable to any pair. Fewer than two stored runs is an answer, not a
+    broken form.
+
+    Args:
+        runs: Recent runs, newest first, from ``list_runs``.
+        language: Which language to render in.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = compare_form_page(runs=[])
+    """
+    run_list = list(runs)
+    if len(run_list) < 2:
+        return _page(
+            translate("compare_runs", language),
+            language,
+            _breadcrumbs(
+                (translate("overview", language), "/ui"),
+                (translate("compare_runs", language), None),
+            ),
+            element("p", translate("need_two_runs", language), attrs={"class": "empty"}),
+        )
+
+    def _options(selected: str) -> list[object]:
+        options: list[object] = []
+        for run in run_list:
+            run_id = str(run.get("run_id", ""))
+            attrs: dict[str, str] = {"value": run_id}
+            if run_id == selected:
+                attrs["selected"] = "selected"
+            options.append(element("option", Raw(ltr_span(run_id)), attrs=attrs))
+        return options
+
+    form = element(
+        "form",
+        element("p", translate("pick_two_runs", language)),
+        element(
+            "label",
+            "A ",
+            element(
+                "select",
+                *_options(str(run_list[0].get("run_id", ""))),
+                attrs={"name": "a"},
+            ),
+        ),
+        element(
+            "label",
+            "B ",
+            element(
+                "select",
+                *_options(str(run_list[1].get("run_id", ""))),
+                attrs={"name": "b"},
+            ),
+        ),
+        element("button", translate("compare", language), attrs={"type": "submit"}),
+        attrs={"action": "/ui/compare", "method": "get"},
+    )
+    return _page(
+        translate("compare_runs", language),
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (translate("compare_runs", language), None),
+        ),
+        form,
+    )
+
+
+def compare_page(
+    *,
+    run_a: Mapping[str, Any],
+    run_b: Mapping[str, Any],
+    comparison: Mapping[str, Any],
+    language: Language = "en",
+) -> str:
+    """Render two runs side by side: dimension deltas and issue diffs.
+
+    The answer to "did my fix work": scores that improved are green and
+    scores that fell are red, biggest movers first; issue groups that
+    appeared, disappeared, or changed count are each their own section. A
+    link back to the picker stays on the page -- comparing another pair is
+    the natural next question.
+
+    Args:
+        run_a: The older run (the "before").
+        run_b: The newer run (the "after").
+        comparison: The assembled record from ``get_run_comparison``.
+        language: Which language to render in.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = compare_page(run_a=run_a, run_b=run_b, comparison=comparison)
+    """
+    a_id = str(run_a.get("run_id", ""))
+    b_id = str(run_b.get("run_id", ""))
+    heading = f"{translate('compare_runs', language)} — {a_id} vs {b_id}"
+
+    dimensions = list(comparison.get("dimensions", []))
+    if dimensions:
+        score_section: object = table(
+            [
+                translate("dimension", language),
+                Raw(ltr_span(a_id)),
+                Raw(ltr_span(b_id)),
+                translate("delta", language),
+            ],
+            [
+                [
+                    _translated_or_raw(str(row.get("dimension", "")), language),
+                    Raw(ltr_span(f"{float(row['a']):.2f}" if row.get("a") is not None else "n/a")),
+                    Raw(ltr_span(f"{float(row['b']):.2f}" if row.get("b") is not None else "n/a")),
+                    _delta_cell(row.get("delta")),
+                ]
+                for row in dimensions
+            ],
+        )
+    else:
+        score_section = element("p", translate("no_scores", language), attrs={"class": "empty"})
+
+    def _group_table(groups: Sequence[Mapping[str, Any]]) -> object:
+        return table(
+            [
+                translate("severity", language),
+                translate("dimension", language),
+                translate("table", language),
+                translate("column", language),
+                translate("count", language),
+            ],
+            [
+                [
+                    _severity_cell(str(group.get("severity", "")), language),
+                    _translated_or_raw(str(group.get("dimension", "")), language),
+                    element(
+                        "a",
+                        Raw(ltr_span(str(group.get("table_name") or ""))),
+                        attrs={
+                            "href": _table_href(group.get("schema_name"), group.get("table_name"))
+                        },
+                    ),
+                    Raw(ltr_span(str(group.get("column_name") or ""))),
+                    Raw(ltr_span(group.get("issue_count", 0))),
+                ]
+                for group in groups
+            ],
+        )
+
+    new_groups = list(comparison.get("new_groups", []))
+    resolved_groups = list(comparison.get("resolved_groups", []))
+    changed_groups = list(comparison.get("changed_groups", []))
+
+    changed_rows: list[list[object]] = [
+        [
+            _severity_cell(str(row.get("severity", "")), language),
+            _translated_or_raw(str(row.get("dimension", "")), language),
+            Raw(ltr_span(str(row.get("table_name") or ""))),
+            Raw(ltr_span(str(row.get("column_name") or ""))),
+            Raw(ltr_span(row.get("a_count", 0))),
+            Raw(ltr_span(row.get("b_count", 0))),
+            _delta_cell(row.get("delta"), higher_is_better=False),
+        ]
+        for row in changed_groups
+    ]
+
+    return _page(
+        heading,
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (translate("compare_runs", language), "/ui/compare"),
+        ),
+        element("h2", translate("quality_by_dimension", language)),
+        score_section,
+        element("h2", translate("new_issues", language)),
+        _group_table(new_groups)
+        if new_groups
+        else element("p", translate("no_new_issues", language), attrs={"class": "empty"}),
+        element("h2", translate("resolved_issues", language)),
+        _group_table(resolved_groups)
+        if resolved_groups
+        else element("p", translate("no_resolved_issues", language), attrs={"class": "empty"}),
+        element("h2", translate("changed_issues", language)),
+        table(
+            [
+                translate("severity", language),
+                translate("dimension", language),
+                translate("table", language),
+                translate("column", language),
+                Raw(ltr_span(a_id)),
+                Raw(ltr_span(b_id)),
+                translate("delta", language),
+            ],
+            changed_rows,
+        )
+        if changed_groups
+        else element("p", translate("no_changed_issues", language), attrs={"class": "empty"}),
+        element(
+            "p",
+            element(
+                "a",
+                translate("pick_two_runs", language),
+                attrs={"href": "/ui/compare"},
+            ),
+        ),
     )
 
 

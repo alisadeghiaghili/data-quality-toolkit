@@ -21,7 +21,9 @@ from dqt.common.models import DQIssue, DQMetric, PipelineResult, RuleRunResult
 from dqt.common.storage import RunStore
 from dqt.ui.api import (
     get_dimension_score_history,
+    get_issue_groups,
     get_rule_history,
+    get_run_comparison,
     get_run_issues,
     get_run_metrics,
     get_run_rule_results,
@@ -381,6 +383,181 @@ def test_search_entities_delegates_to_the_store(tmp_path: Path) -> None:
     results = search_entities(db, "orders")
 
     assert results == {"tables": [], "rules": [], "runs": []}
+
+
+def test_get_issue_groups_orders_by_severity_then_count(tmp_path: Path) -> None:
+    """The aggregated view leads with what hurts most: critical before
+    error before warning, most populous first within a severity."""
+    db = tmp_path / "groups.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    store.save_run(
+        PipelineResult(
+            run_id="run-1",
+            connection_id="c",
+            started_at=datetime(2026, 7, 1, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, tzinfo=UTC),
+            status="success",
+            issues=[
+                DQIssue(
+                    issue_id="w1",
+                    run_id="run-1",
+                    dimension="validity",
+                    severity="warning",
+                    message="w",
+                    table_name="t",
+                ),
+                DQIssue(
+                    issue_id="e1",
+                    run_id="run-1",
+                    dimension="completeness",
+                    severity="error",
+                    message="e1",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="e2",
+                    run_id="run-1",
+                    dimension="completeness",
+                    severity="error",
+                    message="e2",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="c1",
+                    run_id="run-1",
+                    dimension="uniqueness",
+                    severity="critical",
+                    message="c",
+                    table_name="t",
+                ),
+            ],
+        )
+    )
+
+    groups = get_issue_groups(db, "run-1")
+
+    assert [str(group["severity"]) for group in groups] == [
+        "critical",
+        "error",
+        "warning",
+    ]
+    assert groups[1]["issue_count"] == 2
+
+
+def test_get_run_comparison_computes_deltas_and_issue_diffs(tmp_path: Path) -> None:
+    """The comparison: dimension deltas (biggest movers first) plus the
+    new/resolved/changed issue-group diffs between two runs."""
+    db = tmp_path / "compare.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+
+    def _rollup(run_id: str, dimension: str, score: float) -> DQMetric:
+        return DQMetric(
+            run_id=run_id,
+            dimension=dimension,
+            score=score,
+            metadata={"scope": "run", "rolled_up_from": 2},
+        )
+
+    store.save_run(
+        PipelineResult(
+            run_id="run-a",
+            connection_id="c",
+            started_at=datetime(2026, 7, 1, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[
+                _rollup("run-a", "completeness", 0.9),
+                _rollup("run-a", "validity", 0.8),
+            ],
+            issues=[
+                DQIssue(
+                    issue_id="a1",
+                    run_id="run-a",
+                    dimension="completeness",
+                    severity="error",
+                    message="x",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="a2",
+                    run_id="run-a",
+                    dimension="validity",
+                    severity="warning",
+                    message="y",
+                    table_name="t",
+                    column_name="d",
+                ),
+            ],
+        )
+    )
+    store.save_run(
+        PipelineResult(
+            run_id="run-b",
+            connection_id="c",
+            started_at=datetime(2026, 7, 2, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 2, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[_rollup("run-b", "completeness", 0.95)],
+            issues=[
+                DQIssue(
+                    issue_id="b1",
+                    run_id="run-b",
+                    dimension="completeness",
+                    severity="error",
+                    message="x",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="b2",
+                    run_id="run-b",
+                    dimension="completeness",
+                    severity="error",
+                    message="x",
+                    table_name="t",
+                    column_name="c",
+                ),
+                DQIssue(
+                    issue_id="b3",
+                    run_id="run-b",
+                    dimension="uniqueness",
+                    severity="critical",
+                    message="z",
+                    table_name="t",
+                    column_name="e",
+                ),
+            ],
+        )
+    )
+
+    comparison = get_run_comparison(db, "run-a", "run-b")
+
+    dims = {row["dimension"]: row for row in comparison["dimensions"]}
+    assert dims["completeness"]["delta"] == pytest.approx(0.05)
+    # A dimension one run never measured: both sides present as None, no
+    # invented delta.
+    assert dims["validity"]["b"] is None
+    assert dims["validity"]["delta"] is None
+    # Biggest movers first; the unmeasured dimension sorts last.
+    assert [row["dimension"] for row in comparison["dimensions"]] == [
+        "completeness",
+        "validity",
+    ]
+    # Issue groups: the completeness/error group doubled (changed), the
+    # validity/warning group vanished (resolved), the uniqueness/critical
+    # group appeared (new).
+    assert len(comparison["changed_groups"]) == 1
+    changed = comparison["changed_groups"][0]
+    assert changed["a_count"] == 1
+    assert changed["b_count"] == 2
+    assert changed["delta"] == 1
+    assert len(comparison["resolved_groups"]) == 1
+    assert len(comparison["new_groups"]) == 1
 
 
 def test_get_table_dossier_assembles_history_columns_and_issues(tmp_path: Path) -> None:

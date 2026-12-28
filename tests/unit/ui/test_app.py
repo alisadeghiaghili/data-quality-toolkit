@@ -341,6 +341,32 @@ def test_an_empty_store_renders_the_overview_empty_state(
     assert "lang-switch" in html
 
 
+def test_the_grouped_issues_route_renders(client: TestClient) -> None:
+    """The fixture run carries two issues on two tables: two groups, and a
+    link back to the full list."""
+    html = client.get("/ui/runs/run-001/issues/grouped").text
+
+    assert "Grouped issues" in html
+    assert 'href="/ui/runs/run-001/issues"' in html
+
+
+def test_the_compare_screen_prompts_without_params(client: TestClient) -> None:
+    """The fixture has one run: the form asks for two instead of comparing
+    nothing."""
+    html = client.get("/ui/compare").text
+
+    assert "At least two runs" in html
+
+
+def test_the_compare_screen_renders_a_comparison(client: TestClient) -> None:
+    """Comparing the fixture run with itself: zero deltas, nothing new,
+    nothing resolved -- the honest result of comparing a run to itself."""
+    html = client.get("/ui/compare?a=run-001&b=run-001").text
+
+    assert "Compare runs" in html
+    assert "No new issues" in html
+
+
 def test_the_search_screen_prompts_without_a_query(client: TestClient) -> None:
     html = client.get("/ui/search").text
 
