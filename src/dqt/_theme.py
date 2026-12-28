@@ -191,6 +191,19 @@ html.js .theme-toggle {{
     border: 1px solid var(--rule); border-radius: 12px; padding: 1px 8px;
     font-size: 0.85rem; color: inherit; margin-inline-start: 8px;
 }}
+/* Instant search: the input is server-rendered (its placeholder is
+   translated) and hidden until JS can wire it; sorting needs no markup --
+   the script enhances every header, and these rules make the headers look
+   like what they are only when clicking them does something. */
+.table-search {{ display: none; }}
+html.js .table-search {{
+    display: block; width: 100%; max-width: 420px; margin-bottom: 8px;
+    padding: 6px 10px; border: 1px solid var(--rule); border-radius: 8px;
+    background: var(--page); color: var(--ink); font: inherit;
+}}
+html.js th {{ cursor: pointer; }}
+th[aria-sort="ascending"]::after {{ content: " \\25B2"; font-size: 0.7em; }}
+th[aria-sort="descending"]::after {{ content: " \\25BC"; font-size: 0.7em; }}
 /* The wallboard: tiles per connection, coloured with the badge palette --
    one set of severity colours means one thing, in both delivery modes. */
 .wall {{

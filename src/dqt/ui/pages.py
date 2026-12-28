@@ -445,6 +445,46 @@ def run_page(
     )
 
 
+def _searchable_table(
+    headers: Sequence[str], rows: Sequence[Sequence[object]], language: Language
+) -> Raw:
+    """A table with its search input, wrapped together.
+
+    The input is server-rendered -- so its placeholder is translated like
+    everything else -- and hidden until the bootstrap script ran: without
+    JS the table is simply the table it always was. The script wires the
+    input to the table in the same block; filtering hides rows and never
+    reorders or re-renders, which is why the page stays back-button
+    correct. Sorting, by contrast, needs no markup at all: the script
+    enhances every table's headers.
+
+    Args:
+        headers: Column headings, escaped.
+        rows: Row values, each escaped unless wrapped in :class:`Raw`.
+        language: Which language to render in.
+
+    Returns:
+        The block markup: input, then table.
+
+    Example:
+        block = _searchable_table(["a"], [["1"]], "en")
+    """
+    return element(
+        "div",
+        element(
+            "input",
+            attrs={
+                "type": "search",
+                "class": "table-search",
+                "placeholder": translate("search", language),
+                "aria-label": translate("search", language),
+            },
+        ),
+        table(headers, rows),
+        attrs={"class": "table-block"},
+    )
+
+
 def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en") -> str:
     """Render the fleet view: every connection's health at a glance.
 
@@ -479,7 +519,7 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
         for entry in fleet
     ]
     body = (
-        table(
+        _searchable_table(
             [
                 translate("connection", language),
                 translate("runs", language),
@@ -488,6 +528,7 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
                 translate("last_run", language),
             ],
             rows,
+            language,
         )
         if rows
         else element("p", translate("no_runs", language), attrs={"class": "empty"})
@@ -645,7 +686,7 @@ def columns_page(
     ]
 
     body = (
-        table(
+        _searchable_table(
             [
                 translate("schema", language),
                 translate("table", language),
@@ -659,6 +700,7 @@ def columns_page(
                 translate("completeness", language),
             ],
             rows,
+            language,
         )
         if rows
         else element("p", translate("no_tables", language))
@@ -891,7 +933,7 @@ def issues_page(
         for issue in issues
     ]
     body = (
-        table(
+        _searchable_table(
             [
                 translate("severity", language),
                 translate("dimension", language),
@@ -900,6 +942,7 @@ def issues_page(
                 translate("message", language),
             ],
             rows,
+            language,
         )
         if rows
         else element("p", translate("no_issues", language), attrs={"class": "empty"})

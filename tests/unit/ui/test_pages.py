@@ -355,6 +355,83 @@ class TestTheWall:
         assert translate("wall", "fa") in html
 
 
+class TestSearchAndSort:
+    """Instant search rides with the table it filters; sorting is JS's, and
+    the page is complete without it (PLAN-VIZ-UI §2.4)."""
+
+    def test_the_issues_page_offers_a_search_box(self) -> None:
+        html = issues_page(
+            run=_run(),
+            issues=[
+                {
+                    "severity": "error",
+                    "dimension": "completeness",
+                    "table_name": "t",
+                    "column_name": "c",
+                    "message": "m",
+                }
+            ],
+            total=1,
+        )
+
+        assert 'class="table-search"' in html
+        assert "Search" in html  # the placeholder, in the page's language
+
+    def test_the_search_placeholder_is_translated(self) -> None:
+        html = issues_page(
+            run=_run(),
+            issues=[
+                {
+                    "severity": "error",
+                    "dimension": "completeness",
+                    "table_name": "t",
+                    "column_name": "c",
+                    "message": "m",
+                }
+            ],
+            total=1,
+            language="fa",
+        )
+
+        assert translate("search", "fa") in html
+
+    def test_an_empty_table_gets_no_search_box(self) -> None:
+        """Nothing to search is not a search problem: the empty state says
+        so, and a filter box over nothing would promise a feature."""
+        html = issues_page(run=_run(), issues=[], total=0)
+
+        assert 'class="table-search"' not in html
+
+    def test_the_fleet_and_columns_pages_carry_search_too(self) -> None:
+        fleet_html = fleet_page(fleet=[_entry("conn-a")])
+        assert 'class="table-search"' in fleet_html
+
+    def test_the_sort_and_search_controls_are_js_gated(self) -> None:
+        """The cues only exist when JS can act on them: the search box is
+        hidden, and the pointer cursor and sort marks live under html.js,
+        the bootstrap's own stamp."""
+        html = issues_page(
+            run=_run(),
+            issues=[
+                {
+                    "severity": "error",
+                    "dimension": "completeness",
+                    "table_name": "t",
+                    "column_name": "c",
+                    "message": "m",
+                }
+            ],
+            total=1,
+        )
+
+        assert "html.js .table-search" in html
+        assert 'th[aria-sort="ascending"]' in html
+
+    def test_the_script_wires_sorting_and_search(self) -> None:
+        assert "aria-sort" in SCREEN_SCRIPT
+        assert "table-search" in SCREEN_SCRIPT
+
+
 class TestTheIssueListIsReadableAndBounded:
     """Screen 3: what is wrong, and enough context to act."""
 

@@ -52,5 +52,40 @@ SCREEN_SCRIPT = (
     "d.dataset.theme=n;"
     'try{localStorage.setItem("dqt-theme",n)}catch(err){}'
     "});"
+    'document.addEventListener("click",function(ev){'
+    'var th=ev.target.closest("th");'
+    'if(!th||!th.closest("table"))return;'
+    'var tb=th.closest("table").tBodies[0];'
+    "if(!tb)return;"
+    "var hdr=th.parentNode,"
+    "idx=Array.prototype.indexOf.call(hdr.children,th),"
+    'asc=th.getAttribute("aria-sort")!=="ascending";'
+    'Array.prototype.forEach.call(hdr.children,function(h){h.removeAttribute("aria-sort");});'
+    'th.setAttribute("aria-sort",asc?"ascending":"descending");'
+    "var rows=Array.prototype.slice.call(tb.rows);"
+    "rows.sort(function(a,b){"
+    'var av=a.cells[idx]?a.cells[idx].textContent:"",'
+    'bv=b.cells[idx]?b.cells[idx].textContent:"",'
+    'an=parseFloat(av.replace(",","")),'
+    'bn=parseFloat(bv.replace(",",""));'
+    "if(!isNaN(an)&&!isNaN(bn)&&an!==bn)return asc?an-bn:bn-an;"
+    "if(!isNaN(an)&&isNaN(bn))return asc?-1:1;"
+    "if(isNaN(an)&&!isNaN(bn))return asc?1:-1;"
+    "return asc?av.localeCompare(bv):bv.localeCompare(av);"
+    "});"
+    "rows.forEach(function(r){tb.appendChild(r);});"
+    "});"
+    'Array.prototype.forEach.call(document.querySelectorAll(".table-search"),function(inp){'
+    'var blk=inp.closest(".table-block"),'
+    'tb=blk&&blk.querySelector("table")&&blk.querySelector("table").tBodies[0];'
+    "if(!tb)return;"
+    'inp.addEventListener("input",function(){'
+    "var q=inp.value.trim().toLowerCase();"
+    "Array.prototype.forEach.call(tb.rows,function(row){"
+    "var hit=!q||row.textContent.toLowerCase().indexOf(q)!==-1;"
+    'row.style.display=hit?"":"none";'
+    "});"
+    "});"
+    "});"
     "</script>"
 )
