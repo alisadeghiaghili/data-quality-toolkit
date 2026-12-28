@@ -157,6 +157,24 @@ Dates are the merge dates on `main`.
   one connection's runs, and the fleet table's connection names — and the
   wall's tiles — link to it.
 
+### Changed
+
+- **Deduplicate at scale: streamed log, one set-based delete.** The
+  benchmark that prompted it: profiling 2,000,000 rows takes 7.7 seconds,
+  because every stage is set-based SQL inside the engine and nothing
+  travels to Python. Deduplicate was the exception — it materialised the
+  whole ranked duplicate set and deleted row by row. Now the doomed rows
+  stream through the dialect's streaming cursor in pages of a thousand (a
+  named server-side cursor on PostgreSQL, lazy cursors elsewhere), and the
+  delete is one statement per dialect: row-value `IN` over the unique
+  identity on SQLite and PostgreSQL, an `EXISTS` join on SQL Server.
+  Tie-safe by construction: the ranking orders by the row identity, which
+  is unique, so the streamed log and the deleted set agree exactly. The
+  same benchmark answers the polars question — pulling millions of rows
+  into a client DataFrame is strictly slower and hungrier than
+  engine-side aggregation, so the scale path stays SQL-first. Opt-in
+  scale test: `DQT_SCALE_TEST=1`.
+
 ### Docs
 
 - **README and GETTING-STARTED brought up to date with the 1.15.0/1.16.0
