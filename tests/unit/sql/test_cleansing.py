@@ -32,7 +32,10 @@ from dqt.sql.cleansing import (
     CleansingConfig,
     CleansingLog,
     apply_cleansing,
+    quarantine_ddl,
 )
+from dqt.sql.dialects.sqlite import SqliteDialect
+from dqt.sql.schema_discovery import discover_schema
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -377,6 +380,57 @@ class TestLookupCorrect:
         result = apply_cleansing("run-13", _conn_cfg(lookup_db), [cfg], dry_run=False)
         assert len(result.errors) == 1
         assert "lookup_table" in result.errors[0]
+
+
+# ---------------------------------------------------------------------------
+# quarantine (legacy apply_cleansing path)
+# ---------------------------------------------------------------------------
+
+
+class TestQuarantine:
+    def test_quarantine_moves_the_violating_rows_with_their_reason(self, make_sqlite_db):
+        """apply_cleansing's quarantine branch moves rule-violating rows to the
+        DBA-created destination, each logged with its reason. The plan/apply
+        tests cover quarantine through cleanse_plan/cleanse_apply; this pins
+        the legacy dispatcher's fall-through until the superseded path goes."""
+        database = make_sqlite_db(
+            "quarantine_users.db",
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                email TEXT,
+                name  TEXT
+            );
+            INSERT INTO users VALUES (1, 'alice@example.com', 'Alice');
+            INSERT INTO users VALUES (2, NULL, 'Bob');
+            """,
+        )
+        config = _conn_cfg(database)
+        source = next(t for t in discover_schema(config) if t.table_name == "users")
+        ddl = quarantine_ddl(SqliteDialect(), source, "users_quarantined")
+        with sqlite3.connect(database) as connection:
+            connection.executescript(ddl)
+
+        cfg = CleansingConfig(
+            table_name="users",
+            column_name=None,
+            operation="quarantine",
+            params={
+                "rule": {"expression": "NOT NULL", "column": "email"},
+                "reason": "email must be present",
+            },
+        )
+        result = apply_cleansing("run-quar-1", config, [cfg], dry_run=False)
+
+        assert len(result.log) == 1
+        entry = result.log[0]
+        assert entry.operation == "quarantine"
+        assert entry.before_value is not None
+        assert entry.before_value["email"] is None
+        assert entry.after_value["reason"] == "email must be present"
+        assert result.total_changes == 1
+        assert _read_col(database, "users", "id") == [1]
+        assert _count_rows(database, "users_quarantined") == 1
 
 
 # ---------------------------------------------------------------------------

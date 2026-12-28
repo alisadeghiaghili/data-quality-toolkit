@@ -302,6 +302,42 @@ class TestConflictingRanges:
         )
         assert _kinds(findings) == ["conflicting_range"]
 
+    def test_a_filtered_second_rule_is_not_a_pair(self) -> None:
+        """The pair's own guard: a filter on the second side drops the pair.
+
+        The caller already skips a filtered *first*; this pins the second-side
+        guard, so the analysis stays symmetric no matter which order the rules
+        are written in.
+        """
+        findings = validate_rules(
+            [
+                _rule("a", "RANGE", column="age", params={"min": 0, "max": 10}),
+                _rule(
+                    "b",
+                    "RANGE",
+                    column="age",
+                    params={"min": 20, "max": 30},
+                    filter_spec={"column": "status", "op": "equals", "value": "paid"},
+                ),
+            ]
+        )
+        assert findings == []
+
+    def test_a_second_rule_without_bounds_is_not_a_pair(self) -> None:
+        """The pair's other guard: an unbounded second rule stays silent.
+
+        The malformed-range test above puts the boundless rule first, where
+        the caller drops it; this puts it second, where the pair function's
+        own bounds check is the one that must answer.
+        """
+        findings = validate_rules(
+            [
+                _rule("a", "RANGE", column="age", params={"min": 0, "max": 10}),
+                _rule("b", "RANGE", column="age", params={}),
+            ]
+        )
+        assert findings == []
+
 
 class TestPurityAndOrder:
     """The findings are a function of the rule list, in a stable order."""
