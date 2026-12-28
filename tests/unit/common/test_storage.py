@@ -8,6 +8,8 @@ isolated, and leave no files on disk.
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -640,6 +642,86 @@ class TestIssueGroups:
         )
 
         assert store.load_issue_groups("run-1") == []
+
+
+class TestConcurrentWriters:
+    """The fleet runs several pipelines against one store at the same time.
+
+    SQLite serialises writers; the question is whether a queued writer waits
+    or dies. The default five-second busy handler is shorter than a realistic
+    busy moment, so the store asks for thirty -- and these two tests pin that
+    a waiter survives a lock longer than the default, and that simultaneous
+    writers all land.
+    """
+
+    @staticmethod
+    def _result(run_id: str) -> PipelineResult:
+        return PipelineResult(
+            run_id=run_id,
+            connection_id="conn-a",
+            started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+            status="success",
+        )
+
+    def test_a_writer_waits_out_a_locked_store_instead_of_failing(
+        self, tmp_path: Path
+    ) -> None:
+        """An open transaction holds the write lock; a concurrent fleet run's
+        writer queues behind it instead of raising "database is locked"."""
+        database = tmp_path / "locked.db"
+        blocker = RunStore(db_path=database)
+        blocker.init_schema()
+        holder = sqlite3.connect(database)
+        holder.execute("BEGIN")
+        holder.execute(
+            "INSERT INTO runs (run_id, connection_id, started_at, ended_at,"
+            " status, dqt_version) VALUES (?, ?, ?, ?, ?, ?)",
+            ("run-held", "conn-a", "2026-01-01", "2026-01-01", "success", "x"),
+        )  # uncommitted: holds the write lock
+
+        failures: list[Exception] = []
+
+        def save() -> None:
+            try:
+                RunStore(db_path=database).save_run(self._result("run-waiter"))
+            except Exception as exc:  # captured to assert on, not swallowed
+                failures.append(exc)
+
+        thread = threading.Thread(target=save)
+        thread.start()
+        time.sleep(6.0)  # longer than the default five-second busy handler
+        holder.commit()
+        thread.join(timeout=15)
+        holder.close()
+
+        assert failures == []
+        loaded = {row["run_id"] for row in RunStore(db_path=database).load_runs(limit=10)}
+        assert loaded == {"run-held", "run-waiter"}
+
+    def test_simultaneous_writers_all_land(self, tmp_path: Path) -> None:
+        """Four threads, released together by a barrier: every run lands."""
+        database = tmp_path / "simultaneous.db"
+        RunStore(db_path=database).init_schema()
+        count = 4
+        barrier = threading.Barrier(count)
+
+        def save(run_id: str) -> None:
+            barrier.wait()
+            RunStore(db_path=database).save_run(self._result(run_id))
+
+        threads = [
+            threading.Thread(target=save, args=(f"run-{i}",)) for i in range(count)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        loaded = {
+            row["run_id"] for row in RunStore(db_path=database).load_runs(limit=10)
+        }
+        assert loaded == {f"run-{i}" for i in range(count)}
 
 
 class TestSaveRunIsStrictAboutConstraints:

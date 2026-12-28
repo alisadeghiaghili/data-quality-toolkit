@@ -72,6 +72,13 @@ _DEFAULT_DB_PATH: Path = Path("dqt_runs.db")
 #: instead of them vanishing into the result.
 SCHEMA_VERSION = 4
 
+#: How long a queued writer waits for the write lock, in seconds. SQLite's
+#: default five is shorter than a realistic busy moment -- a fleet run has
+#: several pipelines saving at once, and one open report or DDL transaction
+#: can hold the lock past five. Thirty keeps a queued writer waiting instead
+#: of raising "database is locked" at the worst possible moment.
+_BUSY_TIMEOUT_SECONDS = 30.0
+
 
 class RunStore:
     """SQLite-backed store for DQT pipeline run results.
@@ -135,13 +142,18 @@ class RunStore:
         raw open, kept separate so the closing policy lives in exactly one
         place.
 
+        The ``timeout`` is the busy handler: concurrent writers queue behind
+        the write lock instead of failing on it (see
+        :data:`_BUSY_TIMEOUT_SECONDS`), and WAL -- set below -- lets readers
+        proceed while a writer holds the lock.
+
         Returns:
             A connection with row access by name and foreign keys enforced.
 
         Example:
             connection = store._connect()
         """
-        conn = sqlite3.connect(str(self._db_path))
+        conn = sqlite3.connect(str(self._db_path), timeout=_BUSY_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
