@@ -60,7 +60,7 @@ from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.diagnostics import DQDiagnostics
 from dqt.sql.metrics import compute_run_metrics, roll_up_dimension_scores
 from dqt.sql.missingness import missingness_patterns
-from dqt.sql.monitoring import drift_issues, monitor
+from dqt.sql.monitoring import drift_issues, monitor, threshold_issues
 from dqt.sql.profiling import SqlProfiler, TableProfile
 from dqt.sql.referential import count_orphans
 from dqt.sql.reports import generate_html_report
@@ -408,8 +408,10 @@ class DQTPipeline:
         store = RunStore(db_path=self._store_path)
         store.init_schema()
         result.metrics = monitor(rolled, store=store)
-        result.issues = list(result.issues) + drift_issues(
-            result.metrics, self._pipeline_config.monitoring, run_id
+        result.issues = (
+            list(result.issues)
+            + drift_issues(result.metrics, self._pipeline_config.monitoring, run_id)
+            + threshold_issues(result.metrics, self._pipeline_config.metric_thresholds, run_id)
         )
 
         result.ended_at = datetime.now(UTC)

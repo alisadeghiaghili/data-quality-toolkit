@@ -100,6 +100,24 @@ class TestDQTPipelineRun:
         completeness_issues = [i for i in result.issues if i.dimension == "completeness"]
         assert len(completeness_issues) > 0
 
+    def test_metric_thresholds_raise_an_issue_when_a_score_falls_below(self, small_db, tmp_path):
+        """A run-level completeness under its floor raises a threshold issue."""
+        conn_cfg = ConnectionConfig(id="test", dsn=small_db)
+        pipe_cfg = DQPipelineConfig(connection_id="test", metric_thresholds={"completeness": 0.99})
+        pipeline = DQTPipeline(
+            connection_config=conn_cfg,
+            pipeline_config=pipe_cfg,
+            store_path=tmp_path / "threshold_runs.db",
+            report_dir=tmp_path,
+        )
+        result, _ = pipeline.run()
+        threshold = [i for i in result.issues if i.issue_id.endswith(":threshold")]
+        assert len(threshold) == 1
+        assert threshold[0].dimension == "completeness"
+        assert threshold[0].severity == "error"
+        assert threshold[0].evidence["threshold"] == 0.99
+        assert threshold[0].evidence["score"] < 0.99
+
     def test_run_persisted_to_store(self, pipeline, tmp_path):
         result, _ = pipeline.run()
         store = RunStore(db_path=tmp_path / "runs.db")
