@@ -52,9 +52,10 @@ import os
 import time
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
 try:
-    from fastapi import FastAPI, HTTPException, Query
+    from fastapi import FastAPI, HTTPException, Query, Request
     from fastapi.responses import HTMLResponse, JSONResponse
 
     _FASTAPI_AVAILABLE = True
@@ -62,6 +63,8 @@ except ImportError:
     _FASTAPI_AVAILABLE = False
 
 from dqt import __version__
+from dqt._html import Raw, element
+from dqt.i18n import Language
 from dqt.ui.api import (
     get_column_details,
     get_dimension_scores,
@@ -461,9 +464,84 @@ def get_issues(
 # on an HTTP surface with no authentication.
 
 
+def _screen_language(request: Request) -> Language:
+    """The language this request's screens render in.
+
+    ``?lang=fa`` selects Persian; anything else -- missing, blank, or
+    unknown -- is English. The language is a query string, not a script and
+    not a cookie: every screen stays usable with JavaScript disabled, and a
+    link to a screen is a link to that screen in the language it carries
+    (`docs/PLAN-VIZ-UI.md` §2.4).
+
+    Args:
+        request: The incoming request.
+
+    Returns:
+        The language to render in.
+
+    Example:
+        language = _screen_language(request)
+    """
+    return "fa" if request.query_params.get("lang") == "fa" else "en"
+
+
+def _lang_switch(request: Request, language: Language) -> Raw:
+    """The frame element toggling this page to the other language.
+
+    The href keeps the path and every other query parameter -- toggling the
+    language on a filtered page must not lose the filter -- and the label is
+    an endonym: a language switcher names itself in the language it switches
+    to, so «فارسی» and «English» carry no translatable content of their own.
+
+    Args:
+        request: The incoming request.
+        language: The language the page is currently in.
+
+    Returns:
+        A div holding the switch link, for :func:`_framed` to insert.
+
+    Example:
+        switch = _lang_switch(request, "en")
+    """
+    other: Language = "en" if language == "fa" else "fa"
+    params = {**dict(request.query_params), "lang": other}
+    label = "English" if language == "fa" else "فارسی"
+    link = element(
+        "a",
+        label,
+        attrs={"href": f"{request.url.path}?{urlencode(params)}", "class": "lang-switch"},
+    )
+    return element("div", link, attrs={"class": "lang-bar"})
+
+
+def _framed(html: str, switch: Raw) -> str:
+    """Insert the language switch at the top of a rendered page body.
+
+    The switch is frame, not content: the page functions in :mod:`dqt.ui.pages`
+    stay pure and never hear about it. :func:`dqt._html.document` emits
+    exactly one unescaped ``<body>`` tag per page -- every other occurrence
+    inside content is escaped by the builder -- so the insertion point is
+    deterministic, and the screen tests pin the result.
+
+    Args:
+        html: The rendered page.
+        switch: The frame element to insert.
+
+    Returns:
+        The page with the switch at the top of the body.
+
+    Example:
+        framed = _framed(page_html, _lang_switch(request, "en"))
+    """
+    return html.replace("<body>", f"<body>{switch}", 1)
+
+
 @app.get("/ui", tags=["screens"], response_class=HTMLResponse)
-def screen_overview() -> str:
+def screen_overview(request: Request) -> str:
     """Render the overview screen.
+
+    Args:
+        request: The HTTP request; drives the language switch.
 
     Returns:
         The page HTML.
@@ -472,32 +550,43 @@ def screen_overview() -> str:
 
         GET /ui
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     store = _store_path()
     runs = list_runs(store_path=store, limit=20)
     latest = runs[0] if runs else None
     if latest is None:
-        return overview_page(
-            runs=[],
-            run=None,
-            dimension_scores={},
-            issues_by_severity={},
-            issues_by_dimension={},
+        return _framed(
+            overview_page(
+                runs=[],
+                run=None,
+                dimension_scores={},
+                issues_by_severity={},
+                issues_by_dimension={},
+                language=language,
+            ),
+            switch,
         )
     run_id = str(latest["run_id"])
-    return overview_page(
-        runs=runs,
-        run=latest,
-        dimension_scores=dict(get_dimension_scores(store, run_id)),
-        issues_by_severity=get_issue_counts_by_severity(store, run_id),
-        issues_by_dimension=get_issue_counts_by_dimension(store, run_id),
+    return _framed(
+        overview_page(
+            runs=runs,
+            run=latest,
+            dimension_scores=dict(get_dimension_scores(store, run_id)),
+            issues_by_severity=get_issue_counts_by_severity(store, run_id),
+            issues_by_dimension=get_issue_counts_by_dimension(store, run_id),
+            language=language,
+        ),
+        switch,
     )
 
 
 @app.get("/ui/runs/{run_id}", tags=["screens"], response_class=HTMLResponse)
-def screen_run(run_id: str) -> str:
+def screen_run(request: Request, run_id: str) -> str:
     """Render one run's explorer screen.
 
     Args:
+        request: The HTTP request; drives the language switch.
         run_id: The run to show.
 
     Returns:
@@ -512,6 +601,8 @@ def screen_run(run_id: str) -> str:
 
         GET /ui/runs/run-001
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     store = _store_path()
     run = _require_run(store, run_id)
     tables = [
@@ -522,21 +613,26 @@ def screen_run(run_id: str) -> str:
         for entry in tables:
             if entry["table_name"] == issue.get("table_name"):
                 entry["issue_count"] = int(entry["issue_count"] or 0) + 1
-    return run_page(
-        run=run,
-        tables=tables,
-        dimension_scores=dict(get_dimension_scores(store, run_id)),
-        issues_by_severity=get_issue_counts_by_severity(store, run_id),
-        score_changes=get_score_changes(store, run_id),
-        excluded_tables=get_run_excluded_tables(store, run_id),
+    return _framed(
+        run_page(
+            run=run,
+            tables=tables,
+            dimension_scores=dict(get_dimension_scores(store, run_id)),
+            issues_by_severity=get_issue_counts_by_severity(store, run_id),
+            score_changes=get_score_changes(store, run_id),
+            excluded_tables=get_run_excluded_tables(store, run_id),
+            language=language,
+        ),
+        switch,
     )
 
 
 @app.get("/ui/runs/{run_id}/columns", tags=["screens"], response_class=HTMLResponse)
-def screen_run_columns(run_id: str) -> str:
+def screen_run_columns(request: Request, run_id: str) -> str:
     """Per-column statistics for one run.
 
     Args:
+        request: The HTTP request; drives the language switch.
         run_id: The run to show.
 
     Returns:
@@ -549,18 +645,25 @@ def screen_run_columns(run_id: str) -> str:
     Example:
         client.get("/ui/runs/run-001/columns")
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     store = _store_path()
-    return columns_page(
-        run=_require_run(store, run_id),
-        columns=get_column_details(store, run_id),
+    return _framed(
+        columns_page(
+            run=_require_run(store, run_id),
+            columns=get_column_details(store, run_id),
+            language=language,
+        ),
+        switch,
     )
 
 
 @app.get("/ui/runs/{run_id}/issues", tags=["screens"], response_class=HTMLResponse)
-def screen_issues(run_id: str) -> str:
+def screen_issues(request: Request, run_id: str) -> str:
     """Render one run's issue list.
 
     Args:
+        request: The HTTP request; drives the language switch.
         run_id: The run to show.
 
     Returns:
@@ -573,10 +676,20 @@ def screen_issues(run_id: str) -> str:
 
         GET /ui/runs/run-001/issues
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     store = _store_path()
     run = _require_run(store, run_id)
     issues = get_run_issues(store_path=store, run_id=run_id)
-    return issues_page(run=run, issues=issues[:ISSUE_PAGE_SIZE], total=len(issues))
+    return _framed(
+        issues_page(
+            run=run,
+            issues=issues[:ISSUE_PAGE_SIZE],
+            total=len(issues),
+            language=language,
+        ),
+        switch,
+    )
 
 
 def _require_run(store: Path, run_id: str) -> dict[str, Any]:
@@ -603,10 +716,11 @@ def _require_run(store: Path, run_id: str) -> dict[str, Any]:
 
 
 @app.get("/ui/runs/{run_id}/rules", tags=["screens"], response_class=HTMLResponse)
-def screen_rules(run_id: str) -> str:
+def screen_rules(request: Request, run_id: str) -> str:
     """Render what each rule did in one run.
 
     Args:
+        request: The HTTP request; drives the language switch.
         run_id: The run to show.
 
     Returns:
@@ -620,15 +734,21 @@ def screen_rules(run_id: str) -> str:
 
         GET /ui/runs/run-001/rules
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     store = _store_path()
-    return rules_page(
-        run=_require_run(store, run_id),
-        results=get_run_rule_results(store, run_id),
+    return _framed(
+        rules_page(
+            run=_require_run(store, run_id),
+            results=get_run_rule_results(store, run_id),
+            language=language,
+        ),
+        switch,
     )
 
 
 @app.get("/ui/rules/{rule_name}", tags=["screens"], response_class=HTMLResponse)
-def screen_rule_history(rule_name: str) -> str:
+def screen_rule_history(request: Request, rule_name: str) -> str:
     """Render one rule's results across runs.
 
     Not scoped to a run: history is the question that spans them.
@@ -640,6 +760,7 @@ def screen_rule_history(rule_name: str) -> str:
     surface.
 
     Args:
+        request: The HTTP request; drives the language switch.
         rule_name: The rule to follow.
 
     Returns:
@@ -649,14 +770,20 @@ def screen_rule_history(rule_name: str) -> str:
 
         GET /ui/rules/not-null-email
     """
-    return rule_history_page(
-        rule_name=rule_name,
-        history=get_rule_history(_store_path(), rule_name),
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
+    return _framed(
+        rule_history_page(
+            rule_name=rule_name,
+            history=get_rule_history(_store_path(), rule_name),
+            language=language,
+        ),
+        switch,
     )
 
 
 @app.get("/ui/trends", tags=["screens"], response_class=HTMLResponse)
-def screen_trends() -> str:
+def screen_trends(request: Request) -> str:
     """Render the trends screen for the most recent successful run.
 
     Follows each column-level completeness metric of the newest successful run
@@ -665,6 +792,9 @@ def screen_trends() -> str:
     no successful run, or a run with no column metrics, renders the trends empty
     state rather than failing.
 
+    Args:
+        request: The HTTP request; drives the language switch.
+
     Returns:
         The page HTML.
 
@@ -672,6 +802,8 @@ def screen_trends() -> str:
 
         GET /ui/trends
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     store = _store_path()
     runs = list_runs(store, status="success", limit=1)
     metric_trends: list[tuple[str, list[dict[str, Any]]]] = []
@@ -689,16 +821,19 @@ def screen_trends() -> str:
                 dimension="completeness",
             )
             metric_trends.append((f"{metric.get('table_name')}.{column}", trend))
-    return trends_page(metric_trends=metric_trends)
+    return _framed(trends_page(metric_trends=metric_trends, language=language), switch)
 
 
 @app.get("/ui/fleet", tags=["screens"], response_class=HTMLResponse)
-def screen_fleet() -> str:
+def screen_fleet(request: Request) -> str:
     """Render the fleet view: aggregated health across connections.
 
     One row per connection -- run counts, failures, and the newest run's
     status -- so a DBA watching many databases sees which ones are healthy
     without opening each one.
+
+    Args:
+        request: The HTTP request; drives the language switch.
 
     Returns:
         The page HTML.
@@ -707,11 +842,13 @@ def screen_fleet() -> str:
 
         GET /ui/fleet
     """
-    return fleet_page(fleet=get_fleet_summary(_store_path()))
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
+    return _framed(fleet_page(fleet=get_fleet_summary(_store_path()), language=language), switch)
 
 
 @app.get("/ui/wall", tags=["screens"], response_class=HTMLResponse)
-def screen_wall() -> str:
+def screen_wall(request: Request) -> str:
     """Render the wallboard: every connection's state at a glance, needs first.
 
     The fleet table is the detail view; this is the screen-on-a-wall view --
@@ -722,6 +859,9 @@ def screen_wall() -> str:
     default -- a human page must render, and ``/health/ready`` is the
     surface that reports a bad value.
 
+    Args:
+        request: The HTTP request; drives the language switch.
+
     Returns:
         The page HTML.
 
@@ -729,5 +869,14 @@ def screen_wall() -> str:
 
         GET /ui/wall
     """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
     max_age_hours, _, _ = _health_config()
-    return wall_page(fleet=get_fleet_summary(_store_path()), max_age_hours=max_age_hours)
+    return _framed(
+        wall_page(
+            fleet=get_fleet_summary(_store_path()),
+            max_age_hours=max_age_hours,
+            language=language,
+        ),
+        switch,
+    )

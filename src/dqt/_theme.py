@@ -119,6 +119,10 @@ tr:nth-child(even) td {{ background: {colour["stripe"]}; }}
 .err {{ background: {colour["err_bg"]}; color: {colour["err_ink"]}; }}
 .meta {{ font-size: 0.82rem; color: {colour["muted"]}; margin-bottom: 8px; }}
 .empty {{ font-size: 0.9rem; color: {colour["muted"]}; padding: 8px 0; }}
+/* The language switch: frame, not content -- every page carries it, and
+   "end" flips it to the correct side under RTL without a second rule. */
+.lang-bar {{ text-align: end; margin-bottom: 6px; }}
+.lang-switch {{ font-size: 0.8rem; color: {colour["muted"]}; }}
 /* The wallboard: tiles per connection, coloured with the badge palette --
    one set of severity colours means one thing, in both delivery modes. */
 .wall {{

@@ -40,9 +40,11 @@ def test_trends_route_draws_the_latest_run_column_trends(monkeypatch, tmp_path) 
     renders their trends, end to end through a store seeded with two runs."""
     from datetime import UTC, datetime
 
+    from fastapi.testclient import TestClient
+
     from dqt.common.models import DQMetric, PipelineResult
     from dqt.common.storage import RunStore
-    from dqt.ui.app import screen_trends
+    from dqt.ui.app import app
 
     db = tmp_path / "runs.db"
     store = RunStore(db_path=db)
@@ -72,7 +74,7 @@ def test_trends_route_draws_the_latest_run_column_trends(monkeypatch, tmp_path) 
         )
     monkeypatch.setenv("DQT_STORE_PATH", str(db))
 
-    html = screen_trends()
+    html = TestClient(app).get("/ui/trends").text
 
     assert "dqt-trend" in html
     assert "orders.email" in html
@@ -81,14 +83,16 @@ def test_trends_route_draws_the_latest_run_column_trends(monkeypatch, tmp_path) 
 def test_trends_route_renders_empty_state_without_a_successful_run(monkeypatch, tmp_path) -> None:
     """An empty store has no run to follow, so the screen says so instead of
     crashing or drawing a phantom chart."""
+    from fastapi.testclient import TestClient
+
     from dqt.common.storage import RunStore
-    from dqt.ui.app import screen_trends
+    from dqt.ui.app import app
 
     db = tmp_path / "runs.db"
     RunStore(db_path=db).init_schema()
     monkeypatch.setenv("DQT_STORE_PATH", str(db))
 
-    html = screen_trends()
+    html = TestClient(app).get("/ui/trends").text
 
     assert "empty" in html
 
@@ -99,9 +103,11 @@ def test_trends_route_skips_metrics_without_a_column(monkeypatch, tmp_path) -> N
     label; with nothing left to draw, the screen shows its empty state."""
     from datetime import UTC, datetime
 
+    from fastapi.testclient import TestClient
+
     from dqt.common.models import DQMetric, PipelineResult
     from dqt.common.storage import RunStore
-    from dqt.ui.app import screen_trends
+    from dqt.ui.app import app
 
     db = tmp_path / "runs.db"
     store = RunStore(db_path=db)
@@ -130,6 +136,6 @@ def test_trends_route_skips_metrics_without_a_column(monkeypatch, tmp_path) -> N
     )
     monkeypatch.setenv("DQT_STORE_PATH", str(db))
 
-    html = screen_trends()
+    html = TestClient(app).get("/ui/trends").text
 
     assert "empty" in html

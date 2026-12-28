@@ -225,6 +225,65 @@ def test_health_ready_follows_the_token_gate(
     assert authorized.status_code == 200
 
 
+def test_the_overview_renders_in_persian_when_asked(client: TestClient) -> None:
+    """?lang=fa drives the whole page: RTL layout and translated words.
+
+    The language is a query string, not a script -- the screen is usable
+    with JavaScript disabled (PLAN-VIZ-UI §2.4)."""
+    html = client.get("/ui?lang=fa").text
+
+    assert 'dir="rtl"' in html
+    assert "نمای کلی" in html
+
+
+def test_an_unknown_language_falls_back_to_english(client: TestClient) -> None:
+    """An unrecognized ?lang= is ignored, not guessed at."""
+    html = client.get("/ui?lang=de").text
+
+    assert 'dir="rtl"' not in html
+    assert "Overview" in html
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/ui",
+        "/ui/trends",
+        "/ui/fleet",
+        "/ui/wall",
+        "/ui/runs/run-001",
+        "/ui/runs/run-001/columns",
+        "/ui/runs/run-001/issues",
+        "/ui/runs/run-001/rules",
+        "/ui/rules/no-such-rule",
+    ],
+)
+def test_every_screen_carries_a_language_switch(client: TestClient, path: str) -> None:
+    """The switch is on every screen, and points at the same screen in the
+    other language -- discoverability is the point of the feature."""
+    html = client.get(path).text
+
+    assert "lang-switch" in html
+    assert "lang=fa" in html
+
+
+def test_the_language_switch_keeps_other_query_params(client: TestClient) -> None:
+    """Toggling language on a filtered page must not lose the filter: the
+    href carries the path, the other lang, and every other param."""
+    html = client.get("/ui/runs/run-001/issues?severity=error&lang=en").text
+
+    assert "lang=fa" in html
+    assert "severity=error" in html
+
+
+def test_the_language_switch_sits_above_the_content(client: TestClient) -> None:
+    """The switch is frame, not content: it renders at the top of the body,
+    before whatever the page function produced."""
+    html = client.get("/ui/wall").text
+
+    assert html.index("lang-bar") < html.index('class="wall"')
+
+
 def test_runs_endpoint_returns_the_seeded_run(client: TestClient) -> None:
     """One run was seeded, so the collection has exactly one member."""
     response = client.get("/runs")
