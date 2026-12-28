@@ -48,6 +48,11 @@ THEME_BOOTSTRAP = (
 #: for the same privacy-mode reason as the bootstrap; a failed refresh keeps
 #: the old content, because a screen that cannot update is still a screen
 #: that works.
+#: Timestamps follow the same pattern through ``relativizeTimes``: the
+#: server renders the absolute instant, the script upgrades it to relative
+#: words in the page's own language -- a small en/fa vocabulary lives here
+#: because the upgrade is the script's, and the words it needs are the
+#: script's. An unparseable or empty timestamp is left exactly as rendered.
 SCREEN_SCRIPT = (
     "<script>\n"
     "(function(){"
@@ -98,7 +103,24 @@ SCREEN_SCRIPT = (
     "});"
     "});"
     "}"
+    "function relativizeTimes(){"
+    'var w=(document.documentElement.lang==="fa")?'
+    '{now:"همین حالا",min:"دقیقه پیش",hr:"ساعت پیش",day:"روز پیش"}'
+    ':{now:"just now",min:"min ago",hr:"h ago",day:"d ago"};'
+    "Array.prototype.forEach.call("
+    'document.querySelectorAll("time.utc-time[datetime]"),function(t){'
+    'var d=new Date(t.getAttribute("datetime"));'
+    "if(isNaN(d.getTime()))return;"
+    "var mins=Math.round((Date.now()-d.getTime())/60000),txt;"
+    "if(mins<1)txt=w.now;"
+    'else if(mins<60)txt=mins+" "+w.min;'
+    'else if(mins<1440)txt=Math.round(mins/60)+" "+w.hr;'
+    'else txt=Math.round(mins/1440)+" "+w.day;'
+    "t.textContent=txt;"
+    't.title=t.getAttribute("datetime")+" — "+d.toLocaleString();'
+    "});}"
     "wireSearch();"
+    "relativizeTimes();"
     'var live=document.body.getAttribute("data-live");'
     "if(live){"
     "setInterval(function(){"
@@ -109,6 +131,7 @@ SCREEN_SCRIPT = (
     "document.title=doc.title;"
     "window.scrollTo(0,y);"
     "wireSearch();"
+    "relativizeTimes();"
     "}).catch(function(){});"
     "},parseInt(live,10)*1000);"
     "}"

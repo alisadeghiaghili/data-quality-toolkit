@@ -325,6 +325,22 @@ def test_every_screen_carries_a_theme_toggle_and_bootstrap(client: TestClient) -
     assert "html.js .theme-toggle" in html
 
 
+def test_an_empty_store_renders_the_overview_empty_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh install has no runs: the overview says so instead of
+    crashing -- and it still carries its frame, because the empty branch is
+    a branch like any other."""
+    db = tmp_path / "empty.db"
+    RunStore(db_path=db).init_schema()
+    monkeypatch.setenv("DQT_STORE_PATH", str(db))
+
+    html = TestClient(app).get("/ui").text
+
+    assert "No runs recorded" in html
+    assert "lang-switch" in html
+
+
 def test_runs_endpoint_returns_the_seeded_run(client: TestClient) -> None:
     """One run was seeded, so the collection has exactly one member."""
     response = client.get("/runs")

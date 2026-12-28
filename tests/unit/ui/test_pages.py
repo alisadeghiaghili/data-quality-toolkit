@@ -196,6 +196,20 @@ class TestTheOverviewAnswersItsQuestion:
 
         assert 'class="dqt-spark"' not in html
 
+    def test_the_runs_table_marks_its_timestamps_as_time_elements(self) -> None:
+        """Absolute ISO stays the no-JS truth; the <time> element is the
+        hook the enhancement script upgrades to relative words -- the
+        phone-at-2am reading."""
+        html = _overview()
+
+        assert "<time " in html
+        assert 'class="utc-time"' in html
+
+    def test_the_fleet_marks_its_last_run_timestamp(self) -> None:
+        html = fleet_page(fleet=[_entry("conn-a")])
+
+        assert 'class="utc-time"' in html
+
     def test_the_connection_is_named(self) -> None:
         """A DBA with several connections needs to know which one this is."""
         assert "warehouse" in _overview()
@@ -514,6 +528,12 @@ class TestSearchAndSort:
         assert "data-live" in SCREEN_SCRIPT
         assert "DOMParser" in SCREEN_SCRIPT
         assert "wireSearch" in SCREEN_SCRIPT
+
+    def test_the_script_relaxes_timestamps_into_relative_words(self) -> None:
+        """The upgrade needs its words in the page's own language; the small
+        en/fa vocabulary ships inside the script, keyed off <html lang>."""
+        assert "utc-time" in SCREEN_SCRIPT
+        assert "همین حالا" in SCREEN_SCRIPT
 
 
 class TestTheIssueListIsReadableAndBounded:

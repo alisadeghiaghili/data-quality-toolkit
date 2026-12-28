@@ -211,6 +211,16 @@ details > summary {{
     cursor: pointer; font-weight: 600; color: var(--brand); margin: 16px 0 8px;
 }}
 details[open] > summary {{ margin-bottom: 8px; }}
+/* Phones: the screens a DBA checks from a phone at 2am. Tables shrink
+   rather than restructure -- a wide table scrolls the page, which a browser
+   already does, and restructuring tables for small screens is how
+   accessibility quietly dies. */
+@media (max-width: 700px) {{
+    body {{ padding: 10px; }}
+    h1 {{ font-size: 1.2rem; }}
+    table {{ font-size: 0.78rem; }}
+    td, th {{ padding: 5px 6px; }}
+}}
 /* The wallboard: tiles per connection, coloured with the badge palette --
    one set of severity colours means one thing, in both delivery modes. */
 .wall {{

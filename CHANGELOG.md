@@ -88,6 +88,38 @@ Dates are the merge dates on `main`.
   Attention-getting tiles sort first, oldest within a state, and the page
   refreshes itself every 60 seconds. The staleness window is the same
   `DQT_HEALTH_MAX_AGE_HOURS` knob; the overview nav links to it.
+- **Dimension sparklines on the overview + a score column on the fleet.**
+  The dimension cards answer which way quality is going, not only how it
+  stands: run-scope rollups for the newest runs are read in one round-trip
+  and drawn card-sized by `viz.sparkline` — `trend_line`'s honesty included
+  (one point is a text answer, not a dot). The fleet table gains the newest
+  run's rollup mean as a scannable, sortable number (`n/a` without rollups —
+  None is not 0). Also fixes a latent visual defect found on the way: the
+  trend chart's line had no CSS rule and every trend ever drawn was
+  invisible — structure was tested, visibility never was.
+- **The dashboard got interactive — and the no-JS rule became "JS not
+  required" (`docs/PLAN-VIZ-UI.md` §2.4, dated revision; the SPA rejection
+  stands).** One hand-written inline script — no dependencies, no build
+  step — enhances pages that were already complete without it: click-to-sort
+  on every table (numeric-aware, direction announced through `aria-sort`),
+  instant search on the lists that grow without bound (issues, columns,
+  fleet — the input is server-rendered and hidden until the script ran), a
+  dark mode that is a theme rather than a second stylesheet (one palette of
+  CSS variables defined twice; the dark palette clears the same WCAG AA
+  contrast tests as the light one, measured not eyeballed; resolved
+  pre-paint from `?theme=`, then localStorage, then the OS preference),
+  collapsible sections via native `<details>` with the count riding the
+  summary, and self-refreshing overview/fleet (body swap through
+  `DOMParser`, scroll preserved, wiring re-run idempotently). Language
+  became reachable at last: `?lang=fa` drives every screen — Persian was
+  implemented across the glossary and the pages, but no route carried it —
+  with a frame-level switch that keeps the path and every other query
+  parameter. Timestamps render as `<time>` elements: absolute ISO with
+  scripting off, relative words and local time in the title with it. Tables
+  shrink rather than restructure on phones. The old "no JavaScript" test
+  became "JavaScript is not required": the two trusted scripts are stripped
+  and asserted known, and any other script or inline handler still fails
+  the suite.
 
 ### Docs
 

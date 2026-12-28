@@ -349,7 +349,7 @@ def overview_page(
                     attrs={"href": f"/ui/runs/{entry['run_id']}"},
                 ),
                 _status_badge(str(entry.get("status", "")), language),
-                Raw(ltr_span(entry.get("started_at", ""))),
+                _utc_time(entry.get("started_at", "")),
                 Raw(ltr_span(entry.get("connection_id", ""))),
             ]
             for entry in runs
@@ -532,6 +532,34 @@ def _searchable_table(
     )
 
 
+def _utc_time(value: object) -> Raw:
+    """A timestamp as a ``<time>`` element: ISO text now, relative words later.
+
+    The server renders the absolute instant -- the truth with scripting off,
+    and what a copy-paste or a search should carry. The enhancement script
+    upgrades the text in place to "2 h ago" (in the page's language) and
+    moves the absolute plus the reader's local time into the title, which is
+    the phone-at-2am reading. The ``datetime`` attribute keeps the
+    machine-readable instant for the upgrade to parse; an empty value simply
+    renders an empty element the upgrade skips.
+
+    Args:
+        value: The stored timestamp, as the API returns it.
+
+    Returns:
+        The time element.
+
+    Example:
+        cell = _utc_time("2026-12-28T10:00:00+00:00")
+    """
+    text = str(value or "")
+    return element(
+        "time",
+        Raw(ltr_span(text)),
+        attrs={"class": "utc-time", "datetime": text},
+    )
+
+
 def _fleet_score_cell(entry: Mapping[str, Any]) -> Raw:
     """The fleet's score cell: the newest run's rollup mean, or n/a.
 
@@ -582,7 +610,7 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
             _fleet_score_cell(entry),
             element(
                 "a",
-                Raw(ltr_span(str(entry.get("latest_started_at") or ""))),
+                _utc_time(entry.get("latest_started_at")),
                 attrs={"href": f"/ui/runs/{entry.get('latest_run_id')}"},
             ),
         ]
