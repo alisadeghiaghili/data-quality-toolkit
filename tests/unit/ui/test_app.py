@@ -122,6 +122,14 @@ def test_runs_endpoint_returns_the_seeded_run(client: TestClient) -> None:
     assert body[0]["connection_id"] == "conn-a"
 
 
+def test_the_fleet_screen_lists_each_connection(client: TestClient) -> None:
+    """The fleet view aggregates per connection; the fixture seeded conn-a."""
+    html = client.get("/ui/fleet").text
+
+    assert "conn-a" in html
+    assert "Fleet" in html
+
+
 def test_run_detail_averages_only_completeness(client: TestClient) -> None:
     """The summary endpoint reports the hand-derived completeness mean.
 

@@ -838,6 +838,58 @@ class RunStore:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def load_fleet_summary(self) -> list[dict[str, Any]]:
+        """One aggregated-health row per connection, for the fleet view.
+
+        A DBA watching many databases wants "which connections exist and is
+        each one healthy", not a flat run list.  This folds ``runs`` into one
+        row per ``connection_id``: how many runs it has, how many failed, and
+        the newest run's identity and status -- so the fleet screen can show
+        health at a glance and link through to the latest run.
+
+        One query (a window pick plus a group count), so the fleet screen
+        costs a single round-trip rather than one per connection, and the
+        result grows with connections, never with runs.
+
+        Returns:
+            Plain dicts ordered by ``connection_id``, each carrying
+            ``connection_id``, ``run_count``, ``failed_count``,
+            ``latest_run_id``, ``latest_status`` and ``latest_started_at``.
+            Empty when no run has been stored.
+
+        Example:
+            fleet = store.load_fleet_summary()
+        """
+        sql = """
+            SELECT
+                latest.connection_id AS connection_id,
+                latest.run_id        AS latest_run_id,
+                latest.status        AS latest_status,
+                latest.started_at    AS latest_started_at,
+                counts.run_count     AS run_count,
+                counts.failed_count  AS failed_count
+            FROM (
+                SELECT connection_id, run_id, status, started_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY connection_id ORDER BY started_at DESC
+                       ) AS rn
+                FROM runs
+            ) AS latest
+            JOIN (
+                SELECT connection_id,
+                       COUNT(*) AS run_count,
+                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)
+                           AS failed_count
+                FROM runs
+                GROUP BY connection_id
+            ) AS counts ON counts.connection_id = latest.connection_id
+            WHERE latest.rn = 1
+            ORDER BY latest.connection_id
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(sql).fetchall()
+        return [dict(r) for r in rows]
+
     def load_metrics(
         self,
         run_id: str,

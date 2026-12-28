@@ -255,6 +255,46 @@ class TestSaveRun:
 # ---------------------------------------------------------------------------
 
 
+class TestFleetSummary:
+    """The fleet view's data: one aggregated-health row per connection."""
+
+    @staticmethod
+    def _result(
+        run_id: str, connection_id: str, day: int, status: str = "success"
+    ) -> PipelineResult:
+        """Build a minimal run result for fleet-aggregation tests."""
+        return PipelineResult(
+            run_id=run_id,
+            connection_id=connection_id,
+            started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+            status=status,
+        )
+
+    def test_load_fleet_summary_aggregates_per_connection(self, store: RunStore) -> None:
+        """One row per connection: counts + the latest run's status."""
+        store.save_run(self._result("run-a1", "conn-a", 1))
+        store.save_run(self._result("run-a2", "conn-a", 2))
+        store.save_run(self._result("run-b1", "conn-b", 1, status="failed"))
+
+        summary = store.load_fleet_summary()
+
+        assert len(summary) == 2
+        by_conn = {row["connection_id"]: row for row in summary}
+        assert by_conn["conn-a"]["run_count"] == 2
+        assert by_conn["conn-a"]["failed_count"] == 0
+        assert by_conn["conn-a"]["latest_run_id"] == "run-a2"
+        assert by_conn["conn-a"]["latest_status"] == "success"
+        assert by_conn["conn-b"]["run_count"] == 1
+        assert by_conn["conn-b"]["failed_count"] == 1
+        assert by_conn["conn-b"]["latest_run_id"] == "run-b1"
+        assert by_conn["conn-b"]["latest_status"] == "failed"
+
+    def test_load_fleet_summary_is_empty_for_an_empty_store(self, store: RunStore) -> None:
+        """No runs means no connections: an empty list, not an error."""
+        assert store.load_fleet_summary() == []
+
+
 class TestSaveRunIsStrictAboutConstraints:
     """NEW-Y: a save the schema refuses raises — it never silently drops rows.
 

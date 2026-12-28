@@ -27,7 +27,7 @@ from __future__ import annotations
 from typing import Any
 
 from dqt.i18n import translate
-from dqt.ui.pages import issues_page, overview_page, run_page
+from dqt.ui.pages import fleet_page, issues_page, overview_page, run_page
 
 _RUN: dict[str, Any] = {
     "run_id": "run-1",
@@ -152,6 +152,10 @@ class TestTheOverviewAnswersItsQuestion:
         URL -- the overview is where a DBA starts, so the link belongs here."""
         assert "/ui/trends" in _overview()
 
+    def test_the_overview_links_to_the_fleet_screen(self) -> None:
+        """The fleet screen is one click from the hub, like trends."""
+        assert "/ui/fleet" in _overview()
+
     def test_the_connection_is_named(self) -> None:
         """A DBA with several connections needs to know which one this is."""
         assert "warehouse" in _overview()
@@ -217,6 +221,34 @@ class TestTheExplorerListsTables:
 
         assert "Excluded tables" in html
         assert "tmp_log" in html
+
+
+class TestTheFleetViewShowsEveryConnection:
+    """The fleet screen: each connection's health at a glance."""
+
+    def test_each_connection_is_listed_with_its_health(self) -> None:
+        """Counts, the latest status, and a link through to the newest run."""
+        html = fleet_page(
+            fleet=[
+                {
+                    "connection_id": "pg-prod",
+                    "run_count": 3,
+                    "failed_count": 1,
+                    "latest_run_id": "run-9",
+                    "latest_status": "failed",
+                    "latest_started_at": "2026-09-05T09:00:00+00:00",
+                },
+            ],
+        )
+
+        assert "pg-prod" in html
+        assert ">3<" in html
+        assert "failed" in html
+        assert "run-9" in html
+
+    def test_an_empty_fleet_says_so(self) -> None:
+        """No runs recorded is an answer, not a blank page."""
+        assert "no runs" in fleet_page(fleet=[]).lower()
 
 
 class TestTheIssueListIsReadableAndBounded:

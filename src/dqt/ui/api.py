@@ -253,6 +253,22 @@ def get_run_excluded_tables(store_path: str | Path, run_id: str) -> list[dict[st
     return _store(store_path).load_excluded_tables(run_id)
 
 
+def get_fleet_summary(store_path: str | Path) -> list[dict[str, Any]]:
+    """Return one aggregated-health row per connection in the store.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+
+    Returns:
+        One plain dict per connection, ordered by ``connection_id``, each
+        carrying its run counts and its latest run's status.
+
+    Example:
+        fleet = get_fleet_summary("dqt_runs.db")
+    """
+    return _store(store_path).load_fleet_summary()
+
+
 def get_rule_history(
     store_path: str | Path, rule_name: str, limit: int = 50
 ) -> list[dict[str, Any]]:

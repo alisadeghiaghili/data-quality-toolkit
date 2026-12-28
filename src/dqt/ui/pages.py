@@ -320,6 +320,8 @@ def overview_page(
         element(
             "nav",
             element("a", translate("trends", language), attrs={"href": "/ui/trends"}),
+            " · ",
+            element("a", translate("fleet", language), attrs={"href": "/ui/fleet"}),
         ),
         _dimension_cards(dimension_scores, language),
         _counts_chart(
@@ -426,6 +428,64 @@ def run_page(
                 attrs={"href": f"/ui/runs/{run['run_id']}/issues"},
             ),
         ),
+    )
+
+
+def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en") -> str:
+    """Render the fleet view: every connection's health at a glance.
+
+    A DBA watching many databases needs one screen that answers "which
+    connections exist and is each one healthy", instead of opening runs one by
+    one.  Each row is a connection: how many runs it has, how many failed, the
+    newest run's status, and a link through to that run.  A store with no runs
+    yet renders the empty state rather than a blank table.
+
+    Args:
+        fleet: One row per connection, from ``get_fleet_summary``.
+        language: Which language to render in.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = fleet_page(fleet=[])
+    """
+    rows: list[list[object]] = [
+        [
+            Raw(ltr_span(str(entry.get("connection_id") or ""))),
+            entry.get("run_count", 0),
+            entry.get("failed_count", 0),
+            _status_badge(str(entry.get("latest_status", "")), language),
+            element(
+                "a",
+                Raw(ltr_span(str(entry.get("latest_started_at") or ""))),
+                attrs={"href": f"/ui/runs/{entry.get('latest_run_id')}"},
+            ),
+        ]
+        for entry in fleet
+    ]
+    body = (
+        table(
+            [
+                translate("connection", language),
+                translate("runs", language),
+                translate("failed_label", language),
+                translate("status", language),
+                translate("last_run", language),
+            ],
+            rows,
+        )
+        if rows
+        else element("p", translate("no_runs", language), attrs={"class": "empty"})
+    )
+    return _page(
+        translate("fleet", language),
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (translate("fleet", language), None),
+        ),
+        body,
     )
 
 

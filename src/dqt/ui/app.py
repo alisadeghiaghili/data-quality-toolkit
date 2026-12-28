@@ -64,6 +64,7 @@ from dqt import __version__
 from dqt.ui.api import (
     get_column_details,
     get_dimension_scores,
+    get_fleet_summary,
     get_issue_counts_by_dimension,
     get_issue_counts_by_severity,
     get_metric_score_trend,
@@ -81,6 +82,7 @@ from dqt.ui.auth import UITokenAuthMiddleware
 from dqt.ui.pages import (
     ISSUE_PAGE_SIZE,
     columns_page,
+    fleet_page,
     issues_page,
     overview_page,
     rule_history_page,
@@ -546,3 +548,21 @@ def screen_trends() -> str:
             )
             metric_trends.append((f"{metric.get('table_name')}.{column}", trend))
     return trends_page(metric_trends=metric_trends)
+
+
+@app.get("/ui/fleet", tags=["screens"], response_class=HTMLResponse)
+def screen_fleet() -> str:
+    """Render the fleet view: aggregated health across connections.
+
+    One row per connection -- run counts, failures, and the newest run's
+    status -- so a DBA watching many databases sees which ones are healthy
+    without opening each one.
+
+    Returns:
+        The page HTML.
+
+    Example::
+
+        GET /ui/fleet
+    """
+    return fleet_page(fleet=get_fleet_summary(_store_path()))
