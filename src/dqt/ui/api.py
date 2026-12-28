@@ -309,6 +309,78 @@ def get_dimension_score_history(
     return grouped
 
 
+def search_entities(
+    store_path: str | Path, query: str, *, limit: int = 20
+) -> dict[str, list[dict[str, Any]]]:
+    """Return tables, rules and runs whose names match a query.
+
+    The search page's feed: one store read, three categories, each a list
+    of plain dicts. The route passes the query through as-is; the store
+    escapes LIKE metacharacters, so a query is a substring, not SQL.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        query: The substring to match.
+        limit: Maximum rows per category.
+
+    Returns:
+        ``{"tables": [...], "rules": [...], "runs": [...]}``.
+
+    Example:
+        results = search_entities("dqt_runs.db", "customers")
+    """
+    return _store(store_path).search_entities(query, limit=limit)
+
+
+def get_table_dossier(
+    store_path: str | Path, table_name: str, schema_name: str | None = None
+) -> dict[str, Any]:
+    """Assemble everything DQT knows about one table.
+
+    The dossier: the runs that profiled it (newest first), the newest of
+    those runs' column statistics scoped to the table, and that run's
+    issues for it. Assembled here so the route stays routing -- the same
+    division of labour every other api function keeps.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        table_name: The table to follow.
+        schema_name: Narrow to one schema; ``None`` follows the name across
+            schemas (history and issues do; the column statistics are
+            filtered to the schema when given).
+
+    Returns:
+        A dict with ``table_name``, ``schema_name``, ``history``,
+        ``latest_run_id`` (None when never profiled), ``columns`` and
+        ``issues``.  A table nobody profiled is an answer: empty lists,
+        not an error.
+
+    Example:
+        dossier = get_table_dossier("dqt_runs.db", "customers", schema_name="main")
+    """
+    store = _store(store_path)
+    history = store.load_table_history(table_name, schema_name=schema_name)
+    latest_run_id = str(history[0]["run_id"]) if history else None
+    columns: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = []
+    if latest_run_id is not None:
+        columns = [
+            column
+            for column in get_column_details(store_path, latest_run_id)
+            if column.get("table_name") == table_name
+            and (schema_name is None or column.get("schema_name") == schema_name)
+        ]
+        issues = store.load_issues(latest_run_id, table_name=table_name)[:50]
+    return {
+        "table_name": table_name,
+        "schema_name": schema_name,
+        "history": history,
+        "latest_run_id": latest_run_id,
+        "columns": columns,
+        "issues": issues,
+    }
+
+
 def get_rule_history(
     store_path: str | Path, rule_name: str, limit: int = 50
 ) -> list[dict[str, Any]]:

@@ -81,20 +81,24 @@ from dqt.ui.api import (
     get_run_rule_results,
     get_run_summary,
     get_score_changes,
+    get_table_dossier,
     list_runs,
     list_tables_for_run,
+    search_entities,
 )
 from dqt.ui.auth import UITokenAuthMiddleware
 from dqt.ui.health import UNHEALTHY, format_duration
 from dqt.ui.pages import (
     ISSUE_PAGE_SIZE,
     columns_page,
+    dossier_page,
     fleet_page,
     issues_page,
     overview_page,
     rule_history_page,
     rules_page,
     run_page,
+    search_page,
     trends_page,
     wall_page,
 )
@@ -552,7 +556,30 @@ def _lang_switch(request: Request, language: Language) -> Raw:
             "title": translate("dark_mode", language),
         },
     )
-    return element("div", link, toggle, attrs={"class": "lang-bar"})
+    form = element(
+        "form",
+        element(
+            "input",
+            attrs={
+                "type": "hidden",
+                "name": "lang",
+                "value": language,
+            },
+        ),
+        element(
+            "input",
+            attrs={
+                "type": "search",
+                "name": "q",
+                "class": "frame-search",
+                "placeholder": translate("search", language),
+                "aria-label": translate("search", language),
+            },
+        ),
+        element("button", translate("search", language), attrs={"type": "submit"}),
+        attrs={"action": "/ui/search", "method": "get", "class": "search-form"},
+    )
+    return element("div", form, link, toggle, attrs={"class": "lang-bar"})
 
 
 def _framed(html: str, switch: Raw, theme: str = "", live: bool = False) -> str:
@@ -683,6 +710,7 @@ def screen_run(request: Request, run_id: str) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )
 
 
@@ -714,6 +742,7 @@ def screen_run_columns(request: Request, run_id: str) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )
 
 
@@ -748,6 +777,7 @@ def screen_issues(request: Request, run_id: str) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )
 
 
@@ -803,6 +833,7 @@ def screen_rules(request: Request, run_id: str) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )
 
 
@@ -838,6 +869,7 @@ def screen_rule_history(request: Request, rule_name: str) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )
 
 
@@ -915,6 +947,80 @@ def screen_fleet(request: Request) -> str:
     )
 
 
+@app.get("/ui/search", tags=["screens"], response_class=HTMLResponse)
+def screen_search(
+    request: Request,
+    q: Annotated[str, Query(description="The substring to find")] = "",
+) -> str:
+    """Render the search screen: tables, rules and runs whose names match.
+
+    An empty query prompts rather than searching everything -- a store with
+    thousands of tables would answer "everything", which is the same as
+    saying nothing.
+
+    Args:
+        request: The HTTP request; drives the language switch.
+        q: The substring to find.
+
+    Returns:
+        The page HTML.
+
+    Example::
+
+        GET /ui/search?q=customers
+    """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
+    query = q.strip()
+    results = search_entities(_store_path(), query) if query else {}
+    return _framed(
+        search_page(query=query, results=results, language=language),
+        switch,
+        _screen_theme(request),
+    )
+
+
+@app.get("/ui/tables/{table_name}", tags=["screens"], response_class=HTMLResponse)
+def screen_table(
+    request: Request,
+    table_name: str,
+    schema: Annotated[str | None, Query(description="Narrow to one schema")] = None,
+) -> str:
+    """Render one table's dossier: runs, latest column stats, latest issues.
+
+    An unknown or never-profiled table is a page that says so, not a 404:
+    "DQT has never profiled this" is an answer about the table's history,
+    consistent with how the rule history screen treats a rule that never
+    matched.
+
+    Args:
+        request: The HTTP request; drives the language switch.
+        table_name: The table the dossier is about.
+        schema: Optional schema qualifier.
+
+    Returns:
+        The page HTML.
+
+    Example::
+
+        GET /ui/tables/customers?schema=main
+    """
+    language = _screen_language(request)
+    switch = _lang_switch(request, language)
+    schema_name = schema or None
+    dossier = get_table_dossier(_store_path(), table_name, schema_name=schema_name)
+    return _framed(
+        dossier_page(
+            table_name=table_name,
+            schema_name=schema_name,
+            dossier=dossier,
+            language=language,
+        ),
+        switch,
+        _screen_theme(request),
+    )
+
+
 @app.get("/ui/wall", tags=["screens"], response_class=HTMLResponse)
 def screen_wall(request: Request) -> str:
     """Render the wallboard: every connection's state at a glance, needs first.
@@ -947,4 +1053,5 @@ def screen_wall(request: Request) -> str:
             language=language,
         ),
         switch,
+        _screen_theme(request),
     )

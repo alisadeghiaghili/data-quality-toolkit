@@ -29,7 +29,15 @@ from typing import Any
 
 from dqt.i18n import translate
 from dqt.ui._script import SCREEN_SCRIPT, THEME_BOOTSTRAP
-from dqt.ui.pages import fleet_page, issues_page, overview_page, run_page, wall_page
+from dqt.ui.pages import (
+    dossier_page,
+    fleet_page,
+    issues_page,
+    overview_page,
+    run_page,
+    search_page,
+    wall_page,
+)
 
 #: A fixed "now" for wall tests: staleness is a property of the clock, so
 #: the tests hand the clock instead of borrowing the wall clock's.
@@ -534,6 +542,99 @@ class TestSearchAndSort:
         en/fa vocabulary ships inside the script, keyed off <html lang>."""
         assert "utc-time" in SCREEN_SCRIPT
         assert "همین حالا" in SCREEN_SCRIPT
+
+
+class TestSearchAndDossierPages:
+    """Search results link onward; the dossier answers in one page."""
+
+    def test_an_empty_query_prompts_instead_of_showing_nothing(self) -> None:
+        html = search_page(query="", results={})
+
+        assert translate("search_prompt", "en") in html
+
+    def test_no_matches_says_so(self) -> None:
+        html = search_page(query="zzz", results={"tables": [], "rules": [], "runs": []})
+
+        assert translate("no_matches", "en") in html
+
+    def test_tables_rules_and_runs_link_onward(self) -> None:
+        html = search_page(
+            query="cust",
+            results={
+                "tables": [{"schema_name": "main", "table_name": "customers"}],
+                "rules": [{"rule_name": "not_null_email"}],
+                "runs": [
+                    {
+                        "run_id": "run-9",
+                        "started_at": "2026-12-28T10:00:00+00:00",
+                        "status": "success",
+                    }
+                ],
+            },
+        )
+
+        assert 'href="/ui/tables/customers?schema=main"' in html
+        assert 'href="/ui/rules/not_null_email"' in html
+        assert 'href="/ui/runs/run-9"' in html
+
+    def test_the_dossier_shows_history_columns_and_issues(self) -> None:
+        html = dossier_page(
+            table_name="orders",
+            schema_name="main",
+            dossier={
+                "table_name": "orders",
+                "schema_name": "main",
+                "history": [
+                    {
+                        "run_id": "run-1",
+                        "started_at": "2026-12-28T10:00:00+00:00",
+                        "status": "success",
+                    }
+                ],
+                "latest_run_id": "run-1",
+                "columns": [
+                    {
+                        "column_name": "email",
+                        "score": 0.9,
+                        "null_count": 3,
+                        "distinct_count": 7,
+                        "table_name": "orders",
+                        "schema_name": "main",
+                    }
+                ],
+                "issues": [
+                    {
+                        "severity": "error",
+                        "dimension": "completeness",
+                        "column_name": "email",
+                        "message": "null email",
+                    }
+                ],
+            },
+        )
+
+        assert "main.orders" in html
+        assert "run-1" in html
+        assert "null email" in html
+
+    def test_an_unprofiled_table_says_so(self) -> None:
+        """The literal text, not ``translate`` against itself: a duplicated
+        glossary key resolves both sides to the same wrong word and a
+        tautological assertion would call that a pass."""
+        html = dossier_page(
+            table_name="ghosts",
+            schema_name=None,
+            dossier={
+                "table_name": "ghosts",
+                "schema_name": None,
+                "history": [],
+                "latest_run_id": None,
+                "columns": [],
+                "issues": [],
+            },
+        )
+
+        assert "has not been profiled" in html
 
 
 class TestTheIssueListIsReadableAndBounded:

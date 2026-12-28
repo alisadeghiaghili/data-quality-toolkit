@@ -398,6 +398,168 @@ class TestDimensionScoreHistory:
         assert store.load_dimension_score_history() == []
 
 
+class TestSearchEntities:
+    """The search page's data: tables, rules and runs whose names match.
+
+    Seeded through the real save path (a run with metrics, issues and rule
+    results), so the search reads exactly what a pipeline run leaves behind.
+    """
+
+    @staticmethod
+    def _seed_run(store: RunStore, run_id: str, day: int) -> None:
+        """A run that profiled ``main.customers`` and flagged its email."""
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        score=0.9,
+                        schema_name="main",
+                        table_name="customers",
+                        column_name="email",
+                        metadata={},
+                    ),
+                ],
+                issues=[
+                    DQIssue(
+                        issue_id=f"{run_id}:customers:email",
+                        run_id=run_id,
+                        dimension="completeness",
+                        severity="error",
+                        message="null email",
+                        schema_name="main",
+                        table_name="customers",
+                        column_name="email",
+                    ),
+                ],
+                rules_run=[
+                    RuleRunResult(
+                        run_id=run_id,
+                        rule_name="not_null_email",
+                        targets_checked=10,
+                        targets_failed=1,
+                        targets_error=0,
+                    ),
+                ],
+            )
+        )
+
+    def test_a_table_matching_from_metrics_is_found_once(self, store: RunStore) -> None:
+        """Metrics and issues both reference customers; DISTINCT folds the
+        two sources into one result row."""
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("custom")
+
+        assert results["tables"] == [{"schema_name": "main", "table_name": "customers"}]
+
+    def test_a_rule_name_matches(self, store: RunStore) -> None:
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("not_null")
+
+        assert results["rules"] == [{"rule_name": "not_null_email"}]
+        assert results["tables"] == []
+
+    def test_a_run_id_matches(self, store: RunStore) -> None:
+        self._seed_run(store, "run-77", 1)
+
+        results = store.search_entities("run-77")
+
+        assert [row["run_id"] for row in results["runs"]] == ["run-77"]
+        assert results["runs"][0]["status"] == "success"
+
+    def test_like_metacharacters_are_matched_literally(self, store: RunStore) -> None:
+        """A user typing ``%`` means the percent sign, not a wildcard: the
+        pattern is escaped, so search behaves like search, not like SQL."""
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("%")
+
+        assert results == {"tables": [], "rules": [], "runs": []}
+
+    def test_no_match_is_empty_everywhere(self, store: RunStore) -> None:
+        self._seed_run(store, "run-1", 1)
+
+        results = store.search_entities("zzz-nothing")
+
+        assert results == {"tables": [], "rules": [], "runs": []}
+
+    def test_an_empty_store_finds_nothing(self, store: RunStore) -> None:
+        assert store.search_entities("anything") == {
+            "tables": [],
+            "rules": [],
+            "runs": [],
+        }
+
+
+class TestTableHistory:
+    """The dossier's backbone: the runs that profiled one table."""
+
+    @staticmethod
+    def _profile_run(
+        store: RunStore, run_id: str, day: int, table: str, schema: str = "main"
+    ) -> None:
+        """A run whose only metric is one column of one table."""
+        store.save_run(
+            PipelineResult(
+                run_id=run_id,
+                connection_id="conn-a",
+                started_at=datetime(2026, 7, day, 10, 0, 0, tzinfo=UTC),
+                ended_at=datetime(2026, 7, day, 10, 5, 0, tzinfo=UTC),
+                status="success",
+                metrics=[
+                    DQMetric(
+                        run_id=run_id,
+                        dimension="completeness",
+                        score=0.9,
+                        schema_name=schema,
+                        table_name=table,
+                        column_name="email",
+                        metadata={},
+                    ),
+                ],
+            )
+        )
+
+    def test_history_lists_the_runs_that_profiled_it(self, store: RunStore) -> None:
+        self._profile_run(store, "run-1", 1, "customers")
+        self._profile_run(store, "run-2", 2, "orders")
+        self._profile_run(store, "run-3", 3, "customers")
+
+        history = store.load_table_history("customers")
+
+        # Newest first; the orders run is not in the list.
+        assert [row["run_id"] for row in history] == ["run-3", "run-1"]
+
+    def test_schema_narrows_the_history(self, store: RunStore) -> None:
+        """Two schemas may hold the same table name; they are different
+        tables and the dossier must not mix them."""
+        self._profile_run(store, "run-main", 1, "customers", schema="main")
+        self._profile_run(store, "run-arch", 2, "customers", schema="archive")
+
+        history = store.load_table_history("customers", schema_name="archive")
+
+        assert [row["run_id"] for row in history] == ["run-arch"]
+
+    def test_a_table_never_profiled_has_no_history(self, store: RunStore) -> None:
+        assert store.load_table_history("ghosts") == []
+
+    def test_limit_caps_the_window(self, store: RunStore) -> None:
+        for day in (1, 2, 3):
+            self._profile_run(store, f"run-{day}", day, "customers")
+
+        history = store.load_table_history("customers", limit=2)
+
+        assert [row["run_id"] for row in history] == ["run-3", "run-2"]
+
+
 class TestSaveRunIsStrictAboutConstraints:
     """NEW-Y: a save the schema refuses raises — it never silently drops rows.
 

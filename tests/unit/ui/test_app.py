@@ -341,6 +341,44 @@ def test_an_empty_store_renders_the_overview_empty_state(
     assert "lang-switch" in html
 
 
+def test_the_search_screen_prompts_without_a_query(client: TestClient) -> None:
+    html = client.get("/ui/search").text
+
+    assert "Type a table, rule or run name." in html
+
+
+def test_the_search_screen_finds_a_seeded_table(client: TestClient) -> None:
+    html = client.get("/ui/search?q=orders").text
+
+    assert "/ui/tables/orders" in html
+
+
+def test_the_dossier_screen_renders_for_a_seeded_table(client: TestClient) -> None:
+    html = client.get("/ui/tables/orders").text
+
+    assert "orders" in html
+    assert "run-001" in html
+
+
+def test_the_dossier_screen_says_so_for_an_unknown_table(client: TestClient) -> None:
+    html = client.get("/ui/tables/ghosts").text
+
+    assert "has not been profiled" in html
+
+
+def test_every_screen_carries_a_search_form(client: TestClient) -> None:
+    html = client.get("/ui").text
+
+    assert 'action="/ui/search"' in html
+    assert 'name="q"' in html
+
+
+def test_the_run_page_links_tables_to_their_dossiers(client: TestClient) -> None:
+    html = client.get("/ui/runs/run-001").text
+
+    assert "/ui/tables/orders" in html
+
+
 def test_runs_endpoint_returns_the_seeded_run(client: TestClient) -> None:
     """One run was seeded, so the collection has exactly one member."""
     response = client.get("/runs")

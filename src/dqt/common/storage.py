@@ -939,6 +939,137 @@ class RunStore:
             rows = conn.execute(sql, (limit,)).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _escape_like(value: str) -> str:
+        """Make a user string safe to embed in a ``LIKE`` pattern.
+
+        Search matches substrings literally: a user typing ``100%`` or
+        ``a_b`` means the characters, not SQL wildcards. The backslash
+        itself is escaped first so it cannot smuggle an escape into the
+        pattern; the pattern is used with ``ESCAPE '\\'``.
+
+        Args:
+            value: The raw user string.
+
+        Returns:
+            The string with ``\\``, ``%`` and ``_`` backslash-escaped.
+
+        Example:
+            assert RunStore._escape_like("50%") == "50\\%"
+        """
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    def search_entities(self, query: str, limit: int = 20) -> dict[str, list[dict[str, Any]]]:
+        """Tables, rules and runs whose names match a query, for the search page.
+
+        One connection, three indexed reads: tables come from the union of
+        the tables metrics and issues reference (a table with issues but no
+        metrics is still a table DQT knows about), rules from the rule
+        results, runs from the runs themselves. Every match is a bound
+        parameter with LIKE metacharacters escaped, so the search behaves
+        like search and not like SQL.
+
+        Args:
+            query: The substring to match, case-insensitive for ASCII (the
+                engine's LIKE rule).
+            limit: Maximum rows per category.
+
+        Returns:
+            ``{"tables": [...], "rules": [...], "runs": [...]}`` -- each a
+            list of plain dicts, empty when nothing matches.
+
+        Example:
+            results = store.search_entities("customers")
+        """
+        pattern = f"%{self._escape_like(query)}%"
+        with self._transaction() as conn:
+            tables = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT schema_name, table_name FROM (
+                        SELECT schema_name, table_name FROM run_metrics
+                        WHERE table_name LIKE ? ESCAPE '\\'
+                        UNION
+                        SELECT schema_name, table_name FROM run_issues
+                        WHERE table_name LIKE ? ESCAPE '\\'
+                    )
+                    ORDER BY table_name, schema_name
+                    LIMIT ?
+                    """,
+                    (pattern, pattern, limit),
+                ).fetchall()
+            ]
+            rules = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT DISTINCT rule_name FROM run_rule_results
+                    WHERE rule_name LIKE ? ESCAPE '\\'
+                    ORDER BY rule_name
+                    LIMIT ?
+                    """,
+                    (pattern, limit),
+                ).fetchall()
+            ]
+            runs = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT run_id, started_at, status FROM runs
+                    WHERE run_id LIKE ? ESCAPE '\\'
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (pattern, limit),
+                ).fetchall()
+            ]
+        return {"tables": tables, "rules": rules, "runs": runs}
+
+    def load_table_history(
+        self, table_name: str, schema_name: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """The runs that profiled one table, newest first.
+
+        The dossier's backbone: which runs touched this table, so the page
+        can show its history and pick the newest one for the column
+        statistics. One ``EXISTS`` subquery, riding the run_metrics
+        identity index; the runs table is small by nature -- one row per
+        scheduled run.
+
+        Args:
+            table_name: The table to follow.
+            schema_name: Narrow to one schema; ``None`` follows the name
+                across schemas.
+            limit: Maximum runs to return.
+
+        Returns:
+            Plain dicts (``run_id``, ``started_at``, ``status``), newest
+            first.  Empty when no stored run profiled the table.
+
+        Example:
+            history = store.load_table_history("customers", schema_name="main")
+        """
+        exists_sql = (
+            "EXISTS (SELECT 1 FROM run_metrics AS m WHERE m.run_id = r.run_id AND m.table_name = ?"
+        )
+        params: list[Any] = [table_name]
+        if schema_name is not None:
+            exists_sql += " AND m.schema_name = ?"
+            params.append(schema_name)
+        exists_sql += ")"
+        sql = f"""
+            SELECT r.run_id, r.started_at, r.status
+            FROM runs AS r
+            WHERE {exists_sql}
+            ORDER BY r.started_at DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self._transaction() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
     def load_metrics(
         self,
         run_id: str,

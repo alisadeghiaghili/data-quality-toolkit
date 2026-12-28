@@ -26,8 +26,10 @@ from dqt.ui.api import (
     get_run_metrics,
     get_run_rule_results,
     get_run_summary,
+    get_table_dossier,
     list_runs,
     list_tables_for_run,
+    search_entities,
 )
 
 RUN_ID = "run-001"
@@ -368,3 +370,100 @@ def test_get_dimension_score_history_groups_per_dimension_oldest_first(tmp_path:
     assert set(grouped) == {"completeness", "validity"}
     assert [point["score"] for point in grouped["completeness"]] == [0.5, 0.9]
     assert str(grouped["completeness"][0]["when"]).startswith("2026-07-01")
+
+
+def test_search_entities_delegates_to_the_store(tmp_path: Path) -> None:
+    """The route goes through the api like everything else; an empty store
+    finds nothing and says so with empty lists, not an error."""
+    db = tmp_path / "search.db"
+    RunStore(db_path=db).init_schema()
+
+    results = search_entities(db, "orders")
+
+    assert results == {"tables": [], "rules": [], "runs": []}
+
+
+def test_get_table_dossier_assembles_history_columns_and_issues(tmp_path: Path) -> None:
+    """The dossier: the runs that profiled the table, its latest column
+    statistics, and the latest run's issues for it -- assembled in one call
+    so the route stays routing."""
+    db = tmp_path / "dossier.db"
+    store = RunStore(db_path=db)
+    store.init_schema()
+    store.save_run(
+        PipelineResult(
+            run_id="run-old",
+            connection_id="c",
+            started_at=datetime(2026, 7, 1, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[
+                DQMetric(
+                    run_id="run-old",
+                    dimension="completeness",
+                    score=0.5,
+                    schema_name="main",
+                    table_name="orders",
+                    column_name="email",
+                    metadata={},
+                ),
+            ],
+        )
+    )
+    store.save_run(
+        PipelineResult(
+            run_id="run-new",
+            connection_id="c",
+            started_at=datetime(2026, 7, 2, 10, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 2, 10, 5, tzinfo=UTC),
+            status="success",
+            metrics=[
+                DQMetric(
+                    run_id="run-new",
+                    dimension="completeness",
+                    score=0.9,
+                    schema_name="main",
+                    table_name="orders",
+                    column_name="email",
+                    metadata={},
+                ),
+            ],
+            issues=[
+                DQIssue(
+                    issue_id="run-new:orders:email",
+                    run_id="run-new",
+                    dimension="completeness",
+                    severity="error",
+                    message="null email",
+                    schema_name="main",
+                    table_name="orders",
+                    column_name="email",
+                ),
+            ],
+        )
+    )
+
+    dossier = get_table_dossier(db, "orders")
+
+    assert dossier["table_name"] == "orders"
+    assert [row["run_id"] for row in dossier["history"]] == ["run-new", "run-old"]
+    assert dossier["latest_run_id"] == "run-new"
+    # Columns come from the latest run only, scoped to the table.
+    assert dossier["columns"], "the latest run profiled orders.email"
+    assert all(column.get("table_name") == "orders" for column in dossier["columns"])
+    assert [issue["issue_id"] for issue in dossier["issues"]] == ["run-new:orders:email"]
+
+
+def test_get_table_dossier_for_an_unknown_table_is_empty_not_an_error(
+    tmp_path: Path,
+) -> None:
+    """A table nobody profiled is an answer: empty history, no crash."""
+    db = tmp_path / "empty.db"
+    RunStore(db_path=db).init_schema()
+
+    dossier = get_table_dossier(db, "ghosts")
+
+    assert dossier["history"] == []
+    assert dossier["latest_run_id"] is None
+    assert dossier["columns"] == []
+    assert dossier["issues"] == []

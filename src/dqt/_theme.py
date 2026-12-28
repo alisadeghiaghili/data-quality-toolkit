@@ -182,6 +182,15 @@ tr:nth-child(even) td {{ background: var(--stripe); }}
    "end" flips it to the correct side under RTL without a second rule. */
 .lang-bar {{ text-align: end; margin-bottom: 6px; }}
 .lang-switch {{ font-size: 0.8rem; color: var(--muted); }}
+.search-form {{ display: inline-block; margin-inline-end: 12px; }}
+.frame-search {{
+    padding: 2px 8px; border: 1px solid var(--rule); border-radius: 8px;
+    font-size: 0.8rem; background: var(--page); color: var(--ink);
+}}
+.search-form button {{
+    padding: 2px 8px; border: 1px solid var(--rule); border-radius: 8px;
+    background: none; cursor: pointer; font-size: 0.8rem; color: inherit;
+}}
 /* The theme toggle exists only when the bootstrap script ran: without JS
    there is nothing to flip the theme, and a button that does nothing is a
    lie. "html.js" is the bootstrap's own stamp. */

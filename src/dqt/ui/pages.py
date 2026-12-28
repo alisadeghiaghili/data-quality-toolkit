@@ -420,7 +420,11 @@ def run_page(
     rows: list[list[object]] = [
         [
             Raw(ltr_span(entry.get("schema_name") or "")),
-            Raw(ltr_span(entry.get("table_name") or "")),
+            element(
+                "a",
+                Raw(ltr_span(entry.get("table_name") or "")),
+                attrs={"href": _table_href(entry.get("schema_name"), entry.get("table_name"))},
+            ),
             entry.get("issue_count", 0),
         ]
         for entry in tables
@@ -741,6 +745,264 @@ def wall_page(
         ),
         body,
         head_extra='<meta http-equiv="refresh" content="60">\n',
+    )
+
+
+def _table_href(schema_name: object, table_name: object) -> str:
+    """The dossier URL for a table, with the schema when known.
+
+    Two schemas may hold the same table name, so the dossier carries the
+    schema when there is one; without it the URL is the bare table name.
+
+    Args:
+        schema_name: The table's schema, or None/empty.
+        table_name: The table's name.
+
+    Returns:
+        The href for the dossier screen.
+
+    Example:
+        assert _table_href("main", "orders") == "/ui/tables/orders?schema=main"
+    """
+    table = str(table_name or "")
+    schema = str(schema_name or "")
+    return f"/ui/tables/{table}?schema={schema}" if schema else f"/ui/tables/{table}"
+
+
+def search_page(
+    *,
+    query: str,
+    results: Mapping[str, Sequence[Mapping[str, Any]]],
+    language: Language = "en",
+) -> str:
+    """Render search results: tables, rules and runs whose names match.
+
+    The search answers "what does DQT know about X" by listing the three
+    kinds of thing it knows about, each linking onward -- a table to its
+    dossier, a rule to its history, a run to its explorer. An empty query
+    prompts instead of showing nothing; a query with no matches says so
+    rather than rendering three empty tables.
+
+    Args:
+        query: The query the user typed; empty renders the prompt state.
+        results: Categories from ``search_entities``.
+        language: Which language to render in.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = search_page(query="", results={})
+    """
+    query = query.strip()
+    sections: list[object] = []
+    if not query:
+        sections.append(
+            element("p", translate("search_prompt", language), attrs={"class": "empty"})
+        )
+    else:
+        total = sum(len(rows) for rows in results.values())
+        if not total:
+            sections.append(
+                element("p", translate("no_matches", language), attrs={"class": "empty"})
+            )
+        tables = list(results.get("tables", []))
+        if tables:
+            sections.append(element("h2", f"{translate('tables', language)} ({len(tables)})"))
+            sections.append(
+                table(
+                    [translate("schema", language), translate("table", language)],
+                    [
+                        [
+                            Raw(ltr_span(str(row.get("schema_name") or ""))),
+                            element(
+                                "a",
+                                Raw(ltr_span(str(row.get("table_name") or ""))),
+                                attrs={
+                                    "href": _table_href(
+                                        row.get("schema_name"), row.get("table_name")
+                                    )
+                                },
+                            ),
+                        ]
+                        for row in tables
+                    ],
+                )
+            )
+        rules = list(results.get("rules", []))
+        if rules:
+            sections.append(element("h2", f"{translate('rules', language)} ({len(rules)})"))
+            sections.append(
+                table(
+                    [translate("rule", language)],
+                    [
+                        [
+                            element(
+                                "a",
+                                Raw(ltr_span(str(row.get("rule_name") or ""))),
+                                attrs={"href": f"/ui/rules/{row.get('rule_name')}"},
+                            )
+                        ]
+                        for row in rules
+                    ],
+                )
+            )
+        runs = list(results.get("runs", []))
+        if runs:
+            sections.append(element("h2", f"{translate('runs', language)} ({len(runs)})"))
+            sections.append(
+                table(
+                    [
+                        translate("run", language),
+                        translate("started", language),
+                        translate("status", language),
+                    ],
+                    [
+                        [
+                            element(
+                                "a",
+                                Raw(ltr_span(str(row.get("run_id") or ""))),
+                                attrs={"href": f"/ui/runs/{row.get('run_id')}"},
+                            ),
+                            _utc_time(row.get("started_at")),
+                            _status_badge(str(row.get("status") or ""), language),
+                        ]
+                        for row in runs
+                    ],
+                )
+            )
+    return _page(
+        translate("search_results", language),
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (translate("search_results", language), None),
+        ),
+        *sections,
+    )
+
+
+def dossier_page(
+    *,
+    table_name: str,
+    schema_name: str | None,
+    dossier: Mapping[str, Any],
+    language: Language = "en",
+) -> str:
+    """Render one table's dossier: what DQT knows about it, in one page.
+
+    The answer to "what do we know about this table" -- the question a DBA
+    asks when onboarding a table or investigating an incident. Three
+    sections, each an answer or an honest empty state: the runs that
+    profiled it (newest first, linked), the newest of those runs' column
+    statistics for this table, and that run's issues for it. A table nobody
+    profiled is a page that says so, not a 404: "never profiled" is an
+    answer about the table's history, and a different one from "no such
+    table".
+
+    Args:
+        table_name: The table the dossier is about.
+        schema_name: The schema, or None when the table was found by name.
+        dossier: The assembled record from ``get_table_dossier``.
+        language: Which language to render in.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = dossier_page(table_name="orders", schema_name=None,
+                            dossier={"history": [], "columns": [], "issues": []})
+    """
+    identity = f"{schema_name}.{table_name}" if schema_name else table_name
+    sections: list[object] = [element("h1", Raw(ltr_span(identity)))]
+
+    sections.append(element("h2", translate("profiled_runs", language)))
+    history = list(dossier.get("history", []))
+    if history:
+        sections.append(
+            table(
+                [
+                    translate("run", language),
+                    translate("started", language),
+                    translate("status", language),
+                ],
+                [
+                    [
+                        element(
+                            "a",
+                            Raw(ltr_span(str(row.get("run_id") or ""))),
+                            attrs={"href": f"/ui/runs/{row.get('run_id')}"},
+                        ),
+                        _utc_time(row.get("started_at")),
+                        _status_badge(str(row.get("status") or ""), language),
+                    ]
+                    for row in history
+                ],
+            )
+        )
+    else:
+        sections.append(
+            element("p", translate("no_table_history", language), attrs={"class": "empty"})
+        )
+
+    columns = list(dossier.get("columns", []))
+    if columns:
+        latest_run = dossier.get("latest_run_id")
+        sections.append(
+            element(
+                "h2",
+                f"{translate('latest_columns', language)}"
+                + (f" — {latest_run}" if latest_run else ""),
+            )
+        )
+        sections.append(
+            table(
+                [translate("column", language), translate("score", language), "Nulls", "Distinct"],
+                [
+                    [
+                        Raw(ltr_span(str(row.get("column_name") or ""))),
+                        score_bar_cell(row.get("score")),
+                        _or_absent(row.get("null_count")),
+                        _or_absent(row.get("distinct_count")),
+                    ]
+                    for row in columns
+                ],
+            )
+        )
+
+    sections.append(element("h2", translate("latest_issues", language)))
+    issues = list(dossier.get("issues", []))
+    if issues:
+        sections.append(
+            table(
+                [
+                    translate("severity", language),
+                    translate("dimension", language),
+                    translate("column", language),
+                    translate("message", language),
+                ],
+                [
+                    [
+                        _severity_cell(str(issue.get("severity", "")), language),
+                        _translated_or_raw(str(issue.get("dimension", "")), language),
+                        Raw(ltr_span(str(issue.get("column_name") or ""))),
+                        issue.get("message", ""),
+                    ]
+                    for issue in issues
+                ],
+            )
+        )
+    else:
+        sections.append(element("p", translate("no_issues", language), attrs={"class": "empty"}))
+
+    return _page(
+        identity,
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (identity, None),
+        ),
+        *sections,
     )
 
 
