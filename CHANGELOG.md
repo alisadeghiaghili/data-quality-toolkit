@@ -13,6 +13,54 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-12-28
+
+### Added
+
+- **Exclusion visibility, end to end.** A table dropped by the include/exclude
+  filters used to vanish without a trace: a DBA could not tell "never
+  profiled" from "deliberately skipped". The pipeline now records every
+  dropped table and why (`ExcludedTable`, surfaced as
+  `PipelineResult.excluded_tables`), the HTML report gains an
+  excluded-tables section, the run store persists them in a new
+  `run_excluded_tables` table, and the run explorer lists them with their
+  reasons. **Operational note:** the store schema moves from version 3 to 4.
+  Per the store's design it is a local artifact meant to be recreated, so a
+  pre-existing store file is rebuilt on next use — move or delete old store
+  files before upgrading, and expect historical runs to be gone.
+- **Fleet view (`/ui/fleet`).** One row per connection — run count, failed
+  count, and the newest run's status with a link through to it — so a DBA
+  watching many databases sees which ones are healthy without opening each
+  one. Backed by `load_fleet_summary`, a single aggregating query (window
+  pick plus group count), so the screen costs one round-trip and grows with
+  connections, never with runs. The overview nav links to it.
+- **Score trends (`/ui/trends`).** The newest successful run's column-level
+  completeness metrics, traced back through the store and drawn one trend
+  chart each (`get_metric_score_trend`), so a DBA sees how quality has been
+  moving rather than only where it stands today. A store with no successful
+  run, or a run with no column metrics, renders the trends empty state.
+- **Optional token auth for the web UI.** Setting `DQT_UI_TOKEN` turns on a
+  token gate (`UITokenAuthMiddleware`) for every route but the liveness
+  probe — the answer to exposing the dashboard beyond loopback. The token
+  arrives as an `Authorization: Bearer` header (or, for a plain browser, a
+  `token` query parameter) and is compared with `hmac.compare_digest`; it is
+  never hardcoded and never logged. Unset, the previous behaviour is
+  unchanged.
+- **Glob patterns in table filters.** `include_tables` / `exclude_tables`
+  accept glob patterns (`tmp_*`, `[seq]`, `?`) via `fnmatchcase` in addition
+  to exact names, so bulk exclusions no longer need one entry per table.
+  Exact names keep matching exactly; include is still applied before
+  exclude.
+- **`metric_thresholds` implemented.** The config field was loaded and
+  validated but never consumed: its docstring promised that scores below
+  the threshold raise issues, and nothing did. `threshold_issues` (a sibling
+  of `drift_issues` in `dqt.sql.monitoring`) now judges each run-level
+  dimension rollup against its floor and raises an error-severity issue per
+  breach — a declared floor is a gate failure, not the statistical wobble
+  drift reports. Those issues flow into the existing `dqt.alerts` dispatch,
+  closing the score-threshold alerting loop: a breached floor becomes an
+  issue that reaches a configured webhook.
+
 ### Docs
 
 - **README and GETTING-STARTED brought up to date with the 1.15.0/1.16.0
