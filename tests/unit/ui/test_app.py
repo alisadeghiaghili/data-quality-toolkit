@@ -111,6 +111,120 @@ def test_health_reports_the_active_store(client: TestClient) -> None:
     assert body["store"].endswith("runs.db")
 
 
+def test_health_ready_reports_healthy_for_a_fresh_run(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run inside the window is Healthy with a 200. The window is set wide
+    enough that the fixed fixture run is fresh on any real clock."""
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "1000000")
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "Healthy"
+    assert set(body) == {"status", "totalDuration", "entries"}
+    assert body["entries"]["run store"]["status"] == "Healthy"
+    assert body["entries"]["latest run"]["status"] == "Healthy"
+
+
+def test_health_ready_is_503_with_json_when_the_pipeline_is_silent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale pipeline is Unhealthy -- and the body is still parsed JSON:
+    the monitoring agent reads the report on failure responses too."""
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "0.000001")
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("application/json")
+    body = response.json()
+    assert body["status"] == "Unhealthy"
+    assert "not running" in body["entries"]["latest run"]["description"]
+
+
+def test_health_ready_publishes_a_configuration_entry_when_env_is_broken(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A value that does not parse is reported, not crashed on."""
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "abc")
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["status"] == "Unhealthy"
+    entry = body["entries"]["configuration"]
+    assert entry["status"] == "Unhealthy"
+    assert "DQT_HEALTH_MAX_AGE_HOURS" in entry["description"]
+
+
+def test_health_ready_rejects_a_non_positive_window(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "-5")
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert "greater than zero" in response.json()["entries"]["configuration"]["description"]
+
+
+def test_health_ready_rejects_a_non_numeric_score_floor(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DQT_HEALTH_MIN_SCORE", "abc")
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert "between 0 and 1" in response.json()["entries"]["configuration"]["description"]
+
+
+def test_health_ready_validates_the_score_floor_range(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DQT_HEALTH_MIN_SCORE", "1.5")
+
+    response = client.get("/health/ready")
+
+    assert response.status_code == 503
+    assert "between 0 and 1" in response.json()["entries"]["configuration"]["description"]
+
+
+def test_health_ready_adds_the_score_floor_entry_when_configured(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "1000000")
+    monkeypatch.setenv("DQT_HEALTH_MIN_SCORE", "0.5")
+
+    response = client.get("/health/ready")
+    body = response.json()
+
+    assert "score floor" in body["entries"]
+    # The fixture run stores column-level metrics, no run-level rollups: the
+    # floor check reports what it found -- nothing to judge.
+    assert body["entries"]["score floor"]["status"] == "Unhealthy"
+    assert response.status_code == 503
+
+
+def test_health_ready_follows_the_token_gate(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With DQT_UI_TOKEN set, the readiness route demands it like every route
+    but /health -- the contract says to configure authentication with the
+    monitoring owner separately, and the token gate is that configuration."""
+    monkeypatch.setenv("DQT_UI_TOKEN", "wall-probe-token")
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "1000000")
+
+    anonymous = client.get("/health/ready")
+    assert anonymous.status_code == 401
+
+    authorized = client.get("/health/ready", headers={"Authorization": "Bearer wall-probe-token"})
+    assert authorized.status_code == 200
+
+
 def test_runs_endpoint_returns_the_seeded_run(client: TestClient) -> None:
     """One run was seeded, so the collection has exactly one member."""
     response = client.get("/runs")
@@ -128,6 +242,31 @@ def test_the_fleet_screen_lists_each_connection(client: TestClient) -> None:
 
     assert "conn-a" in html
     assert "Fleet" in html
+
+
+def test_the_wall_screen_lists_connections(client: TestClient) -> None:
+    """The wallboard renders one tile per connection; the fixture seeded
+    conn-a (with a run old enough to be stale under the default window --
+    the tile is red and says so, which is the wall doing its job)."""
+    html = client.get("/ui/wall").text
+
+    assert "conn-a" in html
+    assert 'class="tile err"' in html
+    assert 'http-equiv="refresh"' in html
+
+
+def test_the_wall_screen_renders_with_a_broken_env(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The human page falls back to the default window when the environment
+    is broken -- it must render; /health/ready is the surface that reports
+    a bad value."""
+    monkeypatch.setenv("DQT_HEALTH_MAX_AGE_HOURS", "abc")
+
+    response = client.get("/ui/wall")
+
+    assert response.status_code == 200
+    assert "conn-a" in response.text
 
 
 def test_run_detail_averages_only_completeness(client: TestClient) -> None:

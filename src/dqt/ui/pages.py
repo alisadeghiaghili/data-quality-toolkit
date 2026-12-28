@@ -28,6 +28,7 @@ Example:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from dqt._html import Raw, document, element, table
@@ -35,14 +36,18 @@ from dqt._theme import STYLESHEET
 from dqt.common.models import get_args_of_dq_dimension
 from dqt.fonts import embedded_font_face
 from dqt.i18n import Language, ltr_span, translate
+from dqt.ui.health import age_hours, parse_started_at
 from dqt.viz import Chart, bar_chart, score_bar, scorecard, severity_indicator, trend_line
 
 __all__ = [
+    "fleet_page",
     "issues_page",
     "overview_page",
     "rule_history_page",
     "rules_page",
     "run_page",
+    "trends_page",
+    "wall_page",
 ]
 
 #: How many issues a page shows. The size of a response must not depend on
@@ -227,12 +232,14 @@ def _breadcrumbs(*trail: tuple[str, str | None]) -> Raw:
     return element("nav", *parts)
 
 
-def _page(title: str, language: Language, *sections: object) -> str:
+def _page(title: str, language: Language, *sections: object, head_extra: str = "") -> str:
     """Wrap sections in a complete, self-contained document.
 
     Args:
         title: Document title.
         *sections: Body content.
+        head_extra: Trusted head markup, inserted verbatim (see
+            :func:`dqt._html.document`).
 
     Returns:
         The page HTML.
@@ -247,6 +254,7 @@ def _page(title: str, language: Language, *sections: object) -> str:
         body=element("div", *sections),
         css=embedded_font_face(language) + STYLESHEET,
         language=language,
+        head_extra=head_extra,
     )
 
 
@@ -322,6 +330,8 @@ def overview_page(
             element("a", translate("trends", language), attrs={"href": "/ui/trends"}),
             " · ",
             element("a", translate("fleet", language), attrs={"href": "/ui/fleet"}),
+            " · ",
+            element("a", translate("wall", language), attrs={"href": "/ui/wall"}),
         ),
         _dimension_cards(dimension_scores, language),
         _counts_chart(
@@ -486,6 +496,107 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
             (translate("fleet", language), None),
         ),
         body,
+    )
+
+
+def wall_page(
+    *,
+    fleet: Sequence[Mapping[str, Any]],
+    language: Language = "en",
+    now: datetime | None = None,
+    max_age_hours: float = 26.0,
+) -> str:
+    """Render the wallboard: every connection's state at a glance, needs first.
+
+    The fleet table answers "which connections exist and are they healthy";
+    the wall answers the wallboard question -- "what needs attention right
+    now", big enough to read from across a room. Each connection is a tile:
+    red when its newest run failed, or is too old to trust -- a pipeline that
+    stopped running is an outage even when its last word was "success" --
+    yellow when the newest run was partial, green otherwise. Tiles needing
+    attention sort first; within a state, the oldest run leads, and an age
+    that cannot be parsed sorts as the oldest there is, because nothing
+    vouches for it.
+
+    The page refreshes itself every 60 seconds -- a wall on a screen is not
+    stood in front of by anyone pressing F5.
+
+    Args:
+        fleet: One row per connection, from ``get_fleet_summary``.
+        language: Which language to render in.
+        now: Reference instant for ages; None means the current time.
+            Injectable so tests judge staleness deterministically.
+        max_age_hours: How old the newest run may be before the tile is red.
+
+    Returns:
+        The page HTML.
+
+    Example:
+        html = wall_page(fleet=[])
+    """
+    reference = datetime.now(UTC) if now is None else now
+    tiles: list[tuple[int, float | None, Raw]] = []
+    for entry in fleet:
+        connection_id = str(entry.get("connection_id") or "")
+        latest_status = str(entry.get("latest_status") or "")
+        started_raw = str(entry.get("latest_started_at") or "")
+        age: float | None
+        try:
+            age = age_hours(parse_started_at(started_raw), reference)
+        except ValueError:
+            age = None
+        stale = age is None or age > max_age_hours
+        if stale or latest_status not in _STATUS_CLASSES or latest_status == "failed":
+            rank, css = 0, "err"
+        elif latest_status == "partial":
+            rank, css = 1, "warn"
+        else:
+            rank, css = 2, "ok"
+        children: list[object] = [
+            element("div", Raw(ltr_span(connection_id)), attrs={"class": "wall-name"}),
+            element(
+                "div",
+                _status_badge(latest_status, language),
+                attrs={"class": "wall-status"},
+            ),
+        ]
+        if stale:
+            children.append(
+                element("div", translate("stale", language), attrs={"class": "wall-stale"})
+            )
+        if age is not None:
+            children.append(
+                element(
+                    "div",
+                    f"{translate('last_run', language)}: {age:.1f}h",
+                    attrs={"class": "wall-age"},
+                )
+            )
+        children.append(
+            element(
+                "a",
+                Raw(ltr_span(str(entry.get("latest_run_id") or ""))),
+                attrs={"href": f"/ui/runs/{entry.get('latest_run_id')}", "class": "wall-link"},
+            )
+        )
+        tiles.append((rank, age, element("div", *children, attrs={"class": f"tile {css}"})))
+    # Oldest first within a state: an unparseable age sorts as the oldest
+    # there is, so a tile nobody can vouch for leads the wall.
+    tiles.sort(key=lambda tile: (tile[0], -(float("inf") if tile[1] is None else tile[1])))
+    body = (
+        element("div", *(tile[2] for tile in tiles), attrs={"class": "wall"})
+        if tiles
+        else element("p", translate("no_runs", language), attrs={"class": "empty"})
+    )
+    return _page(
+        translate("wall", language),
+        language,
+        _breadcrumbs(
+            (translate("overview", language), "/ui"),
+            (translate("wall", language), None),
+        ),
+        body,
+        head_extra='<meta http-equiv="refresh" content="60">\n',
     )
 
 

@@ -150,7 +150,7 @@ def table(headers: Sequence[str], rows: Iterable[Sequence[object]]) -> Raw:
     return element("table", header_row, *body)
 
 
-def document(*, title: str, body: Raw, css: str, language: str = "en") -> Raw:
+def document(*, title: str, body: Raw, css: str, language: str = "en", head_extra: str = "") -> Raw:
     """Wrap a body in a self-contained HTML document.
 
     Self-contained is the property that makes the report worth more to a DBA
@@ -170,6 +170,11 @@ def document(*, title: str, body: Raw, css: str, language: str = "en") -> Raw:
             right-to-left; a browser left to infer direction from the
             characters it sees first gets it wrong on a page that mixes
             Persian prose with Latin identifiers, which is every page here.
+        head_extra: Trusted head markup (e.g. an auto-refresh meta), inserted
+            verbatim before the title and carrying its own trailing newline.
+            Empty by default. Callers must not pass user data through it --
+            it is the one hole in the escaping discipline, kept for the
+            wallboard's refresh tag.
 
     Returns:
         The complete document.
@@ -184,6 +189,7 @@ def document(*, title: str, body: Raw, css: str, language: str = "en") -> Raw:
         "<head>\n"
         '<meta charset="UTF-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        f"{head_extra}"
         f"{element('title', title)}\n"
         f"{element('style', Raw(css))}\n"
         "</head>\n"

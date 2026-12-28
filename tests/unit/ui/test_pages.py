@@ -24,10 +24,15 @@ Two properties matter more than the rest and each has its own class:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from dqt.i18n import translate
-from dqt.ui.pages import fleet_page, issues_page, overview_page, run_page
+from dqt.ui.pages import fleet_page, issues_page, overview_page, run_page, wall_page
+
+#: A fixed "now" for wall tests: staleness is a property of the clock, so
+#: the tests hand the clock instead of borrowing the wall clock's.
+_NOW = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
 
 _RUN: dict[str, Any] = {
     "run_id": "run-1",
@@ -156,6 +161,10 @@ class TestTheOverviewAnswersItsQuestion:
         """The fleet screen is one click from the hub, like trends."""
         assert "/ui/fleet" in _overview()
 
+    def test_the_overview_links_to_the_wall(self) -> None:
+        """The wallboard is one click from the hub, like trends and fleet."""
+        assert "/ui/wall" in _overview()
+
     def test_the_connection_is_named(self) -> None:
         """A DBA with several connections needs to know which one this is."""
         assert "warehouse" in _overview()
@@ -249,6 +258,100 @@ class TestTheFleetViewShowsEveryConnection:
     def test_an_empty_fleet_says_so(self) -> None:
         """No runs recorded is an answer, not a blank page."""
         assert "no runs" in fleet_page(fleet=[]).lower()
+
+
+def _entry(
+    connection_id: str,
+    *,
+    status: str = "success",
+    started: str = "2026-12-28T10:00:00+00:00",
+    run_id: str = "run-9",
+) -> dict[str, Any]:
+    """One fleet row as ``load_fleet_summary`` returns it.
+
+    Args:
+        connection_id: The connection's identity.
+        status: The newest run's status.
+        started: The newest run's start, ISO 8601.
+        run_id: The newest run's identity.
+
+    Returns:
+        A fleet-summary row.
+
+    Example:
+        row = _entry("pg-prod", status="failed")
+    """
+    return {
+        "connection_id": connection_id,
+        "run_count": 3,
+        "failed_count": 0,
+        "latest_run_id": run_id,
+        "latest_status": status,
+        "latest_started_at": started,
+    }
+
+
+class TestTheWall:
+    """The wallboard: every connection's state at a glance, needs first."""
+
+    def test_each_connection_gets_a_tile_in_its_own_state(self) -> None:
+        """Failed and stale are red, partial is yellow, fresh success is
+        green -- and the attention-getting states come first."""
+        html = wall_page(
+            fleet=[
+                _entry("fresh-ok"),
+                _entry("broken", status="failed"),
+                _entry("partial-one", status="partial"),
+                _entry("stale-ok", started="2026-12-01T10:00:00+00:00"),
+            ],
+            now=_NOW,
+            max_age_hours=26.0,
+        )
+
+        assert "fresh-ok" in html
+        assert "broken" in html
+        assert "partial-one" in html
+        assert "stale-ok" in html
+        assert html.count('class="tile err"') == 2
+        assert html.count('class="tile warn"') == 1
+        assert html.count('class="tile ok"') == 1
+        # Needs first: both red tiles precede the yellow, which precedes green.
+        assert html.index("broken") < html.index("partial-one") < html.index("fresh-ok")
+        assert html.index("stale-ok") < html.index("partial-one")
+
+    def test_a_stale_tile_says_so(self) -> None:
+        """A green-looking status that is merely old is still an outage of
+        the pipeline -- the tile must say why it is red."""
+        html = wall_page(fleet=[_entry("stale-ok", started="2026-12-01T10:00:00+00:00")], now=_NOW)
+
+        assert translate("stale", "en") in html
+
+    def test_a_corrupt_timestamp_is_treated_as_needs_attention(self) -> None:
+        """An age that cannot be computed cannot be vouched for: the tile is
+        red, and says stale, rather than crashing the whole wall."""
+        html = wall_page(fleet=[_entry("corrupt", started="last tuesday")], now=_NOW)
+
+        assert 'class="tile err"' in html
+        assert translate("stale", "en") in html
+
+    def test_the_wall_auto_refreshes(self) -> None:
+        """A wallboard on a screen updates itself; nobody stands there to
+        press F5."""
+        assert 'http-equiv="refresh"' in wall_page(fleet=[])
+
+    def test_a_tile_links_through_to_the_latest_run(self) -> None:
+        html = wall_page(fleet=[_entry("conn-a", run_id="run-42")], now=_NOW)
+
+        assert 'href="/ui/runs/run-42"' in html
+
+    def test_an_empty_fleet_says_so(self) -> None:
+        assert "no runs" in wall_page(fleet=[]).lower()
+
+    def test_the_wall_renders_in_persian(self) -> None:
+        html = wall_page(fleet=[_entry("conn-a")], language="fa", now=_NOW)
+
+        assert 'dir="rtl"' in html
+        assert translate("wall", "fa") in html
 
 
 class TestTheIssueListIsReadableAndBounded:

@@ -124,8 +124,12 @@ computed with SQL, against the live database, without extracting the data.
   library is heavy and a lean install is worth more.
 - **Read-only HTTP API and dashboard** — an optional FastAPI surface over the
   stored results, with server-rendered screens: overview, run, **columns**
-  (every statistic profiling computed), issues, and rules with a pass-rate
-  trend. The run screen leads with what got worse since the previous run.
+  (every statistic profiling computed), issues, rules with a pass-rate
+  trend, score **trends**, the connection **fleet** view, and a
+  self-refreshing **wallboard**. `/health/ready` publishes a compact JSON
+  health report — run-store readability, pipeline freshness, score floor —
+  for external uptime monitors. The run screen leads with what got worse
+  since the previous run.
 
 Supported databases: **SQLite**, **PostgreSQL** and **SQL Server**, all three
 exercised against a live server in CI. MySQL is not supported.

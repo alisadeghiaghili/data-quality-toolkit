@@ -119,6 +119,20 @@ tr:nth-child(even) td {{ background: {colour["stripe"]}; }}
 .err {{ background: {colour["err_bg"]}; color: {colour["err_ink"]}; }}
 .meta {{ font-size: 0.82rem; color: {colour["muted"]}; margin-bottom: 8px; }}
 .empty {{ font-size: 0.9rem; color: {colour["muted"]}; padding: 8px 0; }}
+/* The wallboard: tiles per connection, coloured with the badge palette --
+   one set of severity colours means one thing, in both delivery modes. */
+.wall {{
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 16px; margin-bottom: 16px;
+}}
+.tile {{ border-radius: 10px; padding: 18px; }}
+.wall-name {{
+    font-size: 1.15rem; font-weight: 700; word-break: break-all; margin-bottom: 6px;
+}}
+.wall-status {{ margin-bottom: 6px; }}
+.wall-stale {{ font-size: 0.85rem; font-weight: 600; margin-bottom: 6px; }}
+.wall-age {{ font-size: 0.85rem; margin-bottom: 8px; }}
+.wall-link {{ font-size: 0.82rem; }}
 /* Charts from dqt.viz carry no colour of their own, so the page decides how
    one looks -- which is what lets a single set of primitives serve the report
    and the screens. */

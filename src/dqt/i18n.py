@@ -81,6 +81,8 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
     "runs": {"en": "Runs", "fa": "اجراها"},
     "recent_runs": {"en": "Recent runs", "fa": "اجراهای اخیر"},
     "fleet": {"en": "Fleet", "fa": "ناوگان"},
+    "wall": {"en": "Wall", "fa": "دیوار"},
+    "stale": {"en": "stale", "fa": "کهنه"},
     "last_run": {"en": "Last run", "fa": "آخرین اجرا"},
     "issues": {"en": "Issues", "fa": "مسائل"},
     "tables": {"en": "Tables", "fa": "جدول‌ها"},

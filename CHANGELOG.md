@@ -60,6 +60,34 @@ Dates are the merge dates on `main`.
   drift reports. Those issues flow into the existing `dqt.alerts` dispatch,
   closing the score-threshold alerting loop: a breached floor becomes an
   issue that reaches a configured webhook.
+- **A JSON health endpoint for external monitors (`/health/ready`).** A
+  scheduled DQT has two failure modes: the run happens and finds bad data
+  (the alerts' job), and the run never happens at all (nothing's job — the
+  cron entry dies, the machine reboots, the store fills). This endpoint
+  answers the second: a compact JSON report — an envelope of `status`
+  (`Healthy`/`Degraded`/`Unhealthy`, the worst of the checks),
+  `totalDuration` and `entries`, with `HH:MM:SS.fffffff` durations on a
+  monotonic clock — published with HTTP 200 for Healthy/Degraded and 503
+  for Unhealthy, JSON on both, because the monitor parses the body on
+  failure too. Three checks, each a real operation rather than metadata:
+  the run store answers a read-only query; the newest run is inside
+  `DQT_HEALTH_MAX_AGE_HOURS` (default 26 — a daily pipeline with two hours
+  of slack); and, when `DQT_HEALTH_MIN_SCORE` is set, the newest run's mean
+  dimension score holds the floor (below it is Degraded, not Unhealthy —
+  the service works, and the red channel for quality stays the alerts). A
+  broken environment value is published as an Unhealthy `configuration`
+  entry, never a crash: an endpoint answering 500 with a traceback is the
+  one failure mode it must not have. The route follows `DQT_UI_TOKEN` like
+  the rest of the app; the monitoring owner configures the agent's
+  credentials separately.
+- **A self-refreshing wallboard (`/ui/wall`).** The fleet table is the
+  detail view; the wall is the screen-on-a-wall view — one tile per
+  connection, red when its newest run failed or is too old to trust (a
+  pipeline that stopped running is an outage even when its last word was
+  "success"), yellow when the newest run was partial, green otherwise.
+  Attention-getting tiles sort first, oldest within a state, and the page
+  refreshes itself every 60 seconds. The staleness window is the same
+  `DQT_HEALTH_MAX_AGE_HOURS` knob; the overview nav links to it.
 
 ### Docs
 

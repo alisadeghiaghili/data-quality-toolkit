@@ -49,12 +49,13 @@ example.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Annotated, Any
 
 try:
     from fastapi import FastAPI, HTTPException, Query
-    from fastapi.responses import HTMLResponse
+    from fastapi.responses import HTMLResponse, JSONResponse
 
     _FASTAPI_AVAILABLE = True
 except ImportError:
@@ -65,6 +66,7 @@ from dqt.ui.api import (
     get_column_details,
     get_dimension_scores,
     get_fleet_summary,
+    get_health_report,
     get_issue_counts_by_dimension,
     get_issue_counts_by_severity,
     get_metric_score_trend,
@@ -79,6 +81,7 @@ from dqt.ui.api import (
     list_tables_for_run,
 )
 from dqt.ui.auth import UITokenAuthMiddleware
+from dqt.ui.health import UNHEALTHY, format_duration
 from dqt.ui.pages import (
     ISSUE_PAGE_SIZE,
     columns_page,
@@ -89,9 +92,14 @@ from dqt.ui.pages import (
     rules_page,
     run_page,
     trends_page,
+    wall_page,
 )
 
 _DEFAULT_STORE = Path(os.environ.get("DQT_STORE_PATH", "dqt_runs.db"))
+
+#: The default "newest run is recent enough" window: a daily pipeline gets
+#: two hours of slack before the monitoring wall turns red.
+_DEFAULT_MAX_AGE_HOURS = 26.0
 
 if not _FASTAPI_AVAILABLE:
     raise ImportError(
@@ -139,6 +147,140 @@ def health() -> dict[str, Any]:
         → {"status": "ok", "store": "dqt_runs.db"}
     """
     return {"status": "ok", "store": str(_store_path())}
+
+
+# ---------------------------------------------------------------------------
+# JSON health report for external monitors
+# ---------------------------------------------------------------------------
+
+
+def _health_config() -> tuple[float, float | None, str | None]:
+    """Read the endpoint's environment configuration.
+
+    ``DQT_HEALTH_MAX_AGE_HOURS`` (positive float hours, default 26) and
+    ``DQT_HEALTH_MIN_SCORE`` (float 0..1, unset publishes no floor check).
+    A value that does not parse, or sits outside its range, is reported
+    rather than guessed at: the endpoint must never answer with a crash.
+
+    Returns:
+        ``(max_age_hours, min_score, config_error)``; the error is None when
+        both values are valid or absent.
+
+    Example:
+        max_age, floor, error = _health_config()
+    """
+    max_age_raw = os.environ.get("DQT_HEALTH_MAX_AGE_HOURS", "").strip()
+    min_score_raw = os.environ.get("DQT_HEALTH_MIN_SCORE", "").strip()
+    max_age_hours = _DEFAULT_MAX_AGE_HOURS
+    min_score: float | None = None
+    if max_age_raw:
+        try:
+            value = float(max_age_raw)
+        except ValueError:
+            return (
+                max_age_hours,
+                min_score,
+                (f"DQT_HEALTH_MAX_AGE_HOURS must be a number of hours; got {max_age_raw!r}"),
+            )
+        if value > 0:
+            max_age_hours = value
+        else:
+            return (
+                max_age_hours,
+                min_score,
+                (f"DQT_HEALTH_MAX_AGE_HOURS must be greater than zero; got {max_age_raw!r}"),
+            )
+    if min_score_raw:
+        try:
+            value = float(min_score_raw)
+        except ValueError:
+            return (
+                max_age_hours,
+                min_score,
+                (f"DQT_HEALTH_MIN_SCORE must be a number between 0 and 1; got {min_score_raw!r}"),
+            )
+        if 0.0 <= value <= 1.0:
+            min_score = value
+        else:
+            return (
+                max_age_hours,
+                min_score,
+                (f"DQT_HEALTH_MIN_SCORE must be between 0 and 1; got {min_score_raw!r}"),
+            )
+    return max_age_hours, min_score, None
+
+
+def _config_error_report(error: str, started: float) -> dict[str, Any]:
+    """The report published when the endpoint's own configuration is broken.
+
+    Same envelope as every other report -- the contract asks the schema to
+    survive failures -- carrying one Unhealthy ``configuration`` entry.
+
+    Args:
+        error: What is wrong with the environment value.
+        started: Monotonic instant the request began.
+
+    Returns:
+        The configuration-error envelope.
+
+    Example:
+        report = _config_error_report("bad value", time.perf_counter())
+    """
+    duration = format_duration(time.perf_counter() - started)
+    return {
+        "status": UNHEALTHY,
+        "totalDuration": duration,
+        "entries": {
+            "configuration": {
+                "status": UNHEALTHY,
+                "duration": duration,
+                "description": (f"{error}. Fix the value or unset it to use the default."),
+                "data": {},
+                "tags": ["ready"],
+            }
+        },
+    }
+
+
+@app.get("/health/ready", tags=["infra"])
+def health_ready() -> JSONResponse:
+    """The JSON health report for this store.
+
+    The contract: a JSON envelope of
+    ``status``, ``totalDuration`` and ``entries`` with ``HH:MM:SS.fffffff``
+    durations; HTTP 200 for Healthy and Degraded, 503 for Unhealthy -- JSON
+    on both, because the monitoring agent parses the body even on failure.
+    The checks themselves are documented on
+    :func:`~dqt.ui.api.get_health_report`.
+
+    Environment: ``DQT_HEALTH_MAX_AGE_HOURS`` (default 26) and
+    ``DQT_HEALTH_MIN_SCORE`` (unset publishes no floor check). A broken
+    value is published as an Unhealthy ``configuration`` entry, never as a
+    crash: an endpoint that answers 500 with a traceback is the one failure
+    mode this endpoint must not have.
+
+    Authentication follows the rest of the app: when ``DQT_UI_TOKEN`` is
+    set this route demands it like every route but ``/health``. The contract
+    says to configure authentication with the monitoring owner separately,
+    and the token gate is that configuration.
+
+    Returns:
+        The report as JSON, with status 200 or 503.
+
+    Example::
+
+        GET /health/ready
+        → 200 {"status": "Healthy", "totalDuration": "00:00:00.0040000", ...}
+    """
+    started = time.perf_counter()
+    max_age_hours, min_score, config_error = _health_config()
+    if config_error is not None:
+        return JSONResponse(status_code=503, content=_config_error_report(config_error, started))
+    report = get_health_report(_store_path(), max_age_hours=max_age_hours, min_score=min_score)
+    return JSONResponse(
+        status_code=200 if report["status"] != UNHEALTHY else 503,
+        content=report,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -566,3 +708,26 @@ def screen_fleet() -> str:
         GET /ui/fleet
     """
     return fleet_page(fleet=get_fleet_summary(_store_path()))
+
+
+@app.get("/ui/wall", tags=["screens"], response_class=HTMLResponse)
+def screen_wall() -> str:
+    """Render the wallboard: every connection's state at a glance, needs first.
+
+    The fleet table is the detail view; this is the screen-on-a-wall view --
+    tiles coloured by the newest run's state and freshness, attention-getting
+    states first, refreshing itself every 60 seconds. The staleness window
+    comes from ``DQT_HEALTH_MAX_AGE_HOURS`` (the same knob the
+    ``/health/ready`` endpoint uses); a broken value falls back to the
+    default -- a human page must render, and ``/health/ready`` is the
+    surface that reports a bad value.
+
+    Returns:
+        The page HTML.
+
+    Example::
+
+        GET /ui/wall
+    """
+    max_age_hours, _, _ = _health_config()
+    return wall_page(fleet=get_fleet_summary(_store_path()), max_age_hours=max_age_hours)

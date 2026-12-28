@@ -23,10 +23,21 @@ Example::
 
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from dqt.common.storage import RunStore
+from dqt.ui.health import (
+    DEGRADED,
+    HEALTHY,
+    UNHEALTHY,
+    age_hours,
+    format_duration,
+    parse_started_at,
+    worst_status,
+)
 
 
 def _store(store_path: str | Path) -> RunStore:
@@ -495,3 +506,186 @@ def get_metric_score_trend(
         {"run_id": row["run_id"], "when": row["started_at"], "score": row["score"]}
         for row in reversed(history)
     ]
+
+
+# ---------------------------------------------------------------------------
+# JSON health report for external monitors
+# ---------------------------------------------------------------------------
+
+
+def _envelope(started: float, entries: dict[str, Any]) -> dict[str, Any]:
+    """Wrap collected entries in the contract's envelope.
+
+    Args:
+        started: Monotonic instant the report began assembling.
+        entries: The checks that were actually performed, keyed by name.
+
+    Returns:
+        The envelope: worst status, total duration, entries.
+
+    Example:
+        envelope = _envelope(time.perf_counter(), {})
+    """
+    return {
+        "status": worst_status(entry["status"] for entry in entries.values()),
+        "totalDuration": format_duration(time.perf_counter() - started),
+        "entries": entries,
+    }
+
+
+def get_health_report(
+    store_path: str | Path,
+    *,
+    max_age_hours: float,
+    min_score: float | None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Assemble the JSON health report for this store.
+
+    Three checks, each one a real operation rather than metadata -- the
+    guide: "metadata alone does not test a dependency":
+
+    - **run store** -- the dependency the UI actually serves from: open the
+      store and read from it. Unreadable is Unhealthy, and the dependency
+      checks below are not performed (the report publishes only what it
+      checked).
+    - **latest run** -- is the scheduled pipeline actually running? The
+      newest run's age against *max_age_hours*. A store with no runs, or a
+      newest run older than the window, is Unhealthy: that is the silent
+      failure no in-run alert can catch, because nothing ran to fire it.
+    - **score floor** -- only when *min_score* is given: the newest run's
+      mean run-level dimension score against the floor. Below it is
+      Degraded, not Unhealthy -- the service works, the data is under the
+      declared standard, and the red channel for quality is the alerting
+      webhook, not this report.
+
+    Args:
+        store_path: Path to the RunStore SQLite file.
+        max_age_hours: How old the newest run may be before the pipeline is
+            considered not running.
+        min_score: The score floor, or None to publish no floor check.
+        now: Reference instant; None means the current time. Injectable so
+            tests judge staleness deterministically.
+
+    Returns:
+        The contract envelope. Durations are contract strings; the data
+        fields carry identity and small measurements, never credentials.
+
+    Example::
+
+        report = get_health_report("dqt_runs.db", max_age_hours=26.0,
+                                   min_score=0.9)
+        if report["status"] == "Unhealthy":
+            ...
+    """
+    started = time.perf_counter()
+    reference = datetime.now(UTC) if now is None else now
+    entries: dict[str, Any] = {}
+
+    check_started = time.perf_counter()
+    store_error: str | None = None
+    runs: list[dict[str, Any]] = []
+    try:
+        runs = _store(store_path).load_runs(limit=1)
+    except Exception as exc:
+        # Any read failure means the dependency is down. The message of a
+        # local store error names a path, never a credential.
+        store_error = str(exc)
+    entries["run store"] = {
+        "status": UNHEALTHY if store_error else HEALTHY,
+        "duration": format_duration(time.perf_counter() - check_started),
+        "description": (
+            f"the run store is not readable: {store_error}"
+            if store_error
+            else "the run store answered a read-only query"
+        ),
+        "data": {"store": str(store_path)},
+        "tags": ["ready", "db"],
+    }
+    if store_error is not None:
+        return _envelope(started, entries)
+
+    check_started = time.perf_counter()
+    latest: dict[str, Any] | None = runs[0] if runs else None
+    if latest is None:
+        entries["latest run"] = {
+            "status": UNHEALTHY,
+            "duration": format_duration(time.perf_counter() - check_started),
+            "description": (
+                "no runs recorded — the scheduled pipeline has not run, "
+                "or has never written to this store"
+            ),
+            "data": {},
+            "tags": ["ready"],
+        }
+    else:
+        try:
+            age = age_hours(parse_started_at(str(latest["started_at"])), reference)
+        except ValueError:
+            entries["latest run"] = {
+                "status": UNHEALTHY,
+                "duration": format_duration(time.perf_counter() - check_started),
+                "description": (
+                    "the newest run's started_at is not a valid timestamp: "
+                    f"{latest['started_at']!r}"
+                ),
+                "data": {"runId": str(latest["run_id"])},
+                "tags": ["ready"],
+            }
+            latest = None
+        else:
+            if age > max_age_hours:
+                status = UNHEALTHY
+                description = (
+                    f"the newest run started {age:.1f} h ago, beyond the "
+                    f"{max_age_hours:g} h window: the scheduled pipeline "
+                    "is not running"
+                )
+            else:
+                status = HEALTHY
+                description = f"the newest run started {age:.1f} h ago"
+            entries["latest run"] = {
+                "status": status,
+                "duration": format_duration(time.perf_counter() - check_started),
+                "description": description,
+                "data": {
+                    "runId": str(latest["run_id"]),
+                    "startedAt": str(latest["started_at"]),
+                    "runStatus": str(latest["status"]),
+                    "ageHours": round(age, 2),
+                },
+                "tags": ["ready"],
+            }
+
+    if min_score is not None and latest is not None:
+        check_started = time.perf_counter()
+        metrics = _store(store_path).load_metrics(str(latest["run_id"]))
+        scores = [
+            float(row["score"]) for row in metrics if (row["metadata"] or {}).get("scope") == "run"
+        ]
+        if scores:
+            mean = sum(scores) / len(scores)
+            status = HEALTHY if mean >= min_score else DEGRADED
+            description = f"the newest run's mean dimension score is {mean:.3f}, " + (
+                f"at or above the {min_score:.3f} floor"
+                if status == HEALTHY
+                else f"below the {min_score:.3f} floor"
+            )
+            data: dict[str, Any] = {
+                "runId": str(latest["run_id"]),
+                "floor": min_score,
+                "score": round(mean, 4),
+            }
+        else:
+            status = UNHEALTHY
+            description = "the newest run has no run-level scores to judge"
+            data = {"runId": str(latest["run_id"]), "floor": min_score}
+        entries["score floor"] = {
+            "status": status,
+            "duration": format_duration(time.perf_counter() - check_started),
+            "description": description,
+            "data": data,
+            "tags": ["ready"],
+        }
+
+    return _envelope(started, entries)
