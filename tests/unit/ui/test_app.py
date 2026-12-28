@@ -367,6 +367,25 @@ def test_the_compare_screen_renders_a_comparison(client: TestClient) -> None:
     assert "No new issues" in html
 
 
+def test_the_overview_filters_to_one_connection(client: TestClient, tmp_path: Path) -> None:
+    """?connection= shows that connection's runs -- the per-database view a
+    fleet of databases needs, seeded here as a second connection."""
+    RunStore(db_path=tmp_path / "runs.db").save_run(
+        PipelineResult(
+            run_id="run-002",
+            connection_id="conn-b",
+            started_at=datetime(2026, 9, 5, 10, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 9, 5, 10, 1, tzinfo=UTC),
+            status="success",
+        )
+    )
+
+    html = client.get("/ui?connection=conn-b").text
+
+    assert "run-002" in html
+    assert "run-001" not in html
+
+
 def test_the_search_screen_prompts_without_a_query(client: TestClient) -> None:
     html = client.get("/ui/search").text
 

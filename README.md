@@ -174,6 +174,7 @@ Requires Python 3.11 or newer.
 
 ```bash
 dqt profile --dsn "sqlite:///path/to/database.db"   # profile, rules, report
+dqt fleet   --config fleet.yaml                     # many databases, concurrently, one store
 dqt check   --dsn "..." --rules rules.yaml          # rules only, for CI
 dqt serve   --store dqt_runs.db                     # the read-only dashboard
 dqt suggest-rules --dsn "..." --output rules.json   # candidate rules to review

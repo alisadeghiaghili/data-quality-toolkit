@@ -352,6 +352,13 @@ class TestTheFleetViewShowsEveryConnection:
         """No runs recorded is an answer, not a blank page."""
         assert "no runs" in fleet_page(fleet=[]).lower()
 
+    def test_a_tile_links_to_its_filtered_runs(self) -> None:
+        """The fleet table is the fleet; the tile's runs link is the
+        per-database overview, one click from the wall."""
+        html = fleet_page(fleet=[_entry("conn-a")])
+
+        assert 'href="/ui?connection=conn-a"' in html
+
     def test_the_fleet_table_shows_the_latest_score(self) -> None:
         """The score column: the newest run's rollup mean, a number a DBA
         can scan and the table script can sort."""
@@ -421,6 +428,9 @@ class TestTheWall:
         assert html.count('class="tile err"') == 2
         assert html.count('class="tile warn"') == 1
         assert html.count('class="tile ok"') == 1
+        # Every tile carries the per-database overview link, not only the
+        # fleet table's.
+        assert 'href="/ui?connection=fresh-ok"' in html
         # Needs first: both red tiles precede the yellow, which precedes green.
         assert html.index("broken") < html.index("partial-one") < html.index("fresh-ok")
         assert html.index("stale-ok") < html.index("partial-one")

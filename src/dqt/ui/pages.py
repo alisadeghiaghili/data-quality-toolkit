@@ -613,7 +613,11 @@ def fleet_page(*, fleet: Sequence[Mapping[str, Any]], language: Language = "en")
     """
     rows: list[list[object]] = [
         [
-            Raw(ltr_span(str(entry.get("connection_id") or ""))),
+            element(
+                "a",
+                Raw(ltr_span(str(entry.get("connection_id") or ""))),
+                attrs={"href": f"/ui?connection={entry.get('connection_id')}"},
+            ),
             entry.get("run_count", 0),
             entry.get("failed_count", 0),
             _status_badge(str(entry.get("latest_status", "")), language),
@@ -726,6 +730,16 @@ def wall_page(
                     attrs={"class": "wall-age"},
                 )
             )
+        children.append(
+            element(
+                "a",
+                translate("runs", language),
+                attrs={
+                    "href": f"/ui?connection={entry.get('connection_id')}",
+                    "class": "wall-link",
+                },
+            )
+        )
         children.append(
             element(
                 "a",

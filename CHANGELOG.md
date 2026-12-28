@@ -139,6 +139,23 @@ Dates are the merge dates on `main`.
   glossary key defined twice — a duplicated key is silently overwritten
   by Python's dict semantics, and a test comparing `translate()` with
   `translate()` cannot see it.
+- **Multi-database: `dqt fleet`, a store that survives concurrent
+  writers, and a per-database view in the UI.** A fleet file lists member
+  config files — the very files single runs load, so a member cannot drift
+  from what one run accepts — and `dqt fleet` runs them concurrently in a
+  bounded thread pool against one shared store: the drivers release the GIL
+  while queries are in flight, and the store now asks thirty seconds of
+  busy handler instead of SQLite's five, so a queued writer waits instead
+  of dying (a six-second lock reproduced "database is locked" in a failing
+  test before the fix). A member that cannot run becomes an outcome, not
+  an exception; the exit code is the worst across members on the DQT-06
+  contract, so CI can gate a whole fleet with one command. Two races the
+  tests found and fixed: member paths resolve beside the fleet file, and
+  the store schema is created once before the fan-out (concurrent
+  `init_schema` on a brand-new store raced on its user_version guard). The
+  UI gains the per-database view: `?connection=` filters the overview to
+  one connection's runs, and the fleet table's connection names — and the
+  wall's tiles — link to it.
 
 ### Docs
 

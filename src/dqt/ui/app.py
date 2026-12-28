@@ -631,11 +631,16 @@ def _framed(html: str, switch: Raw, theme: str = "", live: bool = False) -> str:
 
 
 @app.get("/ui", tags=["screens"], response_class=HTMLResponse)
-def screen_overview(request: Request) -> str:
+def screen_overview(
+    request: Request,
+    connection: Annotated[str | None, Query(description="Show one connection's runs")] = None,
+) -> str:
     """Render the overview screen.
 
     Args:
         request: The HTTP request; drives the language switch.
+        connection: Restrict the run list to one connection, or None for
+            all of them -- the per-database view a fleet needs.
 
     Returns:
         The page HTML.
@@ -647,7 +652,7 @@ def screen_overview(request: Request) -> str:
     language = _screen_language(request)
     switch = _lang_switch(request, language)
     store = _store_path()
-    runs = list_runs(store_path=store, limit=20)
+    runs = list_runs(store_path=store, connection_id=connection, limit=20)
     latest = runs[0] if runs else None
     if latest is None:
         return _framed(
