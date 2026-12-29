@@ -228,6 +228,99 @@ class TestRunFleet:
         assert sorted(heard) == ["alpha", "beta"]
 
 
+class TestTheScheduleCommand:
+    """``dqt schedule --once``: one iteration, exactly what cron calls."""
+
+    def test_schedule_once_runs_the_fleet(self, tmp_path: Path, monkeypatch) -> None:
+        alpha = _member(tmp_path, "alpha")
+        beta = _member(tmp_path, "beta")
+        fleet = tmp_path / "fleet.yaml"
+        fleet.write_text(f"members:\n  - {alpha.name}\n  - {beta.name}\n", encoding="utf-8")
+        store = tmp_path / "sched.db"
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "dqt",
+                "schedule",
+                "--config",
+                str(fleet),
+                "--store",
+                str(store),
+                "--report-dir",
+                str(tmp_path / "reports"),
+                "--once",
+            ],
+        )
+
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+        assert exit_info.value.code == 0
+        loaded = RunStore(db_path=store).load_runs(limit=10)
+        assert {row["connection_id"] for row in loaded} == {"alpha", "beta"}
+
+    def test_schedule_once_reports_a_broken_member(self, tmp_path: Path, monkeypatch) -> None:
+        """A member whose config cannot load fails the iteration with the
+        configuration-error code, on the same contract as ``dqt fleet``."""
+        bad = tmp_path / "bad.yaml"
+        bad.write_text(
+            "id: bad\ndsn: sqlite:///x.db\nconnection_id: bad\nbogus: 1\n",
+            encoding="utf-8",
+        )
+        fleet = tmp_path / "fleet.yaml"
+        fleet.write_text("members:\n  - bad.yaml\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "dqt",
+                "schedule",
+                "--config",
+                str(fleet),
+                "--store",
+                str(tmp_path / "sched.db"),
+                "--once",
+            ],
+        )
+
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+        assert exit_info.value.code == 3
+
+    def test_schedule_stops_gracefully_on_interrupt(self, tmp_path: Path, monkeypatch) -> None:
+        """Ctrl-C between iterations stops the loop with the last worst code,
+        after one honest iteration has already run."""
+        alpha = _member(tmp_path, "alpha")
+        fleet = tmp_path / "fleet.yaml"
+        fleet.write_text(f"members:\n  - {alpha.name}\n", encoding="utf-8")
+        store = tmp_path / "sched.db"
+
+        def interrupt(_seconds: float) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr("time.sleep", interrupt)
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "dqt",
+                "schedule",
+                "--config",
+                str(fleet),
+                "--store",
+                str(store),
+                "--interval",
+                "1",
+            ],
+        )
+
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+        assert exit_info.value.code == 0
+        loaded = RunStore(db_path=store).load_runs(limit=5)
+        assert len(loaded) == 1
+
+
 class TestTheFleetCommand:
     """The command end to end through main(): the parser, the handler and
     the exit-code contract, exercised the way CI exercises them."""

@@ -76,6 +76,11 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         # the key exists parses unchanged and fires nothing, which is what
         # makes it a minor rather than a break.
         "actions",
+        # Added 2026-12-29 for the change gate. Optional and off by default
+        # -- a config written before it parses unchanged and profiles every
+        # run, which is what makes it a minor rather than a break.
+        "only_if_changed",
+        "change_probe_column",
     },
     "SamplingConfig": {"strategy", "limit", "seed"},
     "ProfilingConfig": {"distinct_counts", "approximate_distinct"},

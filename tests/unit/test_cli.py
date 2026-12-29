@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from dqt.cli import _build_connection_config, _build_parser, _build_pipeline_config, main
 from dqt.common.storage import RunStore
@@ -88,6 +89,29 @@ def test_build_pipeline_config_forwards_rule_files() -> None:
     cfg = _build_pipeline_config(args, file_cfg)
 
     assert cfg.rule_files == ["a.yaml", "b.yaml"]
+
+
+def test_build_pipeline_config_forwards_the_change_gate() -> None:
+    """The CLI gate flags reach the config the pipeline reads; a gate
+    without its probe column is refused by the model, not silently
+    ignored."""
+    args = argparse.Namespace(
+        schema=None,
+        connection_id="cli",
+        only_if_changed=True,
+        change_probe_column="id",
+    )
+
+    cfg = _build_pipeline_config(args, {})
+
+    assert cfg.only_if_changed is True
+    assert cfg.change_probe_column == "id"
+
+    broken = argparse.Namespace(
+        schema=None, connection_id="cli", only_if_changed=True, change_probe_column=None
+    )
+    with pytest.raises(ValidationError):
+        _build_pipeline_config(broken, {})
 
 
 @pytest.fixture

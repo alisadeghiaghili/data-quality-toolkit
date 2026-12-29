@@ -172,8 +172,22 @@ Dates are the merge dates on `main`.
   is unique, so the streamed log and the deleted set agree exactly. The
   same benchmark answers the polars question — pulling millions of rows
   into a client DataFrame is strictly slower and hungrier than
-  engine-side aggregation, so the scale path stays SQL-first. Opt-in
-  scale test: `DQT_SCALE_TEST=1`.
+   engine-side aggregation, so the scale path stays SQL-first. Opt-in
+   scale test: `DQT_SCALE_TEST=1`.
+- **Automation: the change gate and `dqt schedule`.** A scheduled DQT has
+  two failure modes and DQT now answers both halves. The change gate
+  (`only_if_changed` + `change_probe_column`, per member config, also
+  `--only-if-changed` / `--change-probe-column` on `dqt profile`) compares
+  `MAX(column)` per table against the previous run's recorded probes
+  (`run_table_probes`, schema version 5) and skips the full profile when
+  nothing moved — so a 15-minute cron poll of an idle database costs one
+  probe per table, not a scan. The first run always profiles (unknown is
+  not "unchanged"), a scope change always re-runs, and every poll still
+  records a run row so `/health/ready` keeps seeing a living loop.
+  `dqt schedule --interval N` is the native loop for a supervised service
+  manager: it never dies on a bad iteration, and `--once` is what cron
+  calls. `docs/SCHEDULING.md` carries the cron / Task Scheduler / systemd
+  recipes and the honest limits of the gate.
 
 ### Docs
 

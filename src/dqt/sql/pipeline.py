@@ -296,6 +296,43 @@ class DQTPipeline:
             _record("discover_schema", exc)
             fatal = True
 
+        store = RunStore(db_path=self._store_path)
+        store.init_schema()
+
+        # Change gate: when the config asks, one probe value per table
+        # decides whether this run has anything to do. The comparison is
+        # against the previous run's recorded probes; a table with no
+        # recorded probe is "unknown", never "unchanged" -- the first run
+        # after a gate is introduced always profiles.
+        probes: dict[tuple[str, str], str] = {}
+        if not fatal and self._pipeline_config.change_probe_column:
+            probes = self._probe_tables(discovered_tables)
+        gate_unchanged = False
+        if not fatal and self._pipeline_config.only_if_changed:
+            gate_unchanged = self._gate_says_unchanged(store, probes)
+        if gate_unchanged:
+            skipped = PipelineResult(
+                run_id=run_id,
+                connection_id=self._connection_config.id,
+                started_at=started_at,
+                ended_at=datetime.now(UTC),
+                status="success",
+            )
+            try:
+                self._persist(skipped)
+            except Exception as exc:  # noqa: BLE001 - the failure is the report
+                _record("persist", exc)
+                skipped.status = "failed"
+            else:
+                # The probes ride the run's foreign key: only a persisted run
+                # can hold them, and a failed persist has none.
+                store.save_table_probes(run_id, probes)
+            skipped.stage_errors = stage_errors
+            self._report_dir.mkdir(parents=True, exist_ok=True)
+            report_path = self._report_dir / f"dqt_report_{skipped.run_id}.html"
+            generate_html_report(skipped, output_path=report_path, language=self._report_language)
+            return skipped, report_path
+
         if not fatal:
             try:
                 profiled_tables = self.profile_data(discovered_tables)
@@ -439,6 +476,9 @@ class DQTPipeline:
         except Exception as exc:  # noqa: BLE001 - the failure is the report
             _record("persist", exc)
             result.status = "failed"
+        else:
+            if probes:
+                store.save_table_probes(run_id, probes)
 
         # Stage 9: HTML report
         self._report_dir.mkdir(parents=True, exist_ok=True)
@@ -446,6 +486,71 @@ class DQTPipeline:
         generate_html_report(result, output_path=report_path, language=self._report_language)
 
         return result, report_path
+
+    def _probe_tables(self, tables: list[DiscoveredTable]) -> dict[tuple[str, str], str]:
+        """One probe value per table: the MAX of the configured column.
+
+        MAX is the cheap monotonic probe -- an index seek on a keyed column
+        rather than a scan -- and it moves whenever a row is added, which
+        is the question the gate asks. A column that only updates in place,
+        without appending or moving upward, would answer it wrongly; the
+        config key names its column monotonic for exactly that reason.
+
+        Args:
+            tables: The discovered, filtered tables in scope.
+
+        Returns:
+            ``(schema, table)`` -> stringified MAX value; ``"None"`` for an
+            empty table.
+
+        Example:
+            probes = pipeline._probe_tables(tables)
+        """
+        column = self._pipeline_config.change_probe_column
+        if column is None:
+            return {}
+        dialect = get_dialect_for(self._connection_config)
+        probes: dict[tuple[str, str], str] = {}
+        with get_connection(self._connection_config) as connection:
+            for table in tables:
+                cursor = connection.cursor()
+                try:
+                    cursor.execute(
+                        f"SELECT MAX({dialect.quote_identifier(column)}) "
+                        f"FROM {dialect.qualified_identifier(table.schema_name, table.table_name)}"
+                    )
+                    probes[(table.schema_name or "", table.table_name)] = str(cursor.fetchone()[0])
+                finally:
+                    cursor.close()
+        return probes
+
+    def _gate_says_unchanged(self, store: RunStore, probes: dict[tuple[str, str], str]) -> bool:
+        """True when every probe matches the previous run's recorded value.
+
+        The previous run is the newest stored run for this connection. No
+        stored run, no stored probes, or a scope that no longer matches the
+        stored probes is "unknown" -- the gate runs fully rather than
+        guessing that nothing changed.
+
+        Args:
+            store: The opened RunStore holding run history.
+            probes: This run's freshly computed probe values.
+
+        Returns:
+            Whether the full run can be skipped.
+
+        Example:
+            unchanged = pipeline._gate_says_unchanged(store, probes)
+        """
+        previous = store.load_runs(connection_id=self._connection_config.id, limit=1)
+        if not previous:
+            return False
+        recorded = store.load_table_probes(str(previous[0]["run_id"]))
+        if not recorded:
+            return False
+        return set(recorded) == set(probes) and all(
+            recorded[key] == value for key, value in probes.items()
+        )
 
     # ------------------------------------------------------------------
     # Individual stages (callable independently)
