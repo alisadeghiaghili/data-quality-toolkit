@@ -356,6 +356,37 @@ def check_missingly(relative_path: str, tree: ast.Module) -> Iterator[Violation]
         )
 
 
+def check_veridist(relative_path: str, tree: ast.Module) -> Iterator[Violation]:
+    """Refuse ``veridist`` anywhere but the bridge.
+
+    The same rule as ``missingly``: DQT must be fully usable without the
+    sibling, so an import of it outside ``bridges/`` would make an optional
+    package a hard dependency of whatever module reached for it. Parity
+    DQT-15 extended this rule to veridist alongside the original missingly.
+
+    Args:
+        relative_path: The file being checked.
+        tree: Its parsed source.
+
+    Yields:
+        One violation if the file imports ``veridist``.
+
+    Example:
+        list(check_veridist("sql/profiling.py", tree))
+    """
+    if relative_path.startswith("bridges/"):
+        return
+    if "veridist" in _third_party_imports(tree):
+        yield Violation(
+            rule="veridist-bridge",
+            path=relative_path,
+            detail=(
+                "imports 'veridist'. It is an independent sibling reachable "
+                "only through bridges/, so that DQT stays usable without it."
+            ),
+        )
+
+
 def check_viz_purity(relative_path: str, tree: ast.Module) -> Iterator[Violation]:
     """Refuse I/O or database knowledge in the visualisation facet.
 
@@ -443,6 +474,7 @@ def audit(package_root: pathlib.Path) -> list[Violation]:
         found.extend(check_inward(relative_path, tree))
         found.extend(check_dialect_branching(relative_path, tree))
         found.extend(check_missingly(relative_path, tree))
+        found.extend(check_veridist(relative_path, tree))
         found.extend(check_viz_purity(relative_path, tree))
         found.extend(check_pipeline_cannot_cleanse(relative_path, tree))
     return sorted(found, key=lambda violation: (violation.path, violation.rule))
