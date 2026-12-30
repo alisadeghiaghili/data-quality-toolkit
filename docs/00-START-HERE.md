@@ -122,7 +122,7 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — twenty-two expressions over a closed set; an unknown one
+- **Rules engine** — twenty-three expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
   (character length within `params.min`/`params.max`; NULLs are never
@@ -154,7 +154,11 @@ without one.
   child rows; one correlated aggregate, no rows materialised), and
   `SCHEMA_SPEC` (added 2026-12-30, parity DQT-07: the table matches
   `params.expected_columns` — `{col: {type?, nullable?}}` plus
-  `allow_extra_columns`; zero queries, the SCHEMA_MATCH shape).
+  `allow_extra_columns`; zero queries, the SCHEMA_MATCH shape), and
+  `KEY_DIFF` (added 2026-12-30, parity DQT-10: two tables compared key by
+  key on `params.key_columns` and `reference_table`, counting keys missing
+  in target, extra in target, and value mismatches over `compare_columns`,
+  with a duplicate-key guard).
   Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
   reference table, with `tolerance` / `tolerance_percent`; added 2026-12-30,
@@ -203,7 +207,8 @@ without one.
   `test_string_hygiene_rules.py`, `test_aggregate_range_monotonic.py`,
   `test_column_order.py`, `test_cross_table_rules.py`,
   `test_schema_spec_rule.py`, `test_odcs_contracts.py`,
-  `test_group_by_rules.py`, `tests/unit/sql/dialects/test_char_length_sql.py`.
+  `test_group_by_rules.py`, `test_key_diff_rule.py`,
+  `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.

@@ -60,16 +60,26 @@ Supported expressions
 | ``SCHEMA_SPEC``     | Table matches its declared column spec.                   |
 |                     | Requires ``params.expected_columns``; zero queries.       |
 +---------------------+-----------------------------------------------------------+
+| ``KEY_DIFF``        | Two tables compared key by key, in SQL.                   |
+|                     | Requires ``params.key_columns`` and                       |
+|                     | ``reference_table``; counts keys missing in               |
+|                     | target, extra in target, and value mismatches,            |
+|                     | with a duplicate-key guard.                               |
++---------------------+-----------------------------------------------------------+
 
-The closed set is twenty-two expressions. The table above lists the
+The closed set is twenty-three expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
 ``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``,
-``DATE_GAP``, ``TEMPORAL_WINDOW``, ``PARENT_COVERAGE`` and
-``SCHEMA_SPEC`` are table-level (one target per table). ``SCHEMA_SPEC``
-(added 2026-12-30, parity DQT-07) compares the discovered columns against
-``params.expected_columns`` with zero queries, the shape ``SCHEMA_MATCH``
-established. The parity DQT-06 pair join the target against a second
-table discovered by name:
+``DATE_GAP``, ``TEMPORAL_WINDOW``, ``PARENT_COVERAGE``,
+``SCHEMA_SPEC`` and ``KEY_DIFF`` are table-level (one target per table).
+``SCHEMA_SPEC`` (added 2026-12-30, parity DQT-07) compares the discovered
+columns against ``params.expected_columns`` with zero queries, the shape
+``SCHEMA_MATCH`` established. ``KEY_DIFF`` (added 2026-12-30, parity
+DQT-10) compares two tables key by key: ``params.key_columns`` (checked
+against the target) and ``params.reference_table``, counting keys missing
+in target, extra in target, and value mismatches over ``compare_columns``
+in at most two set-based queries, with a duplicate-key guard. The parity
+DQT-06 pair join the target against a second table discovered by name:
 ``TEMPORAL_WINDOW`` asserts a child's ``event_column`` falls within the
 parent's ``[start_column, end_column]`` window -- either bound optional, a
 NULL upper bound an open interval, orphans excluded because
@@ -1035,13 +1045,14 @@ COUNT_BASED_EXPRESSIONS = frozenset(
         "FOREIGN_KEY",
         "CONDITIONAL_NOT_NULL",
         "DATE_GAP",
+        "KEY_DIFF",
     }
 )
 
 #: The table-level members of the set above. Their aggregates do not compute
 #: the table's row count, so percent thresholds have no denominator here.
 _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
-    {"UNIQUE_TOGETHER", "FOREIGN_KEY", "CONDITIONAL_NOT_NULL"}
+    {"UNIQUE_TOGETHER", "FOREIGN_KEY", "CONDITIONAL_NOT_NULL", "KEY_DIFF"}
 )
 
 #: The expressions a row filter may narrow: the column-level
@@ -1091,6 +1102,7 @@ _SAMPLEABLE_EXPRESSIONS = frozenset(
         "STRING_LENGTH",
         "WHITESPACE",
         "COLUMN_ORDER",
+        "KEY_DIFF",
     }
 )
 
@@ -1577,6 +1589,329 @@ def _compile_foreign_key(
     )
 
 
+def _checked_optional_columns(
+    rule: RuleConfig, key: str, table: DiscoveredTable
+) -> tuple[str, ...]:
+    """Read an optional column-list param and check it against the table.
+
+    Unlike :func:`_require_columns`, an absent key is allowed (it yields the
+    empty tuple); a present-but-empty or unknown-column value is refused by
+    name. Used for ``KEY_DIFF``'s optional ``compare_columns``.
+
+    Args:
+        rule: The rule being compiled.
+        key: The params key to read.
+        table: The table the columns are checked against.
+
+    Returns:
+        The column names, or the empty tuple when the key is absent.
+
+    Raises:
+        RuleEvaluationError: If present but not a non-empty list, or naming a
+            column the table does not have.
+
+    Example:
+        columns = _checked_optional_columns(rule, "compare_columns", table)
+    """
+    raw = rule.params.get(key)
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list | tuple) or not raw:
+        raise RuleEvaluationError(
+            f"{rule.expression} params.{key} must be a non-empty list of column names."
+        )
+    known = {column.column_name for column in table.columns}
+    columns = tuple(str(item) for item in raw)
+    unknown = [name for name in columns if name not in known]
+    if unknown:
+        raise RuleEvaluationError(
+            f"{rule.expression} names {key} column(s) {unknown} that "
+            f"'{table.table_name}' does not have. Known columns: {sorted(known)}."
+        )
+    return columns
+
+
+def _key_diff_mismatch_predicate(compare_columns: tuple[str, ...], dialect: Dialect) -> str:
+    """The NULL-safe inequality over the compare columns, portably.
+
+    ``IS DISTINCT FROM`` would say this in one operator, but SQL Server
+    before 2022 lacks it, so each column carries the three-way expansion the
+    contract fixes: ``(a IS NULL AND b IS NOT NULL) OR (a IS NOT NULL AND
+    b IS NULL) OR (a <> b)``. NULL-vs-NULL is agreement (the ``<>`` is
+    UNKNOWN, not counted); NULL-vs-value and differing values are mismatches.
+
+    Args:
+        compare_columns: The columns to compare.
+        dialect: Dialect supplying quoting.
+
+    Returns:
+        The predicate body (without ``WHERE``), an ``OR`` across columns.
+
+    Example:
+        pred = _key_diff_mismatch_predicate(("name",), dialect)
+    """
+    quote = dialect.quote_identifier
+    return " OR ".join(
+        f"((t.{quote(column)} IS NULL AND r.{quote(column)} IS NOT NULL) "
+        f"OR (t.{quote(column)} IS NOT NULL AND r.{quote(column)} IS NULL) "
+        f"OR (t.{quote(column)} <> r.{quote(column)}))"
+        for column in compare_columns
+    )
+
+
+def _fragment_key_diff(
+    qualified_target: str,
+    qualified_reference: str,
+    key_columns: tuple[str, ...],
+    compare_columns: tuple[str, ...],
+    dialect: Dialect,
+) -> tuple[str, tuple[str, ...]]:
+    """Return the one-row derived table counting KEY_DIFF's categories.
+
+    Three disjoint categories plus the duplicate-key guard, each a one-row
+    aggregate CROSS JOINed (the reconciliation / NEW-P shape, so empty tables
+    still answer one row): ``missing_in_target`` (a reference anti-join),
+    ``extra_in_target`` (a target anti-join), ``value_mismatch`` (an inner
+    join whose rows differ on any compare column), and ``duplicate_key_groups``
+    (key groups repeated on either side). Every key column joins at once and
+    a row whose own key is NULL is excluded before the other side is examined
+    — nothing joins to NULL, so leaving those in would count every unset key
+    as a difference.
+
+    Args:
+        qualified_target: The already-quoted target table.
+        qualified_reference: The already-quoted reference table.
+        key_columns: The join keys, checked against the target by the caller.
+        compare_columns: The value columns to compare (may be empty).
+        dialect: Dialect used for quoting.
+
+    Returns:
+        The from clause and the four expressions reading its single row.
+
+    Example:
+        from_clause, expressions = _fragment_key_diff('"t"', '"r"', ("id",), ("name",), dialect)
+    """
+    quote = dialect.quote_identifier
+    on_terms = " AND ".join(f"t.{quote(key)} = r.{quote(key)}" for key in key_columns)
+    target_present = " AND ".join(f"t.{quote(key)} IS NOT NULL" for key in key_columns)
+    reference_present = " AND ".join(f"r.{quote(key)} IS NOT NULL" for key in key_columns)
+    target_probe = f"t.{quote(key_columns[0])}"
+    reference_probe = f"r.{quote(key_columns[0])}"
+
+    missing = (
+        f"(SELECT COUNT(*) AS dqt_value FROM {qualified_reference} AS r "
+        f"LEFT JOIN {qualified_target} AS t ON {on_terms} "
+        f"WHERE {reference_present} AND {target_probe} IS NULL) AS dqt_missing"
+    )
+    extra = (
+        f"(SELECT COUNT(*) AS dqt_value FROM {qualified_target} AS t "
+        f"LEFT JOIN {qualified_reference} AS r ON {on_terms} "
+        f"WHERE {target_present} AND {reference_probe} IS NULL) AS dqt_extra"
+    )
+    if compare_columns:
+        mismatch = (
+            f"(SELECT COUNT(*) AS dqt_value FROM {qualified_target} AS t "
+            f"JOIN {qualified_reference} AS r ON {on_terms} "
+            f"WHERE {_key_diff_mismatch_predicate(compare_columns, dialect)}) AS dqt_mismatch"
+        )
+    else:
+        mismatch = "(SELECT 0 AS dqt_value) AS dqt_mismatch"
+    keys = ", ".join(quote(key) for key in key_columns)
+    dupes = (
+        f"(SELECT COUNT(*) AS dqt_value FROM ("
+        f"SELECT {keys} FROM {qualified_target} GROUP BY {keys} HAVING COUNT(*) > 1 "
+        f"UNION ALL "
+        f"SELECT {keys} FROM {qualified_reference} GROUP BY {keys} HAVING COUNT(*) > 1"
+        f") AS dqt_dup) AS dqt_dupes"
+    )
+    from_clause = f"{missing} CROSS JOIN {extra} CROSS JOIN {mismatch} CROSS JOIN {dupes}"
+    expressions = (
+        "dqt_missing.dqt_value",
+        "dqt_extra.dqt_value",
+        "dqt_mismatch.dqt_value",
+        "dqt_dupes.dqt_value",
+    )
+    return from_clause, expressions
+
+
+def _key_diff_sample_statement(
+    qualified_target: str,
+    qualified_reference: str,
+    key_columns: tuple[str, ...],
+    compare_columns: tuple[str, ...],
+    dialect: Dialect,
+) -> str:
+    """The bounded sample query: a few diff keys, each category-labelled.
+
+    One statement — a ``UNION ALL`` of the three category sub-queries, each
+    carrying a ``dqt_category`` tag, wrapped and bounded through the
+    dialect's own limit syntax. Only run when ``sample_rows`` is asked.
+
+    Args:
+        qualified_target: The already-quoted target table.
+        qualified_reference: The already-quoted reference table.
+        key_columns: The join keys.
+        compare_columns: The value columns (may be empty).
+        dialect: Dialect supplying the bounded-read syntax.
+
+    Returns:
+        The sample statement.
+
+    Example:
+        sql = _key_diff_sample_statement('"t"', '"r"', ("id",), (), dialect)
+    """
+    quote = dialect.quote_identifier
+    on_terms = " AND ".join(f"t.{quote(key)} = r.{quote(key)}" for key in key_columns)
+    target_present = " AND ".join(f"t.{quote(key)} IS NOT NULL" for key in key_columns)
+    reference_present = " AND ".join(f"r.{quote(key)} IS NOT NULL" for key in key_columns)
+    reference_keys = ", ".join(f"r.{quote(key)}" for key in key_columns)
+    target_keys = ", ".join(f"t.{quote(key)}" for key in key_columns)
+    branches = [
+        f"SELECT {reference_keys}, 'missing_in_target' AS dqt_category "
+        f"FROM {qualified_reference} AS r LEFT JOIN {qualified_target} AS t ON {on_terms} "
+        f"WHERE {reference_present} AND t.{quote(key_columns[0])} IS NULL",
+        f"SELECT {target_keys}, 'extra_in_target' AS dqt_category "
+        f"FROM {qualified_target} AS t LEFT JOIN {qualified_reference} AS r ON {on_terms} "
+        f"WHERE {target_present} AND r.{quote(key_columns[0])} IS NULL",
+    ]
+    if compare_columns:
+        branches.append(
+            f"SELECT {target_keys}, 'value_mismatch' AS dqt_category "
+            f"FROM {qualified_target} AS t JOIN {qualified_reference} AS r ON {on_terms} "
+            f"WHERE {_key_diff_mismatch_predicate(compare_columns, dialect)}"
+        )
+    union = " UNION ALL ".join(branches)
+    return dialect.limited_select_sql(f"({union}) AS dqt_sample", ["*"], limit=SAMPLE_ROW_LIMIT)
+
+
+def _compile_key_diff(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    qualified_table: str,
+) -> _CompiledCheck:
+    """Compile a KEY_DIFF check: compare two tables key by key.
+
+    Split out of :func:`_compile_table_check` so the dispatcher stays a
+    dispatcher (S3776). One aggregate query counts the three categories and
+    the duplicate-key guard; a ``sample_rows`` rule adds one bounded sample
+    query. Duplicate keys short-circuit to a loud finding — the join would
+    multiply rows, so the counts are suppressed rather than reported wrong.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        qualified_table: The pre-qualified target table.
+
+    Returns:
+        The compiled check.
+
+    Raises:
+        RuleEvaluationError: If key_columns or reference_table are missing, a
+            column is unknown, or the params are malformed.
+
+    Example:
+        check = _compile_key_diff("run-1", rule, 0, table, dialect, qt)
+    """
+    key_columns = _require_columns(rule, "key_columns", table)
+    reference_name = rule.params.get("reference_table")
+    if not isinstance(reference_name, str) or not reference_name:
+        raise RuleEvaluationError("KEY_DIFF requires params.reference_table.")
+    compare_columns = _checked_optional_columns(rule, "compare_columns", table)
+    qualified_reference = dialect.qualified_identifier(
+        rule.params.get("reference_schema") or table.schema_name, reference_name
+    )
+    from_clause, expressions = _fragment_key_diff(
+        qualified_table, qualified_reference, key_columns, compare_columns, dialect
+    )
+    sample_statement = (
+        _key_diff_sample_statement(
+            qualified_table, qualified_reference, key_columns, compare_columns, dialect
+        )
+        if rule.params.get("sample_rows")
+        else None
+    )
+    target = table.table_name
+    key_label = ", ".join(key_columns)
+
+    def decode_key_diff(values: Sequence[Any]) -> list[DQIssue]:
+        missing = int(values[0] or 0)
+        extra = int(values[1] or 0)
+        mismatch = int(values[2] or 0)
+        dupes = int(values[3] or 0)
+        if dupes > 0:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    None,
+                    message=(
+                        f"KEY_DIFF: {dupes} duplicate key group(s) on "
+                        f"'{target}' or '{reference_name}' by {key_label} — the "
+                        "comparison is unreliable; fix the duplicates first."
+                    ),
+                    evidence={
+                        "duplicate_key_groups": dupes,
+                        "key_columns": list(key_columns),
+                        "primary_table": target,
+                        "reference_table": reference_name,
+                    },
+                )
+            ]
+        total = missing + extra + mismatch
+        if total == 0:
+            return []
+        evidence: dict[str, Any] = {
+            "missing_in_target_count": missing,
+            "extra_in_target_count": extra,
+            "value_mismatch_count": mismatch,
+            "total_discrepancy": total,
+            "key_columns": list(key_columns),
+            "primary_table": target,
+            "reference_table": reference_name,
+        }
+        if compare_columns:
+            evidence["compare_columns"] = list(compare_columns)
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"KEY_DIFF: {total} key(s) differ between '{target}' and "
+                f"'{reference_name}' ({missing} missing in target, {extra} extra "
+                f"in target, {mismatch} value mismatch)."
+            ),
+            evidence=evidence,
+        )
+        return _apply_thresholds(
+            [issue],
+            count=total,
+            total_rows=0,  # no row-count denominator here; percents refused
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        None,
+        from_clause,
+        expressions,
+        (),
+        decode_key_diff,
+        sample_statement=sample_statement,
+    )
+
+
 def _compile_conditional_not_null(
     run_id: str,
     rule: RuleConfig,
@@ -1834,6 +2169,9 @@ def _compile_table_check(
 
     if expression == "FOREIGN_KEY":
         return _compile_foreign_key(run_id, rule, rule_index, table, dialect, qualified_table)
+
+    if expression == "KEY_DIFF":
+        return _compile_key_diff(run_id, rule, rule_index, table, dialect, qualified_table)
 
     # ROW_COUNT_MATCH / AGGREGATE_MATCH are dispatched in _compile_check
     # (before the table-level dispatch), because the pair-fetch path needs the
@@ -3917,6 +4255,7 @@ TABLE_LEVEL_EXPRESSIONS = frozenset(
         "TEMPORAL_WINDOW",
         "PARENT_COVERAGE",
         "SCHEMA_SPEC",
+        "KEY_DIFF",
     }
 )
 
@@ -4181,7 +4520,7 @@ def _validate_sample_request(rule: RuleConfig, expression: str) -> None:
             "is about a table, not about rows, so there is no failing-row "
             "set to sample. Supported: NOT NULL, RANGE, "
             "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX, STRING_LENGTH, "
-            "WHITESPACE, COLUMN_ORDER."
+            "WHITESPACE, COLUMN_ORDER, KEY_DIFF."
         )
 
 

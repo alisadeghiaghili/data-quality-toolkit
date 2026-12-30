@@ -289,7 +289,7 @@ rules:
 Point a config file at it and pass that to `--config`. There are working
 examples in `examples/rules/`.
 
-Twenty-two expressions are available; this section walks through the ones a
+Twenty-three expressions are available; this section walks through the ones a
 first rule file needs. Seven apply to a **column** — `NOT NULL`, `UNIQUE`,
 `RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference list or
 table), plus `STRING_LENGTH` and `WHITESPACE` (added 2026-12-30, parity

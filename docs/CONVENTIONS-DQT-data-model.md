@@ -227,7 +227,7 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly twenty-two values, normalised to upper
+The `expression` field accepts exactly twenty-three values, normalised to upper
 case and dispatched in `sql/rules.py`: nine column-level — `NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH` and `WHITESPACE`
 (added 2026-12-30, parity DQT-03), `AGGREGATE_RANGE` and `MONOTONIC`

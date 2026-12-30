@@ -167,6 +167,18 @@ Dates are the merge dates on `main`.
   exceeding it is refused loudly, never materialised). The plain scalar
   same-connection case keeps the proven CROSS JOIN. Parity task DQT-09; held
   by `tests/unit/sql/test_cross_connection_reconciliation.py`.
+- **`KEY_DIFF`: key-based table comparison.** A twenty-third expression
+  joins the closed set: `KEY_DIFF` compares a target table against a
+  same-connection reference table on `params.key_columns` (and optional
+  `params.compare_columns`), counting three disjoint categories in at most
+  two set-based queries — keys missing in target, extra in target, and
+  value mismatches, the last via a NULL-safe inequality portable across
+  SQLite, PostgreSQL and SQL Server (never `IS DISTINCT FROM`, which SQL
+  Server before 2022 lacks). Duplicate keys on either side are detected and
+  reported as a loud finding rather than silently multiplying rows in the
+  join; `thresholds` tier the total discrepancy count, and `sample_rows`
+  adds one bounded `LIMIT 5` sample query. Parity task DQT-10; held by
+  `tests/unit/sql/test_key_diff_rule.py`.
 
 ## [1.17.0] — 2026-12-28
 
