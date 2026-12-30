@@ -289,7 +289,7 @@ rules:
 Point a config file at it and pass that to `--config`. There are working
 examples in `examples/rules/`.
 
-Nineteen expressions are available; this section walks through the ones a
+Twenty-one expressions are available; this section walks through the ones a
 first rule file needs. Seven apply to a **column** — `NOT NULL`, `UNIQUE`,
 `RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference list or
 table), plus `STRING_LENGTH` and `WHITESPACE` (added 2026-12-30, parity
@@ -535,10 +535,10 @@ evaluates — total rows, or the non-NULL checked count for `REFERENCE`. A
 `--fail-on error` CI gate ignores the warn tier and fails only on the fail
 tier: that split is the whole point.
 
-The ladder applies to the thirteen count-based expressions (`NOT NULL`,
+The ladder applies to the fifteen count-based expressions (`NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`, `WHITESPACE`,
-`MONOTONIC`, `COLUMN_ORDER`, `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
-`CONDITIONAL_NOT_NULL`, `DATE_GAP`) —
+`MONOTONIC`, `COLUMN_ORDER`, `TEMPORAL_WINDOW`, `PARENT_COVERAGE`,
+`UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `DATE_GAP`) —
 percent bounds are refused for the three table-level expressions whose
 aggregates compute no row count (`DATE_GAP` excepted: its denominator is
 the business days in the span). The rest have their own knob
