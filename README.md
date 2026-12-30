@@ -94,7 +94,12 @@ computed with SQL, against the live database, without extracting the data.
   mean and distinct count, with completeness scored from them. All of it in
   **one aggregate query per table**, whatever the column count. `MIN`/`MAX`/
   `AVG` are asked for only where the column's type supports them, so a text
-  column reports no mean rather than a misleading zero.
+  column reports no mean rather than a misleading zero. The same single pass
+  also computes type-gated counters — zeros, negatives and a standard
+  deviation for numeric columns, empty-string counts and length bounds for
+  text — and `extract_patterns` (opt-in) mines each text column's sampled
+  values into character-class format masks that keep Persian digits (`۹`)
+  distinct from ASCII (`9`).
 - **Diagnostics** — turn statistics into structured, evidence-carrying issues.
   All six dimensions.
 - **Rules** — declarative checks from YAML or JSON: twenty-three expressions over
