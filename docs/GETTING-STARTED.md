@@ -403,6 +403,37 @@ not an error: two empty tables reconcile to "they agree", and an empty
 staging table against a populated source reports the gap — that shape is
 exactly why these rules answer even on empty tables.
 
+**Grouped, filtered, and cross-connection** (added 2026-12-30, parity
+DQT-09). The pair does three more things. `source_filter` and
+`reference_filter` narrow each side through the same closed operator set as
+every other filter — zero raw SQL. `group_by` segments the check per group
+(per `currency`, say), reporting the total mismatching groups and naming the
+worst ten in the evidence. And `reference_connection` names a secondary
+connection, so the reference side can live in a **second database**:
+
+```yaml
+  - name: replica_sum_per_currency
+    dimension: consistency
+    severity: error
+    scope: {table_pattern: "orders"}
+    expression: AGGREGATE_MATCH
+    group_by: [currency]
+    params:
+      reference_table: orders
+      reference_connection: warehouse-replica  # a reference_connections entry
+      column: amount
+      aggregate: SUM
+      tolerance: 0.01
+```
+
+Every `reference_connections` entry is opened **read-only** — one that says
+`read_only: false` is refused at config load, because DQT opens it itself.
+Each side is one read-only aggregate query, compared in Python on `Decimal`
+(a financial sum never drifts through float), and the group set is capped at
+10 000 distinct groups — a side with more is refused loudly rather than
+materialised. The plain scalar same-connection case is untouched: still the
+one CROSS JOIN.
+
 **Use `consistency` as the dimension.** The closed set is completeness,
 validity, uniqueness, consistency, referential_integrity and timeliness —
 there is no `accuracy` dimension (`00-START-HERE` said so until 2026-12-13;

@@ -339,6 +339,52 @@ class _SegmentedPlan:
     group_columns: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _PairFetchPlan:
+    """The two per-side queries a grouped or cross-connection reconciliation runs.
+
+    A reconciliation with ``group_by``, or whose reference side lives on a
+    second connection, cannot be one CROSS JOIN: the two sides are queried
+    separately — each on its own connection, in its own dialect — and compared
+    in Python on ``Decimal``. This plan carries both statements and everything
+    the comparison needs (parity DQT-09).
+
+    Attributes:
+        source_statement: The source side's aggregate (scalar or grouped).
+        source_binds: Its bind values.
+        reference_statement: The reference side's aggregate.
+        reference_binds: Its bind values.
+        reference_config: The reference connection, or None for the run's own.
+        group_columns: The segmentation columns, raw, for the evidence keys.
+        grouped: Whether this is a grouped reconciliation.
+        column: The reconciled column, or None for ROW_COUNT_MATCH.
+        aggregate: The aggregate, or "" for ROW_COUNT_MATCH.
+        expression: The expression keyword, for the message.
+        measure_label: The human label of the measure.
+        reference_name: The reference table's name, for message and evidence.
+        tolerance: The absolute tolerance, or None.
+        tolerance_percent: The percent tolerance, or None.
+
+    Example:
+        plan = _PairFetchPlan("SELECT ...", (), "SELECT ...", (), None, ("currency",), True, …)
+    """
+
+    source_statement: str
+    source_binds: tuple[Any, ...]
+    reference_statement: str
+    reference_binds: tuple[Any, ...]
+    reference_config: ConnectionConfig | None
+    group_columns: tuple[str, ...]
+    grouped: bool
+    column: str | None
+    aggregate: str
+    expression: str
+    measure_label: str
+    reference_name: str
+    tolerance: float | None
+    tolerance_percent: float | None
+
+
 def _segmented_decode_guard(values: Sequence[Any]) -> list[DQIssue]:
     """The decode a segmented check carries — and never runs.
 
@@ -406,6 +452,10 @@ class _CompiledCheck:
             contributes no expressions and its decode is a guard that raises
             if reached: :func:`apply_rules` pulls it out of the shared-scan
             grouping and runs it with :func:`_run_segmented_check`.
+        pair_fetch: The two per-side queries a grouped or cross-connection
+            reconciliation runs (parity DQT-09), or None. Like a segmented
+            check it contributes no expressions and is run apart from the
+            shared-scan grouping, by :func:`_run_pair_fetch`.
 
     Example:
         check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
@@ -423,6 +473,7 @@ class _CompiledCheck:
     filter_binds: tuple[Any, ...] = ()
     rows_fetch: _RowsFetch | None = None
     segmented: _SegmentedPlan | None = None
+    pair_fetch: _PairFetchPlan | None = None
 
 
 def _fragment_not_null(
@@ -869,6 +920,88 @@ def _reconciliation_tolerance(rule: RuleConfig, key: str) -> float | None:
             f"(or absent), got {value!r}."
         )
     return float(value)
+
+
+#: The most distinct groups a grouped reconciliation may materialise on the
+#: client (parity DQT-09). Each side is fetched with a ``LIMIT`` of cap+1, so
+#: a side returning cap+1 rows means more than *cap* distinct groups exist —
+#: refused loudly rather than materialised, keeping memory flat (AGENTS.md
+#: "Performance rules").
+_CROSS_CONNECTION_GROUP_CAP = 10_000
+
+
+def _to_decimal(value: Any) -> Decimal | None:
+    """Coerce one side of a reconciliation into an exact ``Decimal``.
+
+    The cross-connection comparison must not drift on financial sums, so the
+    two sides are compared as ``Decimal``. An integer is exact; a ``Decimal``
+    (what a PostgreSQL ``SUM(numeric)`` arrives as) passes through; a float
+    goes through ``str`` so the decimal the driver reported is kept rather
+    than its binary artifact. ``None`` stays ``None`` (an all-NULL side);
+    ``bool`` is refused — it is an ``int`` in Python and would silently mean
+    zero or one.
+
+    Args:
+        value: One side's aggregate, as the driver returned it.
+
+    Returns:
+        The value as ``Decimal``, or ``None``.
+
+    Raises:
+        RuleEvaluationError: If *value* is a ``bool``.
+
+    Example:
+        assert _to_decimal(0.1) == Decimal("0.1")
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise RuleEvaluationError(
+            f"A reconciliation value must be a number, not a bool (got {value!r})."
+        )
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, int):
+        return Decimal(value)
+    return Decimal(str(value))
+
+
+def _within_tolerance_decimal(
+    difference: Decimal,
+    reference: Decimal,
+    tolerance: float | None,
+    tolerance_percent: float | None,
+) -> bool:
+    """:func:`_within_tolerance`'s semantics, computed entirely in ``Decimal``.
+
+    The percent rung divides and multiplies in ``Decimal`` (never float), so a
+    financial comparison cannot drift. The semantics mirror
+    :func:`_within_tolerance` exactly: zero passes; an absolute tolerance
+    passes ``difference <= tolerance``; a percent tolerance is of the
+    reference (a zero reference gives it nothing to be relative to); with
+    neither, the comparison is exact.
+
+    Args:
+        difference: ``abs(primary - reference)``, as ``Decimal``.
+        reference: The reference side's value, as ``Decimal``.
+        tolerance: The absolute tolerance, or ``None``.
+        tolerance_percent: The percent tolerance, or ``None``.
+
+    Returns:
+        Whether the pair is within tolerance.
+
+    Example:
+        assert _within_tolerance_decimal(Decimal("1"), Decimal("199"), 1.5, None)
+    """
+    if difference == 0:
+        return True
+    if tolerance is not None and difference <= Decimal(str(tolerance)):
+        return True
+    return (
+        tolerance_percent is not None
+        and reference != 0
+        and difference <= (Decimal(str(tolerance_percent)) / 100) * abs(reference)
+    )
 
 
 #: The SQL aggregate that counts every row — the measure behind the count-
@@ -1702,8 +1835,9 @@ def _compile_table_check(
     if expression == "FOREIGN_KEY":
         return _compile_foreign_key(run_id, rule, rule_index, table, dialect, qualified_table)
 
-    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
-        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
+    # ROW_COUNT_MATCH / AGGREGATE_MATCH are dispatched in _compile_check
+    # (before the table-level dispatch), because the pair-fetch path needs the
+    # run's connection and the named reference connections in hand.
 
     if expression == "FRESHNESS":
         return _compile_freshness(run_id, rule, rule_index, table, dialect)
@@ -1982,6 +2116,429 @@ def _compile_reconciliation(
     return _CompiledCheck(
         rule_index, table, column, from_clause, expressions, (), decode_reconciliation
     )
+
+
+def _pair_fetch_decode_guard(values: Sequence[Any]) -> list[DQIssue]:
+    """The decode a pair-fetch check carries — and never runs.
+
+    A pair-fetch check (grouped, cross-connection or filtered reconciliation,
+    parity DQT-09) is run by :func:`_run_pair_fetch`, which
+    :func:`apply_rules` calls directly; it never enters the shared-aggregate
+    path that calls ``decode``. The guard exists so that if one ever did reach
+    that path, it would raise rather than silently report nothing — the NEW-Q
+    rule applied to the engine's own wiring.
+
+    Args:
+        values: Never read.
+
+    Returns:
+        Never returns.
+
+    Raises:
+        RuleEvaluationError: Always.
+
+    Example:
+        with pytest.raises(RuleEvaluationError):
+            _pair_fetch_decode_guard(())
+    """
+    raise RuleEvaluationError(
+        "internal: a pair-fetch check is run by _run_pair_fetch, not by the aggregate decode path."
+    )
+
+
+def _side_filter(
+    filter_param: Any,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    expression: str,
+    param_name: str,
+    *,
+    validate_column: bool,
+) -> tuple[str | None, tuple[Any, ...]]:
+    """One side's filter predicate for a reconciliation, or nothing.
+
+    The filter is a ``RuleFilter``-shaped dict (``{column, op, value}``): the
+    operator is the closed set, the value is bound, zero raw SQL (parity
+    DQT-09). The source side's column is checked against the discovered
+    table; the reference side may live on another connection this run never
+    discovered, so its column is quoted but not validated against a schema —
+    an unknown column there surfaces as a driver error, never as injection.
+
+    Args:
+        filter_param: The params value, or None when the side is unfiltered.
+        table: The source table (the source side's column is checked against it).
+        dialect: Dialect supplying quoting and the placeholder.
+        expression: The expression keyword, for messages.
+        param_name: ``source_filter`` or ``reference_filter``.
+        validate_column: Whether to check the column against *table*.
+
+    Returns:
+        The predicate body and its binds, or ``(None, ())`` when unfiltered.
+
+    Raises:
+        RuleEvaluationError: If the filter is malformed or, on the source
+            side, the column is unknown.
+
+    Example:
+        body, binds = _side_filter(
+            {"column": "currency", "op": "equals", "value": "USD"},
+            table, dialect, "AGGREGATE_MATCH", "source_filter", validate_column=True,
+        )
+    """
+    if filter_param is None:
+        return None, ()
+    if not isinstance(filter_param, dict):
+        raise RuleEvaluationError(
+            f"{expression} params.{param_name} must be a filter object with column, op and value."
+        )
+    try:
+        rule_filter = RuleFilter(**filter_param)
+    except Exception as error:  # noqa: BLE001
+        raise RuleEvaluationError(
+            f"{expression} params.{param_name} is not a valid filter: {error}."
+        ) from error
+    if validate_column:
+        return _filter_predicate(rule_filter, table, dialect)
+    template = _FILTER_OPERATORS[rule_filter.op]
+    body = template.format(
+        column=dialect.quote_identifier(rule_filter.column),
+        placeholder=dialect.parameter_placeholder,
+    )
+    needs_value = rule_filter.op not in ("is_null", "is_not_null")
+    return body, (rule_filter.value,) if needs_value else ()
+
+
+def _compile_pair_fetch(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    expression: str,
+    connection_config: ConnectionConfig | None,
+    reference_connections: dict[str, ConnectionConfig],
+) -> _CompiledCheck:
+    """Compile a grouped, cross-connection or filtered reconciliation.
+
+    Split out of :func:`_compile_reconciliation` (S3776) for parity DQT-09:
+    the three things that stop a reconciliation being one CROSS JOIN — a
+    ``group_by``, a ``reference_connection`` (the reference side lives on a
+    second database), or a side filter. Each side becomes its own aggregate
+    query — the source on the run's connection, the reference on its own when
+    named — and the two are compared in Python on ``Decimal``. The group set
+    is fetched with a bounded ``LIMIT`` so memory stays flat.
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The source (target) table.
+        dialect: The source dialect.
+        expression: The already-normalised expression keyword.
+        connection_config: The run's connection (the source side).
+        reference_connections: The named secondary connections.
+
+    Returns:
+        The compiled check, carrying its :class:`_PairFetchPlan`.
+
+    Raises:
+        RuleEvaluationError: If the reference table is missing, the reference
+            connection is unknown or misnamed, a filter is malformed, a group
+            column is unknown, or the measure/tolerance are invalid.
+
+    Example:
+        check = _compile_pair_fetch(
+            "run-1", rule, 0, table, dialect, "AGGREGATE_MATCH", cfg, {"ref": ref_cfg}
+        )
+    """
+    reference_name = rule.params.get("reference_table")
+    if not isinstance(reference_name, str) or not reference_name:
+        raise RuleEvaluationError(
+            f"{expression} requires params.reference_table: the table to reconcile against."
+        )
+
+    reference_connection_name = rule.params.get("reference_connection")
+    reference_config: ConnectionConfig | None = None
+    reference_dialect = dialect
+    if reference_connection_name is not None:
+        if not isinstance(reference_connection_name, str) or not reference_connection_name:
+            raise RuleEvaluationError(
+                f"{expression} params.reference_connection must be a non-empty "
+                "connection name, naming a DQPipelineConfig.reference_connections entry."
+            )
+        reference_config = reference_connections.get(reference_connection_name)
+        if reference_config is None:
+            known = sorted(reference_connections)
+            raise RuleEvaluationError(
+                f"{expression} params.reference_connection {reference_connection_name!r} "
+                f"is not a configured reference connection. Known: {known}."
+            )
+        reference_dialect = get_dialect_for(reference_config)
+
+    column, aggregate, measure, measure_label = _reconciliation_measure(
+        rule, table, dialect, expression
+    )
+    tolerance = _reconciliation_tolerance(rule, "tolerance")
+    tolerance_percent = _reconciliation_tolerance(rule, "tolerance_percent")
+    group_columns = _checked_group_columns(rule, table)
+
+    source_body, source_binds = _side_filter(
+        rule.params.get("source_filter"),
+        table,
+        dialect,
+        expression,
+        "source_filter",
+        validate_column=True,
+    )
+    reference_body, reference_binds = _side_filter(
+        rule.params.get("reference_filter"),
+        table,
+        reference_dialect,
+        expression,
+        "reference_filter",
+        validate_column=False,
+    )
+
+    qualified_primary = dialect.qualified_identifier(table.schema_name, table.table_name)
+    source_from = qualified_primary
+    if source_body is not None:
+        source_from = (
+            f"(SELECT * FROM {qualified_primary} WHERE {source_body}) AS "
+            f"{dialect.quote_identifier('dqt_src_filtered')}"
+        )
+    reference_schema = rule.params.get("reference_schema") or table.schema_name
+    qualified_reference = reference_dialect.qualified_identifier(reference_schema, reference_name)
+    reference_from = qualified_reference
+    if reference_body is not None:
+        reference_from = (
+            f"(SELECT * FROM {qualified_reference} WHERE {reference_body}) AS "
+            f"{reference_dialect.quote_identifier('dqt_ref_filtered')}"
+        )
+
+    if expression == "ROW_COUNT_MATCH":
+        reference_measure = _COUNT_STAR_SQL
+    else:
+        # AGGREGATE_MATCH always carries exactly one column (validated by
+        # _reconciliation_measure); the cast records that invariant.
+        reference_measure = f"{aggregate}({reference_dialect.quote_identifier(cast(str, column))})"
+
+    grouped = bool(group_columns)
+    if grouped:
+        quoted_groups_src = tuple(dialect.quote_identifier(c) for c in group_columns)
+        quoted_groups_ref = tuple(reference_dialect.quote_identifier(c) for c in group_columns)
+        grouped_src = (
+            f"SELECT {', '.join(quoted_groups_src)}, {measure} AS dqt_value "
+            f"FROM {source_from} GROUP BY {', '.join(quoted_groups_src)}"
+        )
+        grouped_ref = (
+            f"SELECT {', '.join(quoted_groups_ref)}, {reference_measure} AS dqt_value "
+            f"FROM {reference_from} GROUP BY {', '.join(quoted_groups_ref)}"
+        )
+        limit = _CROSS_CONNECTION_GROUP_CAP + 1
+        source_statement = dialect.limited_select_sql(
+            f"({grouped_src}) AS {dialect.quote_identifier('dqt_grouped')}", ["*"], limit=limit
+        )
+        reference_statement = reference_dialect.limited_select_sql(
+            f"({grouped_ref}) AS {reference_dialect.quote_identifier('dqt_grouped')}",
+            ["*"],
+            limit=limit,
+        )
+    else:
+        source_statement = f"SELECT {measure} AS dqt_value FROM {source_from}"
+        reference_statement = f"SELECT {reference_measure} AS dqt_value FROM {reference_from}"
+
+    plan = _PairFetchPlan(
+        source_statement=source_statement,
+        source_binds=source_binds,
+        reference_statement=reference_statement,
+        reference_binds=reference_binds,
+        reference_config=reference_config,
+        group_columns=group_columns,
+        grouped=grouped,
+        column=column,
+        aggregate=aggregate,
+        expression=expression,
+        measure_label=measure_label,
+        reference_name=reference_name,
+        tolerance=tolerance,
+        tolerance_percent=tolerance_percent,
+    )
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column,
+        qualified_primary,
+        (),
+        (),
+        _pair_fetch_decode_guard,
+        pair_fetch=plan,
+    )
+
+
+def _fetch_side(connection: Any, statement: str, binds: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+    """Run one side's aggregate and return its rows.
+
+    Args:
+        connection: The open DBAPI connection for this side.
+        statement: The side's aggregate statement.
+        binds: Its bind values.
+
+    Returns:
+        The rows, one per group (or one row for a scalar measure).
+
+    Example:
+        rows = _fetch_side(conn, "SELECT COUNT(*) AS dqt_value FROM t", ())
+    """
+    cursor = connection.cursor()
+    try:
+        cursor.execute(statement, binds)
+        return list(cursor.fetchall())
+    finally:
+        cursor.close()
+
+
+def _run_pair_fetch(
+    run_id: str,
+    rules: Sequence[RuleConfig],
+    db_conn: Any,
+    check: _CompiledCheck,
+) -> list[DQIssue]:
+    """Run one pair-fetch reconciliation: both sides, compared in Python.
+
+    The source side runs on the run's connection; the reference side runs on
+    its own when ``reference_connection`` named one (already enforced
+    read-only at config load), else on the run's. A grouped comparison is
+    capped at :data:`_CROSS_CONNECTION_GROUP_CAP` distinct groups — a side
+    returning more is refused, never materialised. The comparison is on
+    ``Decimal``, so a financial sum cannot drift.
+
+    Args:
+        run_id: The current run.
+        rules: Every rule in the run, indexed by ``rule_index``.
+        db_conn: The run's open connection (the source side).
+        check: The pair-fetch check to run.
+
+    Returns:
+        The issues the reconciliation produced — empty when the sides agree.
+
+    Raises:
+        RuleEvaluationError: If a grouped side exceeds the group cap.
+
+    Example:
+        issues = _run_pair_fetch("run-1", rules, db_conn, check)
+    """
+    plan = cast(_PairFetchPlan, check.pair_fetch)
+    rule = rules[check.rule_index]
+
+    source_rows = _fetch_side(db_conn, plan.source_statement, plan.source_binds)
+    if plan.reference_config is None:
+        reference_rows = _fetch_side(db_conn, plan.reference_statement, plan.reference_binds)
+    else:
+        ref_conn = get_connection(plan.reference_config)
+        try:
+            reference_rows = _fetch_side(ref_conn, plan.reference_statement, plan.reference_binds)
+        finally:
+            ref_conn.close()
+
+    if not plan.grouped:
+        primary = source_rows[0][0] if source_rows else None
+        reference = reference_rows[0][0] if reference_rows else None
+        return _reconciliation_decode(
+            [primary, reference],
+            run_id,
+            rule,
+            check.table,
+            plan.column,
+            plan.aggregate,
+            plan.expression,
+            plan.measure_label,
+            plan.reference_name,
+            plan.tolerance,
+            plan.tolerance_percent,
+        )
+
+    if (
+        len(source_rows) > _CROSS_CONNECTION_GROUP_CAP
+        or len(reference_rows) > _CROSS_CONNECTION_GROUP_CAP
+    ):
+        raise RuleEvaluationError(
+            f"{plan.expression}: more than {_CROSS_CONNECTION_GROUP_CAP} distinct "
+            "groups by "
+            f"{', '.join(plan.group_columns)} — refusing to materialise the group "
+            "set (AGENTS.md performance rules)."
+        )
+
+    width = len(plan.group_columns)
+    source_map = {tuple(row[:width]): row[width] for row in source_rows}
+    reference_map = {tuple(row[:width]): row[width] for row in reference_rows}
+    all_keys = list(source_map.keys())
+    all_keys.extend(key for key in reference_map if key not in source_map)
+
+    mismatched: list[dict[str, Any]] = []
+    for key in all_keys:
+        primary_raw = source_map.get(key)
+        reference_raw = reference_map.get(key)
+        primary = _to_decimal(primary_raw)
+        reference = _to_decimal(reference_raw)
+        if primary is None and reference is None:
+            continue
+        if primary is None or reference is None:
+            within = False
+            difference_dec = Decimal(0)
+        else:
+            difference_dec = abs(primary - reference)
+            within = _within_tolerance_decimal(
+                difference_dec, reference, plan.tolerance, plan.tolerance_percent
+            )
+        if within:
+            continue
+        difference_display = (
+            None
+            if primary_raw is None or reference_raw is None
+            else abs(primary_raw - reference_raw)
+        )
+        mismatched.append(
+            {
+                "group": {
+                    col: _json_safe_evidence_value(value)
+                    for col, value in zip(plan.group_columns, key, strict=True)
+                },
+                "primary_value": _json_safe_evidence_value(primary_raw),
+                "reference_value": _json_safe_evidence_value(reference_raw),
+                "difference": _json_safe_evidence_value(difference_display),
+            }
+        )
+
+    if not mismatched:
+        return []
+    total_groups = len(all_keys)
+    evidence: dict[str, Any] = {
+        "primary_table": check.table.table_name,
+        "reference_table": plan.reference_name,
+        "group_by": list(plan.group_columns),
+        "total_groups": total_groups,
+        "mismatch_count": len(mismatched),
+        "mismatched_groups": mismatched[:MAX_GROUP_EVIDENCE],
+        "mismatched_groups_truncated": len(mismatched) > MAX_GROUP_EVIDENCE,
+        "tolerance": plan.tolerance,
+        "tolerance_percent": plan.tolerance_percent,
+    }
+    if plan.column is not None:
+        evidence["column"] = plan.column
+        evidence["aggregate"] = plan.aggregate
+    issue = _issue(
+        run_id,
+        rule,
+        check.table,
+        plan.column,
+        message=(
+            f"{plan.expression}: {len(mismatched)} of {total_groups} group(s) by "
+            f"{', '.join(plan.group_columns)} disagree beyond tolerance on "
+            f"'{check.table.table_name}' vs '{plan.reference_name}'."
+        ),
+        evidence=evidence,
+    )
+    return [issue]
 
 
 def _resolve_reference_table(
@@ -4576,6 +5133,7 @@ def _compile_check(
     dialect: Dialect,
     discovered: Sequence[DiscoveredTable],
     connection_config: ConnectionConfig | None = None,
+    reference_connections: dict[str, ConnectionConfig] | None = None,
 ) -> _CompiledCheck:
     """Compile one rule against one column into shareable aggregates.
 
@@ -4647,7 +5205,9 @@ def _compile_check(
     # dispatch — column-level or table-level — because the segmented path
     # serves every groupable expression with the same two-statement shape,
     # and the derived table plus the filter's binds are already in hand.
-    if rule.group_by:
+    # The reconciliation pair is excluded: its group_by means something else
+    # (a per-group reconciliation, parity DQT-09), dispatched just below.
+    if rule.group_by and expression not in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
         return _compile_segmented_check(
             rule,
             rule_index,
@@ -4658,6 +5218,31 @@ def _compile_check(
             filter_binds,
             connection_config,
         )
+
+    # The reconciliation pair (parity DQT-09) is dispatched here, before the
+    # table-level dispatch, because the pair-fetch path needs the run's
+    # connection and the named reference connections in hand. A grouped,
+    # cross-connection or filtered reconciliation goes through
+    # _compile_pair_fetch; the plain scalar same-connection case keeps the
+    # proven CROSS JOIN of _compile_reconciliation.
+    if expression in ("ROW_COUNT_MATCH", "AGGREGATE_MATCH"):
+        if (
+            rule.group_by
+            or "reference_connection" in rule.params
+            or "source_filter" in rule.params
+            or "reference_filter" in rule.params
+        ):
+            return _compile_pair_fetch(
+                run_id,
+                rule,
+                rule_index,
+                table,
+                dialect,
+                expression,
+                connection_config,
+                reference_connections or {},
+            )
+        return _compile_reconciliation(run_id, rule, rule_index, table, dialect, expression)
 
     # COLUMN_ORDER is table-scoped (one target per table, columns named in
     # params) but filterable: its predicate quotes columns bare and runs
@@ -5374,6 +5959,7 @@ def _compile_all_checks(
     discovered_tables: list[DiscoveredTable],
     dialect: Dialect,
     connection_config: ConnectionConfig,
+    reference_connections: dict[str, ConnectionConfig] | None = None,
 ) -> tuple[list[_CompiledCheck], dict[int, list[DQIssue]], list[int], list[int]]:
     """Compile every rule's matching targets into shareable checks.
 
@@ -5426,6 +6012,7 @@ def _compile_all_checks(
                         dialect,
                         discovered_tables,
                         connection_config,
+                        reference_connections,
                     )
                 )
             except Exception as error:  # noqa: BLE001
@@ -5442,6 +6029,7 @@ def apply_rules(
     connection_config: ConnectionConfig | None = None,
     rules: list[RuleConfig] | None = None,
     discovered_tables: list[DiscoveredTable] | None = None,
+    reference_connections: dict[str, ConnectionConfig] | None = None,
 ) -> tuple[list[DQIssue], list[RuleRunResult]]:
     """Evaluate all rules against the discovered tables and return issues and summaries.
 
@@ -5463,6 +6051,11 @@ def apply_rules(
         discovered_tables: Tables returned by
             :func:`~dqt.sql.schema_discovery.discover_schema`.  If ``None``
             or empty, returns ``([], [])``.
+        reference_connections: Named secondary connections (parity DQT-09) a
+            reconciliation's ``params.reference_connection`` may name. Each is
+            opened read-only (enforced at config load) for the reference side
+            of a cross-connection reconciliation; ``None`` or empty means no
+            rule may name one.
 
     Returns:
         A ``(issues, summaries)`` tuple where:
@@ -5487,7 +6080,7 @@ def apply_rules(
 
     dialect = get_dialect_for(connection_config)
     compiled, issues_by_rule, targets_checked, targets_error = _compile_all_checks(
-        run_id, rules, discovered_tables, dialect, connection_config
+        run_id, rules, discovered_tables, dialect, connection_config, reference_connections
     )
 
     # Checks reading the same table reference share one scan. That is the
@@ -5497,13 +6090,15 @@ def apply_rules(
     # from_clause: identical filter text with different values is identical
     # SQL with different populations, and the shared FROM carries one
     # placeholder — which can hold one value.
-    # A segmented check (group_by) is not part of a shared scan: it runs its
-    # own two bounded statements, so it is pulled out before grouping and the
-    # shared aggregate query never sees it.
+    # A segmented check (group_by, DQT-08) and a pair-fetch check (a grouped /
+    # cross-connection / filtered reconciliation, DQT-09) are not part of a
+    # shared scan: each runs its own bounded statements, so both are pulled
+    # out before grouping and the shared aggregate query never sees them.
     segmented_checks = [check for check in compiled if check.segmented is not None]
+    pair_fetch_checks = [check for check in compiled if check.pair_fetch is not None]
     groups: dict[tuple[str, tuple[Any, ...]], list[_CompiledCheck]] = {}
     for check in compiled:
-        if check.segmented is not None:
+        if check.segmented is not None or check.pair_fetch is not None:
             continue
         groups.setdefault((check.from_clause, check.filter_binds), []).append(check)
 
@@ -5519,6 +6114,19 @@ def apply_rules(
         for check in segmented_checks:
             try:
                 produced = _run_segmented_check(run_id, rules, cursor, check)
+                errored = False
+            except Exception as error:  # noqa: BLE001
+                produced = [
+                    _evaluation_error_issue(
+                        run_id, rules[check.rule_index], check.table, check.column_name, error
+                    )
+                ]
+                errored = True
+            issues_by_rule[check.rule_index].extend(produced)
+            targets_error[check.rule_index] += int(errored)
+        for check in pair_fetch_checks:
+            try:
+                produced = _run_pair_fetch(run_id, rules, db_conn, check)
                 errored = False
             except Exception as error:  # noqa: BLE001
                 produced = [

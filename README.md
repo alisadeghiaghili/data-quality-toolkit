@@ -247,7 +247,11 @@ column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`,
 *not* enforce, which is where orphans accumulate), `CONDITIONAL_NOT_NULL`
 ("when `status` is `shipped`, `shipped_at` must be set"), the reconciliation
 pair `ROW_COUNT_MATCH` / `AGGREGATE_MATCH` (this table against a reference
-table, with an explicit tolerance), and the monitoring trio `FRESHNESS` (is
+table, with an explicit tolerance — and, added 2026-12-30, per-side
+`source_filter`/`reference_filter`, `group_by` segmentation, and a
+`reference_connection` naming a second read-only database, so two stores on
+two engines can be reconciled with the comparison done in `Decimal`), and
+the monitoring trio `FRESHNESS` (is
 data still arriving?), `ROW_COUNT` (did the load land a plausible number?)
 and `SCHEMA_MATCH` (did the migration keep the shape?), plus `DATE_GAP`
 (are business days missing between the first and last date a column holds?

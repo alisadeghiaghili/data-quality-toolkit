@@ -685,6 +685,7 @@ class DQTPipeline:
             connection_config=self._connection_config,
             rules=all_rules,
             discovered_tables=discovered_tables,
+            reference_connections=self._pipeline_config.reference_connections,
         )
 
     def compute_metrics(
