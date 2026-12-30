@@ -97,11 +97,13 @@ computed with SQL, against the live database, without extracting the data.
   column reports no mean rather than a misleading zero.
 - **Diagnostics** — turn statistics into structured, evidence-carrying issues.
   All six dimensions.
-- **Rules** — declarative checks from YAML or JSON: fourteen expressions over
-  a closed set (five column-scoped, nine table-scoped — composite keys,
+- **Rules** — declarative checks from YAML or JSON: sixteen expressions over
+  a closed set (seven column-scoped, nine table-scoped — composite keys,
   undeclared foreign keys, conditional requirements, cross-table
-  reconciliation, freshness, volume ranges, schema shape, date coverage), with optional
-  two-tier thresholds, row filters, sample failing rows, and per-rule
+  reconciliation, freshness, volume ranges, schema shape, date coverage,
+  string length, whitespace hygiene), with optional
+  threshold ladders (warn before fail, plus an optional critical tier),
+  row filters, sample failing rows, and per-rule
   enable/disable.
 - **Alerts** — outbound webhook actions on a completed run, with a trigger
   ladder (`all` / `on_failure` / `on_critical_failure` / `warning`), a
@@ -231,8 +233,9 @@ without a stable row locator. The refusal names the fix: give the table a key.
 ## Rules
 
 Rules are declarative, defined in YAML or JSON, and compile to set-based SQL —
-never a row-by-row loop. **Fourteen expressions**, over a closed set: five
-column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`) and nine
+never a row-by-row loop. **Sixteen expressions**, over a closed set: seven
+column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`,
+`STRING_LENGTH`, `WHITESPACE`) and nine
 **table-scoped**, compiled once per table. The table-scoped family:
 `UNIQUE_TOGETHER` (a composite key the schema does not declare),
 `FOREIGN_KEY` (referential integrity for relationships the database does

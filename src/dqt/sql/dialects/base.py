@@ -810,6 +810,31 @@ class Dialect(Protocol):
         """
         ...
 
+    def char_length_sql(self, column_sql: str) -> str:
+        """Return the expression yielding the value's character count.
+
+        Added for parity DQT-03 (``STRING_LENGTH``): the count must mean
+        *characters*, and the engines disagree about trailing spaces.
+        SQLite's ``LENGTH`` and PostgreSQL's ``CHAR_LENGTH`` count every
+        character, while T-SQL's ``LEN`` strips trailing spaces --
+        ``LEN('abc ')`` is 3 where the honest answer is 4. A dialect whose
+        engine deviates compensates here, so the rule engine never branches
+        on the engine name and never gets a length that silently ignores
+        trailing whitespace.
+
+        Args:
+            column_sql: An already-quoted column reference (or any SQL text
+                expression).
+
+        Returns:
+            An SQL expression yielding the character count. NULL in, NULL
+            out -- the callers guard with ``IS NOT NULL`` before asking.
+
+        Example:
+            assert SqliteDialect().char_length_sql('"c"') == 'LENGTH("c")'
+        """
+        ...
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Return an expression whose distinct count is case- and space-sensitive.
 

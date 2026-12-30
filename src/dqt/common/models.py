@@ -1207,42 +1207,59 @@ class RuleFilter(BaseModel):
 
 
 class RuleThresholds(BaseModel):
-    """Two-tier verdict thresholds for a count-based rule.
+    """Verdict thresholds for a count-based rule: warn, fail, critical.
 
-    Added 2026-12-14 for competitive parity Phase 1.5a: a rule with
-    thresholds does not fire on its first violation. It compares its own
-    violation count against two bounds — reaching the fail bound produces an
-    issue at the rule's own severity, reaching only the warn bound produces
-    one at ``"warning"``, and reaching neither produces nothing. Zero
-    violations always pass whatever the bounds say, and bounds are
-    inclusive.
+    Added 2026-12-14 for competitive parity Phase 1.5a, and given its
+    third rung 2026-12-30 for parity DQT-03: a rule with thresholds does
+    not fire on its first violation. It compares its own violation count
+    against a ladder — reaching the critical bound produces an issue at
+    ``"critical"`` severity, reaching the fail bound one at the rule's own
+    severity, reaching only the warn bound one at ``"warning"``, and
+    reaching no bound produces nothing. Zero violations always pass
+    whatever the bounds say, and bounds are inclusive. The rungs ascend:
+    warn <= fail <= critical wherever the kinds agree, and the model
+    refuses an inverted ladder.
 
-    Bounds come in two kinds: ``warn_at``/``fail_at`` are counts;
-    ``warn_percent_at``/``fail_percent_at`` are percentages of the
-    population the check evaluates. The engine refuses percent bounds for
-    the table-level expressions (their aggregates do not compute a row
-    count) and refuses the whole key for expressions that produce no
-    violation count — each of those has its own knob.
+    Bounds come in two kinds: ``*_at`` are counts; ``*_percent_at`` are
+    percentages of the population the check evaluates. The engine refuses
+    percent bounds for the table-level expressions (their aggregates do not
+    compute a row count) and refuses the whole key for expressions that
+    produce no violation count — each of those has its own knob. A
+    two-tier ladder behaves exactly as it did before the third rung
+    existed.
 
     Attributes:
         warn_at: Violation count at which the warn tier is reached.
         fail_at: Violation count at which the fail tier is reached.
+        critical_at: Violation count at which the critical tier is reached.
         warn_percent_at: Percentage at which the warn tier is reached.
         fail_percent_at: Percentage at which the fail tier is reached.
+        critical_percent_at: Percentage at which the critical tier is
+            reached.
 
     Example:
-        thresholds = RuleThresholds(warn_at=1, fail_at=10)
-        assert thresholds.warn_at == 1
+        thresholds = RuleThresholds(warn_at=1, fail_at=10, critical_at=50)
+        assert thresholds.critical_at == 50
     """
 
     model_config = ConfigDict(extra="forbid")
 
     warn_at: float | None = None
     fail_at: float | None = None
+    critical_at: float | None = None
     warn_percent_at: float | None = None
     fail_percent_at: float | None = None
+    critical_percent_at: float | None = None
 
-    @field_validator("warn_at", "fail_at", "warn_percent_at", "fail_percent_at", mode="before")
+    @field_validator(
+        "warn_at",
+        "fail_at",
+        "critical_at",
+        "warn_percent_at",
+        "fail_percent_at",
+        "critical_percent_at",
+        mode="before",
+    )
     @classmethod
     def a_bound_is_a_number_not_a_boolean(cls, v: Any) -> Any:
         """Refuse booleans before pydantic could coerce them.
@@ -1293,14 +1310,17 @@ class RuleThresholds(BaseModel):
         bounds = {
             "warn_at": self.warn_at,
             "fail_at": self.fail_at,
+            "critical_at": self.critical_at,
             "warn_percent_at": self.warn_percent_at,
             "fail_percent_at": self.fail_percent_at,
+            "critical_percent_at": self.critical_percent_at,
         }
         if all(value is None for value in bounds.values()):
             raise ValueError(
                 "A thresholds block needs at least one bound: warn_at, fail_at, "
-                "warn_percent_at or fail_percent_at. An empty ladder would mean "
-                "'never fire', and that is what enabled: false is for."
+                "critical_at, warn_percent_at, fail_percent_at or "
+                "critical_percent_at. An empty ladder would mean 'never fire', "
+                "and that is what enabled: false is for."
             )
         for name, value in bounds.items():
             if value is not None and value < 0:
@@ -1321,6 +1341,24 @@ class RuleThresholds(BaseModel):
                 f"({self.warn_at}): the ladder is inverted."
             )
         if (
+            self.critical_at is not None
+            and self.fail_at is not None
+            and self.critical_at < self.fail_at
+        ):
+            raise ValueError(
+                f"The critical bound ({self.critical_at}) is below the fail "
+                f"bound ({self.fail_at}): the ladder is inverted."
+            )
+        if (
+            self.critical_at is not None
+            and self.warn_at is not None
+            and self.critical_at < self.warn_at
+        ):
+            raise ValueError(
+                f"The critical bound ({self.critical_at}) is below the warn "
+                f"bound ({self.warn_at}): the ladder is inverted."
+            )
+        if (
             self.warn_percent_at is not None
             and self.fail_percent_at is not None
             and self.fail_percent_at < self.warn_percent_at
@@ -1328,6 +1366,26 @@ class RuleThresholds(BaseModel):
             raise ValueError(
                 f"The fail percent bound ({self.fail_percent_at}) is below the "
                 f"warn percent bound ({self.warn_percent_at}): the ladder is inverted."
+            )
+        if (
+            self.critical_percent_at is not None
+            and self.fail_percent_at is not None
+            and self.critical_percent_at < self.fail_percent_at
+        ):
+            raise ValueError(
+                f"The critical percent bound ({self.critical_percent_at}) is "
+                f"below the fail percent bound ({self.fail_percent_at}): the "
+                "ladder is inverted."
+            )
+        if (
+            self.critical_percent_at is not None
+            and self.warn_percent_at is not None
+            and self.critical_percent_at < self.warn_percent_at
+        ):
+            raise ValueError(
+                f"The critical percent bound ({self.critical_percent_at}) is "
+                f"below the warn percent bound ({self.warn_percent_at}): the "
+                "ladder is inverted."
             )
         return self
 

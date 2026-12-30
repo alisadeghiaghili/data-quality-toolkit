@@ -30,8 +30,14 @@ Supported expressions
 |                  | shape; otherwise it refuses by name — never a false        |
 |                  | result.                                                    |
 +------------------+-----------------------------------------------------------+
+| ``STRING_LENGTH``| Character length within [min, max] (validity).            |
+|                  | Requires ``params.min`` and/or ``params.max``.            |
++------------------+-----------------------------------------------------------+
+| ``WHITESPACE``   | Values failing a whitespace mode (validity).              |
+|                  | Requires ``params.mode``.                                 |
++------------------+-----------------------------------------------------------+
 
-The closed set is fourteen expressions. The table above lists the
+The closed set is sixteen expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
 ``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``
 and ``DATE_GAP`` are table-level (one target per table), and
@@ -109,6 +115,11 @@ from dqt.common.models import (
 from dqt.exceptions import RuleEvaluationError
 from dqt.sql._coded_missing import checked_sentinels, coded_missing_predicate
 from dqt.sql._connect import get_connection, get_dialect_for
+from dqt.sql._string_hygiene import (
+    checked_length_bounds,
+    string_length_condition,
+    whitespace_condition,
+)
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.knowledge import reference_set_from_params, unmatched_count_fragment
 from dqt.sql.schema_discovery import DiscoveredTable
@@ -513,6 +524,60 @@ def _fragment_regex(
     return ((_COUNT_STAR_SQL, f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"), (pattern,))
 
 
+def _fragment_string_length(
+    quoted_column: str,
+    dialect: Dialect,
+    min_val: int | None,
+    max_val: int | None,
+) -> tuple[tuple[str, ...], tuple[Any, ...]]:
+    """Return the aggregates counting values outside the length bounds.
+
+    The predicate is the shared hygiene one, so the count, the sample and
+    any quarantine move name the same rows. NULL is not a violation: the
+    predicate carries its own ``IS NOT NULL`` guard.
+
+    Args:
+        quoted_column: An already-quoted column reference.
+        dialect: Dialect supplying the length expression and placeholder.
+        min_val: Inclusive lower bound, or None.
+        max_val: Inclusive upper bound, or None.
+
+    Returns:
+        The expressions and their binds.
+
+    Example:
+        expressions, binds = _fragment_string_length('"code"', dialect, 1, 10)
+    """
+    condition, condition_binds = string_length_condition(quoted_column, dialect, min_val, max_val)
+    return (
+        (_COUNT_STAR_SQL, f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"),
+        condition_binds,
+    )
+
+
+def _fragment_whitespace(
+    quoted_column: str, dialect: Dialect, mode: Any
+) -> tuple[tuple[str, ...], tuple[Any, ...]]:
+    """Return the aggregates counting values failing a whitespace mode.
+
+    Args:
+        quoted_column: An already-quoted column reference.
+        dialect: Dialect supplying the placeholder.
+        mode: One of the closed WHITESPACE modes.
+
+    Returns:
+        The expressions and their binds.
+
+    Example:
+        expressions, binds = _fragment_whitespace('"code"', dialect, "blank_only")
+    """
+    condition, condition_binds = whitespace_condition(quoted_column, dialect, mode)
+    return (
+        (_COUNT_STAR_SQL, f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"),
+        condition_binds,
+    )
+
+
 def _run_aggregate(
     cursor: Any,
     dialect: Dialect,
@@ -725,6 +790,8 @@ COUNT_BASED_EXPRESSIONS = frozenset(
         "RANGE",
         "REGEX",
         "REFERENCE",
+        "STRING_LENGTH",
+        "WHITESPACE",
         "UNIQUE_TOGETHER",
         "FOREIGN_KEY",
         "CONDITIONAL_NOT_NULL",
@@ -738,13 +805,15 @@ _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
     {"UNIQUE_TOGETHER", "FOREIGN_KEY", "CONDITIONAL_NOT_NULL"}
 )
 
-#: The expressions a row filter may narrow, in v1: the column-level
+#: The expressions a row filter may narrow: the column-level
 #: count-based ones, whose aggregates are ordinary aggregates over
 #: unqualified columns — they run inside a filtered derived table unchanged.
 #: The table-level expressions carry derived-table/CASE shapes that need
 #: per-fragment filter integration, and REFERENCE compares through qualified
 #: references a derived table does not carry; both are refused by name.
-_FILTERABLE_EXPRESSIONS = frozenset({_NOT_NULL_EXPRESSION, "UNIQUE", "RANGE", "REGEX"})
+_FILTERABLE_EXPRESSIONS = frozenset(
+    {_NOT_NULL_EXPRESSION, "UNIQUE", "RANGE", "REGEX", "STRING_LENGTH", "WHITESPACE"}
+)
 
 #: How many rows a failing check's sample carries. An arbitrary bounded
 #: page — no ordering is claimed, because the dialect's LIMIT/TOP returns
@@ -759,8 +828,10 @@ SAMPLE_ROW_LIMIT = 5
 #: groups, via a window rank so the sampled rows are exactly the count's
 #: "extra" rows), REFERENCE (the fragment's own violation condition —
 #: built next to the aggregate, so sample and count cannot drift), and
-#: REGEX (the dialect's own match predicate). The table-level expressions
-#: still cannot: their verdicts are about a table, not about rows.
+#: REGEX (the dialect's own match predicate). Parity DQT-03 added
+#: STRING_LENGTH and WHITESPACE to the portable-predicate group. The
+#: table-level expressions still cannot: their verdicts are about a table,
+#: not about rows.
 _SAMPLEABLE_EXPRESSIONS = frozenset(
     {
         _NOT_NULL_EXPRESSION,
@@ -769,6 +840,8 @@ _SAMPLEABLE_EXPRESSIONS = frozenset(
         "UNIQUE",
         "REFERENCE",
         "REGEX",
+        "STRING_LENGTH",
+        "WHITESPACE",
     }
 )
 
@@ -914,12 +987,15 @@ def _filter_predicate(
 def _threshold_tier(count: int, total_rows: int, thresholds: RuleThresholds) -> str | None:
     """Which tier a violation count reaches, or None.
 
-    ``"fail"`` when the fail bound is reached, ``"warn"`` when only the warn
-    bound is, ``None`` when neither — and always ``None`` at zero
+    ``"critical"`` when the critical bound is reached, else ``"fail"`` when
+    the fail bound is, else ``"warn"`` when only the warn bound is,
+    ``None`` when no bound is reached — and always ``None`` at zero
     violations, whatever the bounds say: a ladder cannot invent a finding
-    out of clean data. Bounds are inclusive. Percent bounds resolve against
-    *total_rows*, the population the check actually evaluates — the total
-    row count, or the non-NULL checked count for REFERENCE; a zero
+    out of clean data. Bounds are inclusive. The critical tier (parity
+    DQT-03) is checked first: the model's monotonicity guarantees a count
+    reaching it has reached every lower rung. Percent bounds resolve
+    against *total_rows*, the population the check actually evaluates — the
+    total row count, or the non-NULL checked count for REFERENCE; a zero
     population makes the count zero, which the zero rule already handles.
 
     Args:
@@ -928,7 +1004,7 @@ def _threshold_tier(count: int, total_rows: int, thresholds: RuleThresholds) -> 
         thresholds: The validated ladder.
 
     Returns:
-        ``"fail"``, ``"warn"``, or ``None``.
+        ``"critical"``, ``"fail"``, ``"warn"``, or ``None``.
 
     Example:
         assert _threshold_tier(5, 10, RuleThresholds(fail_at=3)) == "fail"
@@ -943,8 +1019,11 @@ def _threshold_tier(count: int, total_rows: int, thresholds: RuleThresholds) -> 
             return percent_bound * total_rows / 100.0
         return None
 
+    critical_bound = effective(thresholds.critical_at, thresholds.critical_percent_at)
     fail_bound = effective(thresholds.fail_at, thresholds.fail_percent_at)
     warn_bound = effective(thresholds.warn_at, thresholds.warn_percent_at)
+    if critical_bound is not None and count >= critical_bound:
+        return "critical"
     if fail_bound is not None and count >= fail_bound:
         return "fail"
     if warn_bound is not None and count >= warn_bound:
@@ -987,11 +1066,15 @@ def _apply_thresholds(
     No thresholds (the default) returns the issues untouched — every rule
     written before the ladder exists behaves exactly as before. With
     thresholds, zero violations produce nothing, reaching the fail bound
-    keeps the rule's severity, and reaching only the warn bound reports at
+    keeps the rule's severity, reaching only the warn bound reports at
     ``"warning"`` — the warn tier's severity is warning by definition,
-    whatever the rule says. Each surviving issue gains a threshold
-    annotation in its message and a ``threshold_tier`` key in its evidence,
-    so a reader of the report can tell which rung of the ladder fired.
+    whatever the rule says — and reaching the critical bound (parity
+    DQT-03) reports at ``"critical"``: the third rung is an escalation the
+    rule file decides, not a description of the rule. Each surviving issue
+    gains a threshold annotation in its message and a ``threshold_tier``
+    key in its evidence, so a reader of the report can tell which rung of
+    the ladder fired. The annotation names the critical bound only when the
+    ladder has one, so two-tier messages stay byte-identical to before.
 
     Args:
         issues: The issues the decode produced (empty when the count is
@@ -1019,11 +1102,23 @@ def _apply_thresholds(
     tier = _threshold_tier(count, total_rows, thresholds)
     if tier is None:
         return []
-    severity: IssueSeverity = "warning" if tier == "warn" else base_severity
+    severity: IssueSeverity
+    if tier == "warn":
+        severity = "warning"
+    elif tier == "critical":
+        severity = "critical"
+    else:
+        severity = base_severity
+    critical_suffix = ""
+    if thresholds.critical_at is not None or thresholds.critical_percent_at is not None:
+        critical_suffix = (
+            f", critical {_describe_bound(thresholds.critical_at, thresholds.critical_percent_at)}"
+        )
     suffix = (
         f" Thresholds: {tier} tier (count {count}; "
         f"warn {_describe_bound(thresholds.warn_at, thresholds.warn_percent_at)}, "
-        f"fail {_describe_bound(thresholds.fail_at, thresholds.fail_percent_at)})."
+        f"fail {_describe_bound(thresholds.fail_at, thresholds.fail_percent_at)}"
+        f"{critical_suffix})."
     )
     return [
         replace(
@@ -3048,6 +3143,174 @@ def _compile_range_check(
     )
 
 
+def _compile_string_length_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a STRING_LENGTH check: count values outside [min, max].
+
+    Split out of :func:`_compile_check` so each column-level expression's
+    compile lives in one place (S3776). The bounds are validated and bound
+    as parameters; the fragment, the sample and any quarantine move share
+    the one predicate, so their sets are the same rows by construction.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the condition's.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_string_length_check("run-1", rule, 0, table, "code", dialect, qc, et, ())
+    """
+    min_val, max_val = checked_length_bounds(rule.params)
+    expressions, binds = _fragment_string_length(quoted_column, dialect, min_val, max_val)
+    condition, condition_binds = string_length_condition(quoted_column, dialect, min_val, max_val)
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, condition, filter_binds + condition_binds
+    )
+
+    def decode_string_length(values: Sequence[Any]) -> list[DQIssue]:
+        total, violations = int(values[0]), int(values[1] or 0)
+        if violations == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{violations} value(s) outside length bounds "
+                f"[{min_val}, {max_val}] out of {total} total rows."
+            ),
+            evidence={
+                "length_violation_count": violations,
+                "total_rows": total,
+                "min": min_val,
+                "max": max_val,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=violations,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_string_length,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
+def _compile_whitespace_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a WHITESPACE check: count values failing the mode.
+
+    Split out of :func:`_compile_check` (S3776). The mode is validated
+    against the closed set before any query runs; the predicate, the sample
+    and any quarantine move are the same rows by construction.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the condition's.
+
+    Returns:
+        The compiled check, with its sample.
+
+    Example:
+        check = _compile_whitespace_check("run-1", rule, 0, table, "code", dialect, qc, et, ())
+    """
+    mode = rule.params.get("mode")
+    expressions, binds = _fragment_whitespace(quoted_column, dialect, mode)
+    condition, condition_binds = whitespace_condition(quoted_column, dialect, mode)
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, condition, filter_binds + condition_binds
+    )
+
+    def decode_whitespace(values: Sequence[Any]) -> list[DQIssue]:
+        total, violations = int(values[0]), int(values[1] or 0)
+        if violations == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has "
+                f"{violations} value(s) failing the '{mode}' whitespace mode "
+                f"out of {total} total rows."
+            ),
+            evidence={
+                "whitespace_violation_count": violations,
+                "total_rows": total,
+                "mode": mode,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=violations,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        expressions,
+        binds,
+        decode_whitespace,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
+    )
+
+
 def _compile_regex_check(
     run_id: str,
     rule: RuleConfig,
@@ -3402,6 +3665,32 @@ def _compile_check(
     if expression == "REFERENCE":
         return _compile_reference_check(
             run_id, rule, rule_index, table, column_name, dialect, qualified_table
+        )
+
+    if expression == "STRING_LENGTH":
+        return _compile_string_length_check(
+            run_id,
+            rule,
+            rule_index,
+            table,
+            column_name,
+            dialect,
+            quoted_column,
+            effective_table,
+            filter_binds,
+        )
+
+    if expression == "WHITESPACE":
+        return _compile_whitespace_check(
+            run_id,
+            rule,
+            rule_index,
+            table,
+            column_name,
+            dialect,
+            quoted_column,
+            effective_table,
+            filter_binds,
         )
 
     def decode_unknown(_: Sequence[Any]) -> list[DQIssue]:

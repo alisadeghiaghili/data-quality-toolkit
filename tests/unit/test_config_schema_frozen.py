@@ -114,10 +114,19 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         "filter",
     },
     "RuleScope": {"schema_pattern", "table_pattern", "column_pattern"},
-    # Added 2026-12-14 with the threshold ladder. All four bounds optional;
-    # the model refuses an empty ladder, two bounds on one tier, and an
-    # inverted same-kind ladder, so every accepted shape is a real ladder.
-    "RuleThresholds": {"warn_at", "fail_at", "warn_percent_at", "fail_percent_at"},
+    # Added 2026-12-14 with the threshold ladder; the third rung
+    # (critical_at / critical_percent_at) joined 2026-12-30 for parity
+    # DQT-03. All six bounds optional; the model refuses an empty ladder,
+    # two bounds on one tier, and an inverted same-kind ladder, so every
+    # accepted shape is a real ladder. Two-tier configs parse unchanged.
+    "RuleThresholds": {
+        "warn_at",
+        "fail_at",
+        "critical_at",
+        "warn_percent_at",
+        "fail_percent_at",
+        "critical_percent_at",
+    },
     # Added 2026-12-14 with the row filter. The operator set is closed in
     # the model (RuleFilterOp): a rule file narrows rows, it does not write
     # SQL.

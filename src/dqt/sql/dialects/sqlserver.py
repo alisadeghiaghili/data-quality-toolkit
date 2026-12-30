@@ -1135,6 +1135,28 @@ class SqlServerDialect:
         """
         return f"LOWER(TRIM({quoted_column}))"
 
+    def char_length_sql(self, column_sql: str) -> str:
+        """Return the honest character-count expression for this engine.
+
+        T-SQL's ``LEN`` strips *trailing* spaces, so ``LEN('abc ')`` is 3
+        where the value has four characters. Appending a character that can
+        never be a trailing space makes the count honest again:
+        ``LEN('abc ' + N'x')`` is 5, minus the 1 appended is 4. ``N'x'``
+        keeps the concatenation in nvarchar space, where Persian characters
+        survive the literal's implicit conversion untouched. NULL in, NULL
+        out -- ``LEN(NULL + N'x')`` is NULL.
+
+        Args:
+            column_sql: An already-quoted column reference.
+
+        Returns:
+            ``LEN(<column> + N'x') - 1``.
+
+        Example:
+            assert SqlServerDialect().char_length_sql("[c]") == "LEN([c] + N'x') - 1"
+        """
+        return f"LEN({column_sql} + N'x') - 1"
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 
