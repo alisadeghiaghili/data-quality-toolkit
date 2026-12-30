@@ -289,9 +289,31 @@ rules:
 Point a config file at it and pass that to `--config`. There are working
 examples in `examples/rules/`.
 
-Ten expressions are available. Five apply to a **column** — `NOT NULL`,
-`UNIQUE`, `RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference
-list or table).
+Sixteen expressions are available; this section walks through the ones a
+first rule file needs. Seven apply to a **column** — `NOT NULL`, `UNIQUE`,
+`RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference list or
+table), plus `STRING_LENGTH` and `WHITESPACE` (added 2026-12-30, parity
+DQT-03):
+
+```yaml
+  # Character-length bounds; NULLs are never violations, and the length
+  # counts characters on every engine (trailing spaces included).
+  - name: sku_length
+    dimension: validity
+    severity: error
+    scope: {table_pattern: products, column_pattern: sku}
+    expression: STRING_LENGTH
+    params: {min: 8, max: 13}
+
+  # Whitespace hygiene — one closed mode per rule:
+  # leading_or_trailing | blank_only | internal_double
+  - name: city_has_no_edge_spaces
+    dimension: validity
+    severity: warning
+    scope: {table_pattern: cities, column_pattern: name}
+    expression: WHITESPACE
+    params: {mode: leading_or_trailing}
+```
 
 Three apply to a **table**, and answer questions no column rule can:
 
@@ -483,7 +505,7 @@ not a silent truncation. SQLite has no true date type, so its gate is the
 FRESHNESS one (orderable types) and ISO text is parsed; a timestamp-shaped
 literal's day is its calendar day as stored, never timezone-shifted.
 
-### Two-tier thresholds: warn before you fail
+### Threshold tiers: warn, fail — and when it matters, critical
 
 A rule fires on its first violation by default. On a ten-million-row table,
 three NULLs and thirty thousand are both "violations" — but they are not
@@ -499,24 +521,30 @@ the same emergency. `thresholds` tiers a count-based rule's verdict:
     thresholds:
       warn_at: 1               # 1+ NULL  -> issue at "warning"
       fail_at: 100             # 100+     -> issue at "error" (severity)
+      critical_at: 5000        # 5000+    -> issue at "critical" (optional)
 ```
 
 The semantics, exactly: **zero violations always pass**; bounds are
 **inclusive**; reaching the fail bound reports at the rule's `severity`;
-reaching only the warn bound reports at `"warning"`; reaching neither
-reports nothing. Percent bounds (`warn_percent_at` / `fail_percent_at`)
-are of the population the check evaluates — total rows, or the non-NULL
-checked count for `REFERENCE`. A `--fail-on error` CI gate ignores the
-warn tier and fails only on the fail tier: that split is the whole point.
+reaching the critical bound (optional, since parity DQT-03) reports at
+`"critical"`; reaching only the warn bound reports at `"warning"`;
+reaching no bound reports nothing. The rungs ascend — warn ≤ fail ≤
+critical wherever the kinds agree — and an inverted ladder is a config
+error. Percent bounds (`*_percent_at`) are of the population the check
+evaluates — total rows, or the non-NULL checked count for `REFERENCE`. A
+`--fail-on error` CI gate ignores the warn tier and fails only on the fail
+tier: that split is the whole point.
 
-The ladder applies to the eight count-based expressions (`NOT NULL`,
-`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `UNIQUE_TOGETHER`,
-`FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`) — with count bounds only for the
-three table-level ones, whose aggregates compute no row count. The rest
-have their own knob (`FRESHNESS`: `max_age`; `ROW_COUNT`: `min`/`max`;
-reconciliation: `tolerance`), and a `thresholds` block on them is refused
-by name rather than ignored. A malformed ladder — empty, two bounds on one
-tier, inverted — is a config error (exit 3), not a runtime surprise.
+The ladder applies to the eleven count-based expressions (`NOT NULL`,
+`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`, `WHITESPACE`,
+`UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `DATE_GAP`) —
+percent bounds are refused for the three table-level expressions whose
+aggregates compute no row count (`DATE_GAP` excepted: its denominator is
+the business days in the span). The rest have their own knob
+(`FRESHNESS`: `max_age`; `ROW_COUNT`: `min`/`max`; reconciliation:
+`tolerance`), and a `thresholds` block on them is refused by name rather
+than ignored. A malformed ladder — empty, two bounds on one tier, inverted
+— is a config error (exit 3), not a runtime surprise.
 
 To switch a rule off entirely during a migration, set `enabled: false`.
 The rule is skipped before any scan, and the run summary still names it
@@ -551,10 +579,11 @@ every count zero, and zero violations pass. Percent thresholds are of the
 **filtered** population — "warn at 1%" for a rule that only sees active
 rows means 1% of active rows.
 
-v1 covers the four column-level count-based expressions (`NOT NULL`,
-`UNIQUE`, `RANGE`, `REGEX`). The table-level expressions and `REFERENCE`
-are refused by name — their shapes need per-fragment filter integration —
-rather than silently ignoring the key.
+The filterable set is the six column-level count-based expressions
+(`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `STRING_LENGTH`, `WHITESPACE`).
+The table-level expressions and `REFERENCE` are refused by name — their
+shapes need per-fragment filter integration — rather than silently
+ignoring the key.
 
 ### Show me the rows that failed
 
@@ -585,10 +614,11 @@ promised. **Matching**: the sample predicate mirrors the aggregate's — a
 filtered rule samples from its subset, and RANGE's samples exclude NULLs
 because its count does.
 
-Six expressions are covered: the three whose violating rows are a single
-portable WHERE clause (`NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL`), and
-the three that needed an extraction shape of their own (`UNIQUE`,
-`REFERENCE`, `REGEX`, added 2026-12-14, parity 1.6c). UNIQUE's sample is a
+Eight expressions are covered: the five whose violating rows are a single
+portable WHERE clause (`NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL`,
+`STRING_LENGTH`, `WHITESPACE`), and the three that needed an extraction
+shape of their own (`UNIQUE`, `REFERENCE`, `REGEX`, added 2026-12-14,
+parity 1.6c). UNIQUE's sample is a
 window over the duplicate groups keeping rank > 1 — exactly the count's
 "extra" rows, one arbitrary member of each group staying behind.
 REFERENCE samples through the violation condition the fragment was built
@@ -1001,9 +1031,12 @@ Three things to know:
   `revert()` puts every row back — NULLs included — and empties the
   destination. The log is the source of truth, so a revert works even if the
   destination was altered since.
-- **Six expressions are covered**: `NOT NULL`, `RANGE` and
+- **Eight expressions are covered**: `NOT NULL`, `RANGE` and
   `CONDITIONAL_NOT_NULL` (1.7a — violating rows are a single portable
-  WHERE clause), plus `UNIQUE`, `REFERENCE` and `REGEX` (1.7b, same day).
+  WHERE clause), plus `UNIQUE`, `REFERENCE` and `REGEX` (1.7b, same day),
+  plus `STRING_LENGTH` and `WHITESPACE` (parity DQT-03 — through the rule
+  engine's own hygiene predicates, so the moved set is the counted set by
+  construction, as with `REFERENCE`).
   UNIQUE moves **every member of a duplicate group** — keeping "the first"
   would be an arbitrary, non-reproducible choice about which row survives
   a destructive operation. REFERENCE moves through the rule fragment's own

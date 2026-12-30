@@ -762,6 +762,24 @@ class PostgresqlDialect:
         """
         return f"LOWER(TRIM({quoted_column}))"
 
+    def char_length_sql(self, column_sql: str) -> str:
+        """Return the honest character-count expression for this engine.
+
+        PostgreSQL's ``CHAR_LENGTH`` counts characters, not bytes
+        (``octet_length`` is the byte count), trailing spaces included --
+        nothing to compensate for.
+
+        Args:
+            column_sql: An already-quoted column reference.
+
+        Returns:
+            ``CHAR_LENGTH(<column>)``.
+
+        Example:
+            assert PostgresqlDialect().char_length_sql('"c"') == 'CHAR_LENGTH("c")'
+        """
+        return f"CHAR_LENGTH({column_sql})"
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

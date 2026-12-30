@@ -125,6 +125,11 @@ from dqt.common.models import (
 from dqt.exceptions import CleansingError, ReadOnlyViolationError
 from dqt.sql._coded_missing import checked_sentinels, coded_missing_predicate
 from dqt.sql._connect import get_connection, get_dialect_for
+from dqt.sql._string_hygiene import (
+    checked_length_bounds,
+    string_length_condition,
+    whitespace_condition,
+)
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.knowledge import reference_set_from_params, unmatched_count_fragment
 from dqt.sql.row_identity import RowIdentity, resolve_row_identity
@@ -732,8 +737,10 @@ QUARANTINE_PLAN_COLUMN = "dqt_plan_id"
 #: is a duplicate-group membership test (every member of a group moves),
 #: REFERENCE's is the rule fragment's own violation condition (moved set =
 #: counted set, by construction), REGEX's is the dialect's match predicate.
-#: The table-level expressions stay out: their verdicts are about a table,
-#: not rows.
+#: Parity DQT-03's STRING_LENGTH and WHITESPACE join the portable group,
+#: built by the rule engine's own hygiene predicates — the moved set is
+#: the counted set by construction, same as REFERENCE. The table-level
+#: expressions stay out: their verdicts are about a table, not rows.
 _QUARANTINE_EXPRESSIONS = (
     "NOT NULL",
     "RANGE",
@@ -741,6 +748,8 @@ _QUARANTINE_EXPRESSIONS = (
     "UNIQUE",
     "REFERENCE",
     "REGEX",
+    "STRING_LENGTH",
+    "WHITESPACE",
 )
 
 
@@ -919,6 +928,65 @@ def _quarantine_range_predicate(
     )
 
 
+def _quarantine_string_length(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a STRING_LENGTH quarantine: outside [min, max], NULL excluded.
+
+    Built by the rule engine's own shared predicate, so the moved set is
+    the counted set *by construction* -- the REFERENCE lesson, applied to
+    a rule whose predicate is simple enough to share outright.
+
+    Args:
+        rule: The rule sub-config (``min``/``max``).
+        dialect: Dialect supplying quoting, the length expression and the
+            placeholder.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the outside-bounds predicate, the bound values.
+
+    Raises:
+        ValueError: If the bounds do not describe a runnable check.
+
+    Example:
+        suffix, where, binds = _quarantine_string_length(rule, dialect, cols, "orders")
+    """
+    quoted = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    min_val, max_val = checked_length_bounds(rule)
+    predicate, binds = string_length_condition(quoted, dialect, min_val, max_val)
+    return "", predicate, binds
+
+
+def _quarantine_whitespace(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a WHITESPACE quarantine: the failing mode, NULL excluded.
+
+    Built by the rule engine's own shared predicate -- the same
+    construction lesson as STRING_LENGTH.
+
+    Args:
+        rule: The rule sub-config (``mode``).
+        dialect: Dialect supplying quoting and the placeholder.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the failing-mode predicate, the bound values.
+
+    Raises:
+        ValueError: If the mode is not in the closed set.
+
+    Example:
+        suffix, where, binds = _quarantine_whitespace(rule, dialect, cols, "orders")
+    """
+    quoted = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
+    predicate, binds = whitespace_condition(quoted, dialect, rule.get("mode"))
+    return "", predicate, binds
+
+
 def _quarantine_conditional_not_null(
     rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
 ) -> tuple[str, str, tuple[Any, ...]]:
@@ -1073,8 +1141,10 @@ def _quarantine_predicate(
     """The FROM-suffix, WHERE clause and binds selecting a rule's violating rows.
 
     1.7a's three expressions violate through a single portable WHERE clause
-    and carry no FROM suffix. 1.7b's three carry an extraction shape of
-    their own:
+    and carry no FROM suffix, as do parity DQT-03's STRING_LENGTH and
+    WHITESPACE — through the rule engine's own hygiene predicates, so the
+    moved set is the counted set by construction. 1.7b's three carry an
+    extraction shape of their own:
 
     * **UNIQUE** — every member of a duplicate group moves, not just the
       count's "extra" rows: keeping "the first" member would be an
@@ -1141,6 +1211,10 @@ def _quarantine_predicate(
         return _quarantine_unique(rule, source, table_name, dialect, known_columns)
     if expression == "REFERENCE":
         return _quarantine_reference(rule, source, table_name, dialect, known_columns)
+    if expression == "STRING_LENGTH":
+        return _quarantine_string_length(rule, dialect, known_columns, table_name)
+    if expression == "WHITESPACE":
+        return _quarantine_whitespace(rule, dialect, known_columns, table_name)
     return _quarantine_regex(rule, dialect, known_columns, table_name)
 
 

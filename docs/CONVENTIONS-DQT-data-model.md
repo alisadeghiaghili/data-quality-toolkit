@@ -227,9 +227,10 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly fourteen values, normalised to upper
-case and dispatched in `sql/rules.py`: five column-level — `NOT NULL`,
-`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE` — seven table-level
+The `expression` field accepts exactly sixteen values, normalised to upper
+case and dispatched in `sql/rules.py`: seven column-level — `NOT NULL`,
+`UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH` and `WHITESPACE`
+(added 2026-12-30, parity DQT-03) — seven table-level
 (`TABLE_LEVEL_EXPRESSIONS`) — `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
 `CONDITIONAL_NOT_NULL`, the three added 2026-12-13 (parity Phase 1.3a):
 `FRESHNESS` (newest timestamp vs `max_age` + `unit`, minute/hour/day; naive
@@ -245,8 +246,10 @@ days in the span) — and two cross-table reconciliation expressions (added
 2026-12-13, parity Phase 1.2) — `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` —
 which compare a table against `params.reference_table` with an explicit
 `tolerance` / `tolerance_percent` and, for the latter, `column` and
-`aggregate` from the closed set SUM/AVG/MIN/MAX/COUNT. The same fourteen
-are documented for users in `docs/GETTING-STARTED.md`. Unknown expressions
+`aggregate` from the closed set SUM/AVG/MIN/MAX/COUNT. The column-level
+family and the reconciliation pair are walked through for users in
+`docs/GETTING-STARTED.md` §5, and every expression is enumerated in
+`docs/00-START-HERE.md` §3.1. Unknown expressions
 are rejected with an `error` issue rather than executed. **Preserve this.** It is
 the single design decision keeping rule files from being arbitrary code
 execution, and it should not be relaxed into a raw-SQL escape hatch without the

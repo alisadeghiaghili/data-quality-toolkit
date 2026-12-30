@@ -41,6 +41,25 @@ Dates are the merge dates on `main`.
   and breaks nothing. Without the key the compiled SQL is byte-identical
   to before. Parity task DQT-02; held by
   `tests/unit/sql/test_not_null_sentinels.py`.
+- **String-hygiene rules and a third threshold tier.** Two new
+  column-level expressions join the closed set (fourteen → sixteen):
+  `STRING_LENGTH` counts non-NULL values whose character length falls
+  outside `params.min`/`params.max` — the length comes from the dialect
+  (`char_length_sql`), so T-SQL's space-stripping `LEN` is compensated
+  (`LEN(col + N'x') - 1`) and trailing spaces count honestly on every
+  engine, with Persian text counted in characters, not bytes.
+  `WHITESPACE` counts values failing one closed `params.mode`:
+  `leading_or_trailing`, `blank_only` or `internal_double`. Both are
+  grouped single-pass counts with row filters, threshold ladders, bounded
+  samples and quarantine moves — the counted, sampled and moved sets are
+  the same rows by construction, through predicates shared with the
+  engine (`dqt.sql._string_hygiene`). `RuleThresholds` gains its third
+  rung (`critical_at` / `critical_percent_at`, reporting at `critical`
+  severity, monotonicity enforced wherever the kinds agree); two-tier
+  ladders are untouched and their messages byte-identical. Parity task
+  DQT-03; held by `tests/unit/sql/test_string_hygiene_rules.py`,
+  `tests/unit/sql/dialects/test_char_length_sql.py` and the extended
+  `test_threshold_rules.py`.
 
 ## [1.17.0] — 2026-12-28
 

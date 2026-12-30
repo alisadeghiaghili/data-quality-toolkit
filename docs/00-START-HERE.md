@@ -105,7 +105,7 @@ carries its reason in the skip message. (Counts re-run 2026-12-28 on
 **Re-verified 2026-12-21** against `main` at `423c487`: every gate re-run
 green (ruff, format, mypy strict, the architecture and documentation audits,
 the full suite and the acceptance suite); every test file named in §3.1
-confirmed to exist; the fourteen-expression closed set, the storage tables and
+confirmed to exist; the expression closed set, the storage tables and
 the six dimensions re-counted against the code. Four test paths in §3.1 were
 wrong or directory-ambiguous and are corrected to their real locations — three
 live under `tests/unit/common/`, and one is an integration test that was
@@ -122,9 +122,13 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — fourteen expressions over a closed set; an unknown one
+- **Rules engine** — sixteen expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
-  `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`. Table-level:
+  `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
+  (character length within `params.min`/`params.max`; NULLs are never
+  violations; the length comes from the dialect, so trailing spaces count
+  honestly on every engine) and `WHITESPACE` (closed `params.mode`:
+  `leading_or_trailing`, `blank_only`, `internal_double`). Table-level:
   `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `FRESHNESS`
   (newest timestamp vs `max_age` + `unit`; an empty table is a finding, not
   a crash), `ROW_COUNT` (absolute `min`/`max` range; neither bound is
@@ -160,7 +164,9 @@ without one.
   `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
   `test_threshold_rules.py`,
   `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
-  `test_sample_rows.py`, `test_not_null_sentinels.py`.
+  `test_sample_rows.py`, `test_not_null_sentinels.py`,
+  `test_string_hygiene_rules.py`,
+  `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.

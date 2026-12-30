@@ -2,13 +2,17 @@
 
 The semantics under test, stated once so the tests below have a contract:
 
-- A rule with ``thresholds`` evaluates its violation count against two
-  bounds. **Zero violations always pass**, whatever the bounds say. Bounds
-  are **inclusive** (count >= bound reaches the tier).
+- A rule with ``thresholds`` evaluates its violation count against a
+  ladder of up to three bounds: warn, fail, and (since parity DQT-03)
+  critical. **Zero violations always pass**, whatever the bounds say.
+  Bounds are **inclusive** (count >= bound reaches the tier).
 - Reaching the fail bound produces an issue at the rule's own severity;
   reaching only the warn bound produces one at ``"warning"`` — the warn
   tier's severity is ``warning`` by definition, whatever the rule says.
-  Reaching neither produces nothing.
+  Reaching the critical bound reports at ``"critical"`` — the third rung
+  is an escalation the rule file decides, not a description of the rule.
+  Reaching no bound produces nothing. Two-tier ladders behave exactly as
+  before the third rung existed.
 - Percent bounds are of the population the expression actually checks: the
   total row count for NOT NULL / UNIQUE / RANGE / REGEX, the non-NULL
   checked count for REFERENCE (NULLs are not checked, so they are not in
@@ -33,8 +37,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
-from dqt.common.models import ConnectionConfig, RuleConfig, RuleScope
+from dqt.common.models import ConnectionConfig, RuleConfig, RuleScope, RuleThresholds
 from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import discover_schema
 
@@ -486,3 +491,89 @@ class TestCliEndToEnd:
         rules_file = self._write_rules(tmp_path, {"warn_at": 1, "fail_at": 3})
 
         assert self._run_cli(database, rules_file) == 1
+
+
+class TestTheCriticalTier:
+    """The third rung (parity DQT-03): ``critical_at`` / ``critical_percent_at``.
+
+    Reaching the critical bound reports at ``"critical"`` severity -- above
+    the rule's own severity, because a rung the author placed above fail is
+    an escalation decision, not a description of the rule. Two-tier ladders
+    are untouched: every test above this class predates the third rung and
+    must keep passing unchanged.
+    """
+
+    def test_reaching_the_critical_bound_escalates_to_critical(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """3 NULLs of 10 rows reach a critical bound of 3."""
+        rule = _not_null_rule(thresholds={"warn_at": 1, "fail_at": 2, "critical_at": 3})
+        issues, _ = _run(make_sqlite_db, "tl_crit.db", [rule])
+
+        assert len(issues) == 1
+        assert issues[0].severity == "critical"
+        assert issues[0].evidence["threshold_tier"] == "critical"
+        assert "critical 3" in issues[0].message
+
+    def test_a_count_below_the_critical_bound_keeps_the_lower_tier(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        rule = _not_null_rule(thresholds={"warn_at": 1, "fail_at": 2, "critical_at": 8})
+        issues, _ = _run(make_sqlite_db, "tl_crit_lower.db", [rule])
+
+        assert len(issues) == 1
+        assert issues[0].severity == "error"
+        assert issues[0].evidence["threshold_tier"] == "fail"
+
+    def test_below_every_bound_produces_nothing(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        rule = _not_null_rule(thresholds={"warn_at": 4, "fail_at": 5, "critical_at": 6})
+        issues, _ = _run(make_sqlite_db, "tl_crit_none.db", [rule])
+
+        assert issues == []
+
+    def test_the_critical_percent_bound_is_inclusive(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        """3 of 10 rows is exactly 30% -- the bound is reached."""
+        rule = _not_null_rule(
+            thresholds={
+                "warn_percent_at": 10,
+                "fail_percent_at": 20,
+                "critical_percent_at": 30,
+            }
+        )
+        issues, _ = _run(make_sqlite_db, "tl_crit_pct.db", [rule])
+
+        assert len(issues) == 1
+        assert issues[0].severity == "critical"
+        assert issues[0].evidence["threshold_tier"] == "critical"
+
+
+class TestTheCriticalBoundsAreValidated:
+    """The model refuses the same shapes the two-tier bounds always
+    refused, plus the inversions the third rung makes possible."""
+
+    def test_a_critical_bound_that_is_a_boolean_is_refused(self) -> None:
+        with pytest.raises(ValidationError):
+            RuleThresholds(warn_at=1, critical_at=True)
+
+    def test_a_negative_critical_bound_is_refused(self) -> None:
+        with pytest.raises(ValidationError):
+            RuleThresholds(critical_at=-1)
+
+    def test_a_critical_bound_below_fail_is_an_inverted_ladder(self) -> None:
+        with pytest.raises(ValidationError):
+            RuleThresholds(fail_at=5, critical_at=3)
+
+    def test_a_critical_bound_below_warn_is_an_inverted_ladder(self) -> None:
+        with pytest.raises(ValidationError):
+            RuleThresholds(warn_at=6, critical_at=3)
+
+    def test_a_critical_percent_below_fail_percent_is_inverted(self) -> None:
+        with pytest.raises(ValidationError):
+            RuleThresholds(fail_percent_at=20, critical_percent_at=10)
+
+    def test_a_critical_only_ladder_is_allowed(self) -> None:
+        assert RuleThresholds(critical_at=5).critical_at == 5

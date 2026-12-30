@@ -36,6 +36,7 @@ import re
 import tomllib
 
 import dqt
+from dqt.sql.rules import COUNT_BASED_EXPRESSIONS, TABLE_LEVEL_EXPRESSIONS
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 _README = _ROOT / "README.md"
@@ -522,3 +523,38 @@ class TestTheStartHereEcosystemListNamesTheLiveSiblings:
             "docs/00-START-HERE.md's ecosystem list does not name veridist, "
             "the renamed py-distfit-pro repository DQT bridges to."
         )
+
+
+class TestTheExpressionCountIsHeld:
+    """The closed set's size, said the same way in code and docs.
+
+    The count has gone stale before: the docs claimed fourteen while the
+    tree carried sixteen (parity DQT-03 added ``STRING_LENGTH`` and
+    ``WHITESPACE``). The code side is computed from the engine's own sets,
+    so a doc that disagrees with them fails here rather than in a reader's
+    head — and adding an seventeenth expression without moving the docs
+    fails the same way.
+    """
+
+    def test_the_closed_set_holds_sixteen_expressions(self) -> None:
+        closed = COUNT_BASED_EXPRESSIONS | TABLE_LEVEL_EXPRESSIONS
+
+        assert len(closed) == 16, (
+            f"The engine's closed set holds {len(closed)} expressions; the "
+            "docs and this test say sixteen. Update both together."
+        )
+
+    def test_no_entry_document_claims_a_stale_count(self) -> None:
+        for relative in (
+            "README.md",
+            "docs/00-START-HERE.md",
+            "docs/CONVENTIONS-DQT-data-model.md",
+            "docs/dqt_ecosystem.md",
+            "docs/GETTING-STARTED.md",
+        ):
+            text = (_ROOT / relative).read_text(encoding="utf-8").lower()
+
+            assert "fourteen" not in text, (
+                f"{relative} still claims fourteen expressions; the closed set moved."
+            )
+            assert "sixteen" in text, f"{relative} does not state the current expression count."
