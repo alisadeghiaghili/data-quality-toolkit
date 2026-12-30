@@ -870,6 +870,24 @@ class SqliteDialect:
         """
         return None
 
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Return the column unchanged.
+
+        SQLite has no money-like type that needs a cast before the numeric
+        counters and spread touch it; every numeric type is used as-is.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type (unused).
+
+        Returns:
+            The column reference, unchanged.
+
+        Example:
+            assert SqliteDialect().numeric_value_sql('"x"', "integer") == '"x"'
+        """
+        return quoted_column
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

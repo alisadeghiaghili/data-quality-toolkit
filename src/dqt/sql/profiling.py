@@ -563,13 +563,17 @@ class SqlProfiler:
             expressions.append(self._dialect.mean_expression(quoted, column.data_type))
             # Parity DQT-11: the numeric counters and the dialect's stddev
             # ride this same single SELECT -- expressions, not queries, so
-            # the single-pass invariant holds. SQLite's stddev_sql is None
-            # (no genuine stddev), so no expression is appended there.
+            # the single-pass invariant holds. The column is read through
+            # numeric_value_sql, so a type needing a cast (PostgreSQL's money
+            # -- no STDDEV_SAMP and no `= 0` operator) is cast to a numeric
+            # first. SQLite's stddev_sql is None (no genuine stddev), so no
+            # expression is appended there.
+            numeric = self._dialect.numeric_value_sql(quoted, column.data_type)
             plan.zero_count = len(expressions)
-            expressions.append(f"SUM(CASE WHEN {quoted} = 0 THEN 1 ELSE 0 END)")
+            expressions.append(f"SUM(CASE WHEN {numeric} = 0 THEN 1 ELSE 0 END)")
             plan.negative_count = len(expressions)
-            expressions.append(f"SUM(CASE WHEN {quoted} < 0 THEN 1 ELSE 0 END)")
-            stddev = self._dialect.stddev_sql(quoted)
+            expressions.append(f"SUM(CASE WHEN {numeric} < 0 THEN 1 ELSE 0 END)")
+            stddev = self._dialect.stddev_sql(numeric)
             if stddev is not None:
                 plan.stddev = len(expressions)
                 expressions.append(stddev)

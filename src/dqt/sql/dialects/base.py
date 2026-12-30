@@ -860,6 +860,31 @@ class Dialect(Protocol):
         """
         ...
 
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Return an expression yielding the column's value as a number.
+
+        Most numeric types are already comparable and aggregatable as-is, so
+        the default returns the column unchanged. A dialect whose engine has
+        a numeric-flavoured type that does NOT take the ordinary numeric
+        operators or aggregates overrides this to cast it -- PostgreSQL's
+        ``money``, for one, has no ``STDDEV_SAMP`` and no ``= 0`` operator and
+        must be read ``CAST(... AS NUMERIC)`` first (parity DQT-11). The
+        caller (the profiler's numeric counters) asks this so a money column
+        is counted and spread like any other numeric, never silently skipped
+        or wrongly rejected.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type.
+
+        Returns:
+            An SQL expression yielding the column as a numeric value.
+
+        Example:
+            assert SqliteDialect().numeric_value_sql('"x"', "integer") == '"x"'
+        """
+        ...
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Return an expression whose distinct count is case- and space-sensitive.
 

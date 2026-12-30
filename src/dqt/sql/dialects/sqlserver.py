@@ -1174,6 +1174,25 @@ class SqlServerDialect:
         """
         return f"STDEV({quoted_column})"
 
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Return the column unchanged.
+
+        SQL Server's ``money`` takes the ordinary comparison operators and
+        ``STDEV`` directly (its integration profile runs a money column with
+        no cast), so no type here needs one.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type (unused).
+
+        Returns:
+            The column reference, unchanged.
+
+        Example:
+            assert SqlServerDialect().numeric_value_sql('"x"', "int") == '"x"'
+        """
+        return quoted_column
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

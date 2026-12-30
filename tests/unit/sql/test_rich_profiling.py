@@ -201,6 +201,24 @@ class TestStddevSql:
         assert SqliteDialect().stddev_sql('"x"') is None
 
 
+class TestNumericValueSql:
+    """A dialect whose numeric type needs a cast says so; the rest pass through."""
+
+    def test_postgresql_casts_money(self) -> None:
+        assert (
+            PostgresqlDialect().numeric_value_sql('"price"', "money") == 'CAST("price" AS NUMERIC)'
+        )
+
+    def test_postgresql_leaves_other_numeric_types_alone(self) -> None:
+        assert PostgresqlDialect().numeric_value_sql('"amount"', "numeric") == '"amount"'
+
+    def test_sqlite_passes_through(self) -> None:
+        assert SqliteDialect().numeric_value_sql('"x"', "integer") == '"x"'
+
+    def test_sql_server_passes_through(self) -> None:
+        assert SqlServerDialect().numeric_value_sql('"x"', "int") == '"x"'
+
+
 class TestFormatMask:
     """The character-class mask, unit-tested (parity DQT-11, contract item 2)."""
 
