@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import ast
 import pathlib
+import subprocess
+import sys
 import tomllib
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -273,6 +275,55 @@ class TestProfilingCannotMutate:
         from dqt.sql.pipeline import DQTPipeline
 
         assert not hasattr(DQTPipeline, "cleanse")
+
+
+class TestMcpServerIsStructurallyReadOnly:
+    """The MCP server exposes DQT's results but cannot change them (parity DQT-15).
+
+    "Read-only" here is a property of the import graph, not a guard that can
+    be toggled off: ``mcp_server.py`` reaches only the run store and the rule
+    suggester, and neither can reach cleansing, so an MCP client looking at
+    DQT's results through this server has no path -- by import, not by policy
+    -- to mutating the database. The first test is the cheap direct check; the
+    second is the transitive one that makes "structurally unreachable" true.
+    """
+
+    def test_mcp_server_does_not_import_a_cleansing_entry_point(self):
+        """The server module names no cleansing function, directly."""
+        source = (_SOURCE_ROOT / "mcp_server.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+
+        imported: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("cleansing"):
+                imported += [alias.name for alias in node.names]
+
+        forbidden = {"cleanse_plan", "cleanse_apply", "apply_cleansing", "revert", "cleanse"}
+        assert not (set(imported) & forbidden), (
+            f"mcp_server.py imports a cleansing entry point: {sorted(set(imported) & forbidden)}. "
+            "The MCP server is read-only by import graph; a cleansing import would "
+            "give an MCP client a path to mutate the database."
+        )
+
+    def test_importing_mcp_server_never_loads_cleansing(self):
+        """The transitive proof: a fresh interpreter imports the server, and
+        ``dqt.sql.cleansing`` is not in ``sys.modules`` afterwards.
+
+        A subprocess keeps the check honest -- the test runner's own
+        ``sys.modules`` may already hold cleansing from other tests, so this
+        asks a interpreter that has imported nothing but DQT's MCP server and
+        everything it pulls in. If any module in the server's import graph
+        ever reaches cleansing, it appears here and this fails.
+        """
+        code = "import sys; import dqt.mcp_server; print('dqt.sql.cleansing' in sys.modules)"
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "False", (
+            "importing dqt.mcp_server loaded dqt.sql.cleansing; the read-only "
+            "server must not reach a mutating module by import graph"
+        )
 
 
 class TestQuotingComesFromTheLiveDialect:

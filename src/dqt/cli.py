@@ -79,7 +79,12 @@ from dqt.i18n import Language, translate
 from dqt.semantic import validate_rules
 from dqt.sql.monitoring import RunDiff, compare_runs
 from dqt.sql.pipeline import DQTPipeline
-from dqt.sql.reports import export_run_json, generate_pdf_report, render_diff_html
+from dqt.sql.reports import (
+    export_run_json,
+    generate_html_report,
+    generate_pdf_report,
+    render_diff_html,
+)
 from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import discover_schema
 from dqt.suggest import render_rules, suggest_rules, suggest_rules_from_store
@@ -182,6 +187,26 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="COL",
         help="Monotonic column the change gate probes (required with --only-if-changed).",
+    )
+    profile.add_argument(
+        "--bridge-missingly",
+        dest="bridge_missingly",
+        action="store_true",
+        help=(
+            "Run the missingly bridge on every profiled table and fold its "
+            "missingness analysis into the report (needs the bridges extra)."
+        ),
+    )
+    profile.add_argument(
+        "--bridge-veridist",
+        dest="bridge_veridist",
+        default=None,
+        metavar="TABLE.COLUMN",
+        help=(
+            "Fit a distribution to one column with the veridist bridge and fold "
+            "the fit into the report. TABLE.COLUMN or SCHEMA.TABLE.COLUMN "
+            "(needs the bridges extra)."
+        ),
     )
     fleet = sub.add_parser(
         "fleet",
@@ -465,6 +490,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Write the bilingual HTML diff here. Default: print a text summary.",
+    )
+
+    mcp = sub.add_parser(
+        "mcp",
+        help=(
+            "Run the read-only MCP server (JSON-RPC 2.0 over stdio) over a "
+            "run store: list runs, summaries, issues, fleet health, and "
+            "suggested rules. Read-only by import graph -- it cannot cleanse."
+        ),
+    )
+    mcp.add_argument(
+        "--store",
+        default=_DEFAULT_STORE_FILENAME,
+        metavar="PATH",
+        help="RunStore path to serve (default: dqt_runs.db). Opened read-only.",
     )
 
     return parser
@@ -954,6 +994,143 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         return int(worst)
 
 
+def _bridge_missingly(connection_config: ConnectionConfig, result: PipelineResult) -> bool:
+    """Run the missingly bridge over every profiled table; report whether it attached.
+
+    A missing sibling package (pandas, missingly) or a per-table failure is
+    reported on stderr and skipped, never fatal: the profile already
+    succeeded, and a sibling analyser is someone else's code. The import check
+    stops at the first table -- if the package is absent it is absent for all
+    of them, and retrying per table only repeats the same complaint.
+
+    Args:
+        connection_config: The connection the run profiled.
+        result: The run result; missingness reports attach to it in place.
+
+    Returns:
+        True when at least one table's report attached.
+
+    Example:
+        attached = _bridge_missingly(config, result)
+    """
+    from dqt.bridges.missingly import attach_missingly_result, run_missingly, sample_table
+
+    attached = False
+    for table in sorted(result.tables.values(), key=lambda t: (t.schema_name, t.table_name)):
+        try:
+            frame = sample_table(connection_config, table.table_name, schema_name=table.schema_name)
+            report = run_missingly(
+                frame, table_name=table.table_name, schema_name=table.schema_name
+            )
+        except ImportError as exc:
+            _err.print(f"[yellow]missingly bridge skipped:[/yellow] {escape(str(exc))}")
+            break
+        except Exception as exc:  # noqa: BLE001 -- a sibling's failure is not our run's
+            _err.print(
+                f"[yellow]missingly bridge failed on {table.table_name}:[/yellow] "
+                f"{escape(str(exc))}"
+            )
+            continue
+        attach_missingly_result(result, report)
+        attached = True
+    return attached
+
+
+def _bridge_veridist(
+    spec: str, connection_config: ConnectionConfig, result: PipelineResult
+) -> bool:
+    """Fit a distribution to one column with the veridist bridge.
+
+    *spec* is ``TABLE.COLUMN`` or ``SCHEMA.TABLE.COLUMN``. An unparsable spec,
+    a missing sibling package, or a fit failure is reported on stderr and
+    skipped, never fatal -- like every bridge, the run has already succeeded.
+
+    Args:
+        spec: The ``TABLE.COLUMN`` (or ``SCHEMA.TABLE.COLUMN``) target.
+        connection_config: The connection the run profiled.
+        result: The run result; the fit attaches to it in place.
+
+    Returns:
+        True when a fit attached.
+
+    Example:
+        attached = _bridge_veridist("orders.amount", config, result)
+    """
+    from dqt.bridges.veridist import (
+        attach_veridist_result,
+        run_veridist,
+        sample_numeric_column,
+    )
+
+    parts = spec.split(".")
+    if len(parts) == 2:
+        schema_name: str | None = None
+        table_name, column_name = parts
+    elif len(parts) == 3:
+        schema_name, table_name, column_name = parts
+    else:
+        _err.print(
+            f"[red]--bridge-veridist expects TABLE.COLUMN or "
+            f"SCHEMA.TABLE.COLUMN, got {spec!r}.[/red]"
+        )
+        return False
+
+    try:
+        sample = sample_numeric_column(
+            connection_config, table_name, column_name, schema_name=schema_name
+        )
+        analysis = run_veridist(
+            sample,
+            table_name=table_name,
+            column_name=column_name,
+            schema_name=schema_name,
+        )
+    except ImportError as exc:
+        _err.print(f"[yellow]veridist bridge skipped:[/yellow] {escape(str(exc))}")
+        return False
+    except Exception as exc:  # noqa: BLE001 -- a sibling's failure is not our run's
+        _err.print(f"[yellow]veridist bridge failed on {spec}:[/yellow] {escape(str(exc))}")
+        return False
+
+    attach_veridist_result(result, analysis)
+    return True
+
+
+def _run_sibling_bridges(
+    args: argparse.Namespace,
+    connection_config: ConnectionConfig,
+    result: PipelineResult,
+    report_path: Path,
+) -> None:
+    """Run the requested sibling bridges and re-render the report when they attach.
+
+    The report is generated inside ``pipeline.run()``, before any bridge has
+    run, so when a bridge attaches its findings the report is re-rendered to
+    carry them. The JSON and PDF exports that follow in the command see the
+    attached analyses too. Bridges are additive and never fatal: a failure is
+    reported on stderr and the run's exit code is untouched.
+
+    Args:
+        args: Parsed CLI namespace (bridge_missingly, bridge_veridist, language).
+        connection_config: The connection the run profiled.
+        result: The run result; bridges attach to it in place.
+        report_path: The report file to re-render when a bridge attaches.
+
+    Returns:
+        None.
+
+    Example:
+        _run_sibling_bridges(args, config, result, report_path)
+    """
+    attached = False
+    if getattr(args, "bridge_missingly", False):
+        attached = _bridge_missingly(connection_config, result) or attached
+    if getattr(args, "bridge_veridist", None):
+        attached = _bridge_veridist(args.bridge_veridist, connection_config, result) or attached
+    if attached:
+        generate_html_report(result, report_path, language=args.language)
+
+
 def _cmd_profile(args: argparse.Namespace) -> int:
     """Execute the profile command.
 
@@ -1028,6 +1205,10 @@ def _cmd_profile(args: argparse.Namespace) -> int:
     if result is None or report_path is None:
         _err.print("[red]Pipeline did not complete.[/red]")
         return int(ExitCode.INTERNAL_ERROR)
+
+    # Opt-in sibling analyses fold into this result before the exports below
+    # (PDF, JSON) and re-render the report, which was generated inside run().
+    _run_sibling_bridges(args, connection_config, result, report_path)
 
     status_style = "green" if result.status == "success" else "red"
     status_text = f"[{status_style}]{result.status}[/{status_style}]"
@@ -1479,6 +1660,30 @@ def _cmd_diff_runs(args: argparse.Namespace) -> int:
     return int(ExitCode.SUCCESS)
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Run the read-only MCP server over stdio.
+
+    The server reads JSON-RPC 2.0 requests from stdin and writes responses to
+    stdout until end of input; it exposes DQT's stored results to an MCP
+    client and, by import graph, cannot reach cleansing -- an agent looking at
+    DQT's results through this server cannot change the database. The store is
+    opened read-only: no schema is created or migrated here.
+
+    Args:
+        args: Parsed CLI arguments (store).
+
+    Returns:
+        Exit code 0 once stdin closes.
+
+    Example:
+        code = _cmd_mcp(argparse.Namespace(store="dqt_runs.db"))
+    """
+    from dqt.mcp_server import serve
+
+    serve(str(args.store), sys.stdin, sys.stdout)
+    return int(ExitCode.SUCCESS)
+
+
 def main() -> None:
     """CLI entry point — parse args and dispatch to the appropriate command.
 
@@ -1499,6 +1704,7 @@ def main() -> None:
         "check": _cmd_check,
         "suggest-rules": _cmd_suggest_rules,
         "diff-runs": _cmd_diff_runs,
+        "mcp": _cmd_mcp,
     }
     handler = handlers.get(args.command)
     if handler is None:

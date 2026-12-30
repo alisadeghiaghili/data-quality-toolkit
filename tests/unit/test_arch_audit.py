@@ -33,6 +33,7 @@ from arch_audit import (  # noqa: E402
     check_inward,
     check_missingly,
     check_pipeline_cannot_cleanse,
+    check_veridist,
     check_viz_purity,
 )
 
@@ -115,6 +116,16 @@ class TestEachRuleCatchesItsOwnViolation:
         """The bridge is the one place that is allowed to know it exists."""
         assert list(check_missingly("bridges/missingly.py", _tree("import missingly"))) == []
 
+    def test_veridist_outside_the_bridge_is_caught(self) -> None:
+        """Parity DQT-15 extended the sibling rule to veridist."""
+        found = list(check_veridist("sql/profiling.py", _tree("import veridist")))
+
+        assert [violation.rule for violation in found] == ["veridist-bridge"]
+
+    def test_veridist_inside_the_bridge_is_allowed(self) -> None:
+        """The bridge is the one place that is allowed to know it exists."""
+        assert list(check_veridist("bridges/veridist.py", _tree("import veridist"))) == []
+
     def test_a_database_reaching_chart_module_is_caught(self) -> None:
         """A chart module that can read a database is one that will."""
         found = list(check_viz_purity("viz.py", _tree("from dqt.sql import rules")))
@@ -171,6 +182,7 @@ class TestTheRulesCoverWhatTheStandardStates:
             "inward",
             "dialect-branching",
             "missingly-bridge",
+            "veridist-bridge",
             "viz-purity",
             "no-cleansing-from-run",
         ],
@@ -193,6 +205,7 @@ class TestTheRulesCoverWhatTheStandardStates:
             "check_driver_boundary": "check_drivers",
             "check_dialect_branching": "check_dialect_branching",
             "check_missingly_bridge": "check_missingly",
+            "check_veridist_bridge": "check_veridist",
             "check_viz_purity": "check_viz_purity",
             "check_no_cleansing_from_run": "check_pipeline_cannot_cleanse",
         }

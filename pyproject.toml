@@ -91,6 +91,9 @@ bridges = [
     # is imported unless a bridge is explicitly called.
     "pandas>=2.0",
     "missingly>=1.0",
+    # dqt.bridges.veridist (parity DQT-15) fits distributions via `veridist`,
+    # likewise optional and lazily imported.
+    "veridist>=2.5",
 ]
 
 [project.scripts]

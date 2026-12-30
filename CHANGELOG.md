@@ -282,6 +282,45 @@ Dates are the merge dates on `main`.
   HTML screens are not a frozen surface). Held by
   `tests/unit/sql/test_anomaly_detection.py` (39 tests, every number
   hand-computed and re-derived in a scratch calculation) plus viz/trends tests.
+- **Ecosystem and agentic surfaces: the veridist bridge, CLI bridge flags,
+  and a read-only MCP server.** Parity task DQT-15, closing `G6`/`G9`/`G10`.
+  Three pieces. *The bridge*: a new `dqt/bridges/veridist.py` -- the only
+  module allowed to know `veridist` exists, importing it lazily so `import
+  dqt` works without it -- fits a probability distribution to a sampled
+  numeric column (`sample_numeric_column` -> `run_veridist` ->
+  `attach_veridist_result`, plus a `VeridistBridge`). An optional
+  `status_column` marks right-censoring (an *event observed* flag: truthy is
+  exact, falsy is censored at the value; a NULL value is skipped, never
+  censored). The family picks the observation class (lifetime families take
+  `ExactLifetime`/`RightCensoredLifetime`, value families
+  `ExactValue`/`RightCensoredValue`), and `veridist.fit(family,
+  observations)` is called positionally, matching veridist 2.5.0's
+  positional-only signature -- verified against its source, since the sibling
+  is not a DQT dependency. A `FitFailure` is recorded as a note, never
+  raised. *The report*: `_external_section` now branches on payload shape --
+  a veridist fit renders under "Distribution fit" (family, parameters,
+  event/censoring counts, convergence), the missingness table under "Missing
+  Data" as before -- bilingual EN/FA, escaped, degrading gracefully on a
+  malformed payload. *The CLI*: `dqt profile --bridge-missingly` and
+  `--bridge-veridist TABLE.COLUMN` fold a sibling's findings into the run and
+  re-render the report; a missing sibling, a bad spec, or a failure is
+  reported on stderr and skipped, never touching the run's exit code.
+  `tools/arch_audit.py` extends the sibling rule to veridist (an import
+  outside `bridges/` is a build failure), and the `bridges` extra gains
+  `veridist>=2.5`. *The MCP server*: `dqt/mcp_server.py`, surfaced as
+  `dqt mcp --store PATH`, is a stdlib-only Model Context Protocol server
+  speaking JSON-RPC 2.0 over stdio with five read-only tools (`list_runs`,
+  `get_run_summary`, `list_issues`, `get_fleet_health`,
+  `suggest_rules_from_store`). **Read-only is structural, not a promise**:
+  the module imports only json, the version, `RunStore` and the rule
+  suggester, none of which can reach cleansing -- proven by a direct AST
+  check and a subprocess that imports the server and asserts
+  `dqt.sql.cleansing` never enters `sys.modules`. Unknown tools, missing
+  runs, and unreadable stores come back as structured JSON-RPC errors, never
+  crashes. `dqt.mcp_server` joins the pinned public surface. Held by
+  `tests/unit/bridges/test_veridist_bridge.py`,
+  `tests/unit/test_cli_bridges.py`, `tests/unit/test_mcp_server.py`, and the
+  report-panel and arch-audit additions.
 
 ## [1.17.0] — 2026-12-28
 

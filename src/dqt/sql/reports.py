@@ -776,6 +776,91 @@ def _external_table_rows(tables: dict[str, Any]) -> str:
     return rows
 
 
+def _is_veridist_payloads(payloads: dict[str, Any]) -> bool:
+    """Report whether one analyser's payloads are veridist distribution fits.
+
+    The two bridge payloads have different shapes -- a missingness report
+    carries per-column ``columns``, a veridist result carries a ``family`` --
+    and the section renders them differently. Detected by shape rather than by
+    analyser name, so a future analyser reusing either shape renders correctly
+    without this module learning its name.
+
+    Args:
+        payloads: One analyser's payloads, keyed by qualified name.
+
+    Returns:
+        True when any payload looks like a veridist fit.
+
+    Example:
+        assert _is_veridist_payloads({"main.t.c": {"family": "lognormal"}})
+    """
+    return any(isinstance(p, dict) and "family" in p for p in payloads.values())
+
+
+def _veridist_block(analyzer: str, payloads: dict[str, Any], language: Language) -> str:
+    """Render one veridist analyser's distribution fits as an HTML block.
+
+    One row per fitted column: the family, the event and censoring counts,
+    whether the fit converged, the fitted parameters, and the sample bounds.
+    A fit that did not succeed carries its code in ``notes``, rendered as a
+    spanning row rather than dropped -- a reader is owed the failure too.
+
+    Args:
+        analyzer: The analyser name (``"veridist"``), shown as the heading.
+        payloads: Its per-column fit results, keyed by qualified column.
+        language: The report's language; headings follow it, data stays data.
+
+    Returns:
+        An HTML block, or the empty string when there is nothing to show.
+
+    Example:
+        block = _veridist_block("veridist", payloads, "en")
+    """
+    rows = ""
+    for qualified_name, payload in sorted(payloads.items()):
+        if not isinstance(payload, dict):
+            continue
+        parameters = payload.get("parameters") or {}
+        parameters_text = (
+            ", ".join(f"{k}={v:.4g}" for k, v in parameters.items()) if parameters else "n/a"
+        )
+        converged = payload.get("converged")
+        if converged is None:
+            converged_text = "n/a"
+        else:
+            converged_text = translate("verdict_pass" if converged else "verdict_fail", language)
+        rows += (
+            "<tr>"
+            f"<td>{html.escape(str(qualified_name))}</td>"
+            f"<td>{html.escape(str(payload.get('family', 'n/a')))}</td>"
+            f"<td>{html.escape(str(payload.get('event_count', 'n/a')))}</td>"
+            f"<td>{html.escape(str(payload.get('censored_count', 'n/a')))}</td>"
+            f"<td>{html.escape(converged_text)}</td>"
+            f"<td>{html.escape(parameters_text)}</td>"
+            f"<td>{html.escape(str(payload.get('sampled_rows', 'n/a')))}</td>"
+            f"<td>{html.escape(str(payload.get('null_count', 'n/a')))}</td>"
+            "</tr>"
+        )
+        for note in payload.get("notes", []):
+            rows += f'<tr><td colspan="8">{html.escape(str(note))}</td></tr>'
+    header = (
+        f"<tr><th>{translate('column', language)}</th>"
+        f"<th>{translate('distribution_family', language)}</th>"
+        f"<th>{translate('event_count', language)}</th>"
+        f"<th>{translate('censored_count', language)}</th>"
+        f"<th>{translate('converged', language)}</th>"
+        f"<th>{translate('fitted_parameters', language)}</th>"
+        f"<th>{translate('rows_sampled', language)}</th>"
+        f"<th>{translate('null_rows', language)}</th></tr>"
+    )
+    return (
+        f"<h2>{html.escape(translate('distribution_fit', language))}</h2>"
+        f"<h3>{html.escape(analyzer)}</h3>"
+        f'<p class="meta">{html.escape(translate("external_analyser_note", language))}</p>'
+        f"<table>{header}{rows}</table>"
+    )
+
+
 def _external_section(result: PipelineResult, language: Language = "en") -> str:
     """Render findings contributed by sibling analysers, or nothing.
 
@@ -805,26 +890,29 @@ def _external_section(result: PipelineResult, language: Language = "en") -> str:
         return ""
 
     blocks: list[str] = []
-    for analyzer, tables in sorted(result.external_analyses.items()):
-        rows = _external_table_rows(tables)
-        if not rows:
-            continue
-        header = (
-            f"<tr><th>{translate('table', language)}</th>"
-            f"<th>{translate('column', language)}</th>"
-            f"<th>{translate('missing_label', language)}</th>"
-            f"<th>{translate('missing_percent', language)}</th>"
-            f"<th>{translate('rows_sampled', language)}</th></tr>"
-        )
-        blocks.append(
-            f"<h3>{html.escape(analyzer)}</h3>"
-            f'<p class="meta">{html.escape(translate("external_analyser_note", language))}</p>'
-            f"<table>{header}{rows}</table>"
-        )
-
-    if not blocks:
-        return ""
-    return f"<h2>{html.escape(translate('missing_data', language))}</h2>" + "".join(blocks)
+    for analyzer, payloads in sorted(result.external_analyses.items()):
+        if _is_veridist_payloads(payloads):
+            block = _veridist_block(analyzer, payloads, language)
+        else:
+            rows = _external_table_rows(payloads)
+            if not rows:
+                continue
+            header = (
+                f"<tr><th>{translate('table', language)}</th>"
+                f"<th>{translate('column', language)}</th>"
+                f"<th>{translate('missing_label', language)}</th>"
+                f"<th>{translate('missing_percent', language)}</th>"
+                f"<th>{translate('rows_sampled', language)}</th></tr>"
+            )
+            block = (
+                f"<h2>{html.escape(translate('missing_data', language))}</h2>"
+                f"<h3>{html.escape(analyzer)}</h3>"
+                f'<p class="meta">{html.escape(translate("external_analyser_note", language))}</p>'
+                f"<table>{header}{rows}</table>"
+            )
+        if block:
+            blocks.append(block)
+    return "".join(blocks)
 
 
 def _stage_error_section(result: PipelineResult, language: Language = "en") -> str:
