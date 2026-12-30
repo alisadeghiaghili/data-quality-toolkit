@@ -28,12 +28,14 @@ gives three distinct pairs over two distinct zips: one violation.
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from dqt.cli import _cmd_suggest_rules
 from dqt.common.models import ConnectionConfig, ProfilingConfig
 from dqt.exceptions import RuleEvaluationError
 from dqt.sql._connect import get_connection, get_dialect_for
@@ -266,3 +268,26 @@ class TestDiscoveryIntegration:
         # its discoveries simply stay empty.
         assert profiles[0].unique_column_combinations == []
         assert profiles[0].functional_dependencies == []
+
+    def test_suggest_cli_flag_gates_discovery(
+        self,
+        make_sqlite_db: Callable[[str, str], Path],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        db = make_sqlite_db("integ_cli.db", ORDER_LINES)
+        base = {
+            "dsn": f"sqlite:///{db}",
+            "from_store": False,
+            "store": "unused.db",
+            "format": None,
+            "schema": None,
+            "output": None,
+        }
+
+        code = _cmd_suggest_rules(argparse.Namespace(discover_dependencies=True, **base))
+        assert code == 0
+        assert "UNIQUE_TOGETHER" in capsys.readouterr().out
+
+        code = _cmd_suggest_rules(argparse.Namespace(discover_dependencies=False, **base))
+        assert code == 0
+        assert "UNIQUE_TOGETHER" not in capsys.readouterr().out

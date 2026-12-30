@@ -414,6 +414,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Restrict suggestions to this schema (live profiling mode only).",
     )
     suggest.add_argument(
+        "--discover-dependencies",
+        action="store_true",
+        help=(
+            "Run dependency discovery while profiling and add UNIQUE_TOGETHER "
+            "candidates for discovered composite keys (live profiling mode "
+            "only; discovery scans column pairs, so it costs queries)."
+        ),
+    )
+    suggest.add_argument(
         "--output",
         default=None,
         metavar="PATH",
@@ -1283,7 +1292,8 @@ def _collect_suggestions(args: argparse.Namespace) -> list[dict[str, Any]]:
     one branch (S3776).
 
     Args:
-        args: Parsed CLI arguments (from_store, store, dsn, schema).
+        args: Parsed CLI arguments (from_store, store, dsn, schema,
+            discover_dependencies).
 
     Returns:
         The suggestion dicts, in emission order.
@@ -1309,7 +1319,9 @@ def _collect_suggestions(args: argparse.Namespace) -> list[dict[str, Any]]:
     tables = discover_schema(connection_config)
     if args.schema:
         tables = [table for table in tables if table.schema_name == args.schema]
-    return suggest_rules(connection_config, tables)
+    return suggest_rules(
+        connection_config, tables, discover_dependencies=args.discover_dependencies
+    )
 
 
 def _cmd_suggest_rules(args: argparse.Namespace) -> int:
