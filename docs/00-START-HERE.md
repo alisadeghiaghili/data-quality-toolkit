@@ -7,8 +7,9 @@ page before any other document in this set.
 **Version:** 1.17.0 (released; see `CHANGELOG.md`)
 
 DQT is one of four repositories in the Aghili data ecosystem (`missingly`,
-`py-distfit-pro`, `distfitr`, `data-quality-toolkit`). It is governed by that
-ecosystem's engineering standard, which outranks everything in this directory.
+`veridist`, `distfitr`, `data-quality-toolkit`); `veridist` is the repository
+GitHub renamed from `py-distfit-pro`. It is governed by that ecosystem's
+engineering standard, which outranks everything in this directory.
 
 ---
 
