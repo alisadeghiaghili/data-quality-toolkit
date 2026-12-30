@@ -304,11 +304,22 @@ without one.
   supported checks, and both refusal directions (unsupported ODCS check;
   unexpressible rule), are held by named tests. Held by
   `tests/unit/test_odcs_contracts.py`.
-- **Bridges** — `missingly` behind `bridges/`, optional; DQT is fully usable
-  without it. Held by `tests/unit/bridges/`.
-- **CLI** — `dqt profile`, `dqt check`, `dqt serve`, `dqt suggest-rules` and
-  `dqt diff-runs`, each executed end-to-end against a real SQLite file with
-  its exit code checked, not only through the test suite. `suggest-rules`
+- **Bridges** — `missingly` and, since parity DQT-15 (2026-12-30), `veridist`
+  behind `bridges/`, optional; DQT is fully usable without either. Each is
+  imported lazily and reached only through its bridge, and `arch_audit.py`
+  refuses an import of a sibling anywhere outside `bridges/`. The veridist
+  bridge fits a distribution to a sampled column (optional right-censoring via
+  a status column) and the report renders the fit under "Distribution fit".
+  Held by `tests/unit/bridges/`.
+- **MCP server** — `dqt mcp --store PATH` runs a stdlib-only Model Context
+  Protocol server (JSON-RPC 2.0 over stdio) with five read-only tools (list
+  runs, run summary, issues, fleet health, suggested rules). Read-only is
+  structural: the server module's import graph cannot reach cleansing, proven
+  by an AST check and a subprocess assertion in `test_architecture.py`. Held
+  by `tests/unit/test_mcp_server.py`.
+- **CLI** — `dqt profile`, `dqt check`, `dqt serve`, `dqt suggest-rules`,
+  `dqt diff-runs` and `dqt mcp`, each executed end-to-end against a real SQLite
+  file with its exit code checked, not only through the test suite. `suggest-rules`
   (added 2026-12-13, parity Phase 1.4; store mode and YAML output added
   2026-12-21, parity follow-ups) derives candidate rules from a profile —
   NOT NULL for complete columns, UNIQUE for keys, REFERENCE for string enums,
@@ -327,6 +338,9 @@ without one.
   `tests/unit/test_suggest_rules.py`, `tests/unit/test_suggest_store_format.py`,
   `tests/unit/sql/test_run_export.py` and
   `tests/unit/sql/test_run_comparison.py`.
+  Since parity DQT-15 (2026-12-30) `profile` also carries `--bridge-missingly`
+  and `--bridge-veridist TABLE.COLUMN`, folding a sibling analyser's findings
+  into the report (held by `tests/unit/test_cli_bridges.py`).
 - **Outbound alerts** — webhook actions with a trigger ladder (`all` /
   `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,
   and URL masking so a webhook token never reaches a log. Since parity

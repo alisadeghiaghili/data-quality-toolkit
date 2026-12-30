@@ -195,6 +195,7 @@ rules, the dashboard, and scheduling.
 pip install -e .                 # core
 pip install -e ".[postgres]"     # + PostgreSQL driver
 pip install -e ".[ui]"           # + FastAPI read-only API
+pip install -e ".[bridges]"      # + optional sibling analysers (missingly, veridist)
 pip install -e ".[dev]"          # + test and lint tooling
 ```
 
@@ -210,6 +211,7 @@ dqt serve   --store dqt_runs.db                     # the read-only dashboard
 dqt suggest-rules --dsn "..." --output rules.json   # candidate rules to review
 dqt suggest-rules --from-store --output rules.yaml  # same, from a run store
 dqt diff-runs --base RUN_A --target RUN_B           # what changed between two runs
+dqt mcp --store dqt_runs.db                         # the read-only MCP server (stdio)
 ```
 
 `suggest-rules` reads what a profile measured — or, with `--from-store`,
@@ -219,6 +221,18 @@ that would keep it measured. The review file is JSON or YAML (`--format`, or
 inferred from a `.yaml`/`.yml` output path); nothing is applied. With
 `--discover-dependencies` it also proposes `UNIQUE_TOGETHER` candidates for
 composite keys found by dependency discovery (live profiling mode only).
+
+`dqt profile --bridge-missingly` and `--bridge-veridist TABLE.COLUMN` fold a
+sibling analyser's findings into the same report — missingness analysis per
+table, and a distribution fit per column — without writing any Python. They
+are opt-in and need `pip install "dqt[bridges]"`; a missing sibling or a bad
+column spec is reported and skipped, never failing the run.
+
+`dqt mcp` runs a **read-only** Model Context Protocol server (JSON-RPC 2.0
+over stdio) over a run store, so an AI agent or dashboard can list runs, read
+summaries, issues, fleet health, and suggested rules. It is read-only by
+import graph: the server module cannot reach the cleansing path, so what it
+exposes is DQT's results and nothing else.
 
 `dqt diff-runs` compares two stored runs and prints a text summary, or with
 `--output` writes a bilingual HTML diff (`--language fa` renders it

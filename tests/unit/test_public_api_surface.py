@@ -135,6 +135,12 @@ SUBMODULE_API = {
     # writes the Open Data Contract Standard, a format DQT consumes and
     # produces, not a surface of a run.
     "dqt.contracts": {"export_odcs_contract", "import_odcs_contract"},
+    # Added 2026-12-30 for parity DQT-15: the read-only MCP server. Pinned
+    # because it is a real surface -- an MCP client (or a Python caller)
+    # reaches these names -- and a server module that grows tools should do
+    # so as a declared decision. Read-only by import graph: none of these
+    # names, nor the module they live in, can reach cleansing.
+    "dqt.mcp_server": {"PROTOCOL_VERSION", "TOOLS", "handle_request", "serve"},
 }
 
 

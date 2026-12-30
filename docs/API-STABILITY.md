@@ -38,6 +38,7 @@ to make and expensive to undo.
 | `dqt.alerts` | Outbound notifications. Like cleansing, reaching it is a deliberate act: `dispatch(result, actions)` is called by the CLI after a run or explicitly by a caller, and the config key that feeds it (`actions`) is frozen with the rest of the config surface. |
 | `dqt.suggest` | Candidate rule generation from a profile (added 2026-12-13, parity Phase 1.4). Not at the top level because its output is a proposal for human review, never a verdict: `suggest_rules(config, tables)` returns rule dicts at `severity: warning` that the CLI writes as a file. Nothing in it is applied. |
 | `dqt.contracts` | ODCS v3 contract conversion (added 2026-12-30, parity DQT-07). Not at the top level because it is a boundary translator: it reads and writes the Open Data Contract Standard, a format DQT consumes and produces, not a surface of a run. |
+| `dqt.mcp_server` | The read-only MCP server (added 2026-12-30, parity DQT-15). Not at the top level because it is a server entry point, not a surface of a run: `dqt mcp --store PATH` runs it, and `handle_request` / `serve` / `TOOLS` are its importable surface. Read-only by import graph -- none of its names can reach cleansing. |
 
 ## 2. What is not public
 
