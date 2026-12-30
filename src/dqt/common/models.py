@@ -947,6 +947,21 @@ class ActionConfig(BaseModel):
         timeout_seconds: Per-delivery HTTP timeout. Bounded because a
             webhook endpoint that has stopped answering must not hold a
             scheduled job hostage.
+        cooldown_seconds: Suppress a second delivery of the *same* alert
+            within this many seconds of the last successful one (parity
+            DQT-13). A scheduled job is a fresh process each run, so the
+            window is durable state in the run store's ``alert_state``, not
+            memory: identical failures every fifteen minutes stop paging
+            every fifteen minutes. ``0`` (the default) never suppresses --
+            the pre-DQT-13 behavior. Bounded at seven days: a longer window
+            is a different feature (a digest), not a cooldown. Needs a
+            store to suppress against; without one every alert delivers.
+        group_by_dimension: Split the run's issues by DQ dimension and fire
+            one alert per dimension, each with its own cooldown identity
+            (parity DQT-13). "Same alert" then means "same dimension on the
+            same connection", so a validity problem and a completeness
+            problem on one run are not each other's cooldown. Off by
+            default: one alert per action per run, as before.
 
     Example::
 
@@ -964,6 +979,8 @@ class ActionConfig(BaseModel):
     url: str = Field(min_length=1)
     on: Literal["all", "on_failure", "on_critical_failure", "warning"] = "on_failure"
     timeout_seconds: float = Field(default=10.0, gt=0.0, le=120.0)
+    cooldown_seconds: int = Field(default=0, ge=0, le=604800)
+    group_by_dimension: bool = False
 
     @model_validator(mode="after")
     def url_must_be_http(self) -> ActionConfig:
