@@ -29,6 +29,7 @@ The hierarchy::
     +-- RuleEvaluationError         -- a rule could not be compiled or run
     +-- CleansingError              -- a cleansing plan could not be applied
     +-- ReadOnlyViolationError      -- a write was attempted through a read-only connection
+    +-- StorageError                -- the run store could not be used as-is
 
 Example:
     try:
@@ -147,6 +148,33 @@ class ReadOnlyViolationError(DQTError):
     """
 
 
+class StorageError(DQTError, RuntimeError):
+    """Raised when the run store cannot be used as it stands.
+
+    The store is migrated forward when it can be (parity DQT-13): a store
+    written by an older DQT is upgraded through the ordered migration chain,
+    preserving every row. What is refused is what must not be guessed at --
+    a store written by a *newer* DQT (reading it forwards would silently
+    ignore columns this one does not know, the half-understood schema
+    ``NEW-S`` made the version stamp exist to prevent), a store from before
+    the migration baseline, and a file that is not a readable database at
+    all. Each refusal names the file, the version it found, and the fix,
+    because "the store is wrong" without those is not actionable.
+
+    Also inherits ``RuntimeError``, which the store's refusal raised before
+    this type existed.
+
+    Example:
+        from dqt.common.storage import RunStore
+        from dqt.exceptions import StorageError
+
+        try:
+            RunStore(db_path="dqt_runs.db").init_schema()
+        except StorageError as exc:
+            print(exc)  # names the file, the found version, and the fix
+    """
+
+
 __all__ = [
     "CleansingError",
     "ConfigurationError",
@@ -154,4 +182,5 @@ __all__ = [
     "DQTError",
     "ReadOnlyViolationError",
     "RuleEvaluationError",
+    "StorageError",
 ]

@@ -158,7 +158,19 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
     "RuleFilter": {"column", "op", "value"},
     # Added 2026-12-13 with the alerts layer. `type` is a discriminant for
     # delivery mechanisms; only "webhook" exists today.
-    "ActionConfig": {"type", "name", "url", "on", "timeout_seconds"},
+    # cooldown_seconds and group_by_dimension joined 2026-12-30 for parity
+    # DQT-13: alert suppression is durable store state, so both default to
+    # the pre-DQT-13 behavior (never suppress, one alert per action) and a
+    # config written before them parses unchanged.
+    "ActionConfig": {
+        "type",
+        "name",
+        "url",
+        "on",
+        "timeout_seconds",
+        "cooldown_seconds",
+        "group_by_dimension",
+    },
 }
 
 _MODELS = {

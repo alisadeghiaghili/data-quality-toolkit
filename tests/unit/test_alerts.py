@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import threading
 import urllib.error
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,7 @@ from dqt.common.models import (
     DQPipelineConfig,
     PipelineResult,
 )
+from dqt.common.storage import RunStore
 
 
 def _issue(severity: str, index: int = 0) -> DQIssue:
@@ -463,3 +464,293 @@ class TestCliWiring:
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestSuppressionAndGrouping:
+    """Cooldown suppression is durable store state (parity DQT-13).
+
+    A scheduled job is a fresh process each run, so the window lives in the
+    run store's ``alert_state``, not in memory. The contract test runs
+    ``dispatch`` twice inside a 300-second cooldown against a live localhost
+    server: the first delivers, the second is suppressed without a socket
+    touch, and a third after the clock passes the window delivers again.
+    """
+
+    @staticmethod
+    def _server(received: list[bytes]) -> ThreadingHTTPServer:
+        """Start a localhost server that records every POST body.
+
+        Args:
+            received: The list the handler appends to.
+
+        Returns:
+            The running server (caller shuts it down).
+
+        Example:
+            server = TestSuppressionAndGrouping._server(received)
+        """
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - http.server's spelling
+                length = int(self.headers.get("Content-Length", "0"))
+                received.append(self.rfile.read(length))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args: Any) -> None:  # silence the test output
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server
+
+    def _two_dimension_result(self) -> PipelineResult:
+        """A run whose issues span two dimensions, one each.
+
+        Returns:
+            A result carrying one validity and one completeness issue.
+
+        Example:
+            result = TestSuppressionAndGrouping()._two_dimension_result()
+        """
+        issues = [
+            DQIssue(
+                issue_id="iss-v",
+                run_id="run-test",
+                dimension="validity",
+                severity="error",
+                message="bad value",
+                table_name="orders",
+                column_name="amount",
+            ),
+            DQIssue(
+                issue_id="iss-c",
+                run_id="run-test",
+                dimension="completeness",
+                severity="warning",
+                message="missing value",
+                table_name="orders",
+                column_name="email",
+            ),
+        ]
+        return PipelineResult(
+            run_id="run-test",
+            connection_id="conn-test",
+            started_at=datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 12, 30, 12, 5, 0, tzinfo=UTC),
+            status="failed",
+            issues=issues,
+        )
+
+    def test_cooldown_suppresses_the_second_and_releases_at_the_window(
+        self, tmp_path: Path
+    ) -> None:
+        received: list[bytes] = []
+        server = self._server(received)
+        try:
+            port = server.server_address[1]
+            store = RunStore(db_path=tmp_path / "runs.db")
+            store.init_schema()
+            action = _action(f"http://127.0.0.1:{port}/hook", on="all", cooldown_seconds=300)
+            result = _result("failed", ("critical",))
+            start = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+            clock_now = [start]
+
+            first = dispatch(result, [action], store=store, now=lambda: clock_now[0])
+            assert first[0].delivered is True
+            assert first[0].suppressed is False
+            assert len(received) == 1
+
+            # Inside the window: suppressed, and no socket is touched.
+            clock_now[0] = start + timedelta(seconds=100)
+            second = dispatch(result, [action], store=store, now=lambda: clock_now[0])
+            assert second[0].delivered is False
+            assert second[0].suppressed is True
+            assert len(received) == 1
+
+            # At the window's edge (300s): released.
+            clock_now[0] = start + timedelta(seconds=300)
+            third = dispatch(result, [action], store=store, now=lambda: clock_now[0])
+            assert third[0].delivered is True
+            assert len(received) == 2
+
+            # The audit row holds the newest successful delivery, not the first.
+            assert store.load_alert_last_sent("test-alert|conn-test") == clock_now[0]
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_zero_cooldown_never_suppresses(self, tmp_path: Path) -> None:
+        store = RunStore(db_path=tmp_path / "runs.db")
+        store.init_schema()
+        action = _action("https://example.invalid/hook", on="all")  # cooldown 0
+        transport = _RecordingTransport()
+        result = _result("failed", ("critical",))
+
+        dispatch(result, [action], transport=transport, store=store)
+        dispatch(result, [action], transport=transport, store=store)
+
+        assert len(transport.calls) == 2
+        # No window, no bookkeeping: with cooldown 0 there is nothing to
+        # suppress, so nothing is recorded either.
+        assert store.load_alert_last_sent("test-alert|conn-test") is None
+
+    def test_without_a_store_nothing_is_suppressed(self) -> None:
+        action = _action("https://example.invalid/hook", on="all", cooldown_seconds=300)
+        transport = _RecordingTransport()
+        result = _result("failed", ("critical",))
+
+        dispatch(result, [action], transport=transport)
+        dispatch(result, [action], transport=transport)
+
+        assert len(transport.calls) == 2
+
+    def test_a_failed_delivery_is_retried_not_suppressed(self, tmp_path: Path) -> None:
+        store = RunStore(db_path=tmp_path / "runs.db")
+        store.init_schema()
+        action = _action("https://example.invalid/hook", on="all", cooldown_seconds=300)
+        result = _result("failed", ("critical",))
+
+        failing = _RecordingTransport(status=503)
+        first = dispatch(result, [action], transport=failing, store=store)
+        assert first[0].delivered is False
+        # A delivery that never arrived is not an alert to suppress: no state.
+        assert store.load_alert_last_sent("test-alert|conn-test") is None
+
+        retrying = _RecordingTransport(status=200)
+        second = dispatch(result, [action], transport=retrying, store=store)
+        assert second[0].delivered is True
+        assert len(retrying.calls) == 1
+
+    def test_group_by_dimension_fires_one_alert_per_dimension(self, tmp_path: Path) -> None:
+        received: list[bytes] = []
+        server = self._server(received)
+        try:
+            port = server.server_address[1]
+            store = RunStore(db_path=tmp_path / "runs.db")
+            store.init_schema()
+            action = _action(
+                f"http://127.0.0.1:{port}/hook",
+                on="all",
+                cooldown_seconds=300,
+                group_by_dimension=True,
+            )
+
+            outcomes = dispatch(self._two_dimension_result(), [action], store=store)
+
+            assert len(outcomes) == 2
+            assert sorted(o.dimension or "" for o in outcomes) == ["completeness", "validity"]
+            assert all(o.delivered for o in outcomes)
+            assert len(received) == 2
+            payloads = [json.loads(body) for body in received]
+            assert sorted(p["dimension"] for p in payloads) == ["completeness", "validity"]
+            # Each payload carries only its own dimension's issues.
+            for payload in payloads:
+                assert {issue["dimension"] for issue in payload["issues"]} == {payload["dimension"]}
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_grouped_cooldowns_are_independent_per_dimension(self, tmp_path: Path) -> None:
+        store = RunStore(db_path=tmp_path / "runs.db")
+        store.init_schema()
+        action = _action(
+            "https://example.invalid/hook",
+            on="all",
+            cooldown_seconds=300,
+            group_by_dimension=True,
+        )
+        transport = _RecordingTransport()
+
+        validity_only = self._two_dimension_result()
+        validity_only.issues = [validity_only.issues[0]]
+        completeness_only = self._two_dimension_result()
+        completeness_only.issues = [completeness_only.issues[1]]
+
+        first = dispatch(validity_only, [action], transport=transport, store=store)
+        assert first[0].delivered is True and first[0].dimension == "validity"
+
+        # A different dimension is a different alert: it delivers, untouched
+        # by the validity cooldown.
+        second = dispatch(completeness_only, [action], transport=transport, store=store)
+        assert second[0].delivered is True and second[0].dimension == "completeness"
+        assert len(transport.calls) == 2
+
+        # The validity alert again, still inside its window: suppressed.
+        third = dispatch(validity_only, [action], transport=transport, store=store)
+        assert third[0].suppressed is True
+        assert len(transport.calls) == 2
+
+    def test_a_grouped_action_over_an_issue_free_run_fires_whole_run(self, tmp_path: Path) -> None:
+        # A status-only trigger (failed run, no issues) has no dimensions to
+        # group by: the grouped action still fires once, for the whole run.
+        store = RunStore(db_path=tmp_path / "runs.db")
+        store.init_schema()
+        action = _action(
+            "https://example.invalid/hook",
+            on="all",
+            cooldown_seconds=300,
+            group_by_dimension=True,
+        )
+        transport = _RecordingTransport()
+        result = _result("failed")  # no issues at all
+
+        outcomes = dispatch(result, [action], transport=transport, store=store)
+
+        assert len(outcomes) == 1
+        assert outcomes[0].dimension is None
+        assert outcomes[0].delivered is True
+        assert store.load_alert_last_sent("test-alert|conn-test") is not None
+
+    def test_unreadable_suppression_state_reads_as_not_suppressed(self, tmp_path: Path) -> None:
+        # A store whose alert_state is gone (corruption, or a half-migrated
+        # file) must not withhold an alert: the read fails, the failure reads
+        # as "never sent", and the delivery proceeds. Bookkeeping never
+        # blocks notification.
+        import sqlite3
+
+        db = tmp_path / "runs.db"
+        store = RunStore(db_path=db)
+        store.init_schema()
+        with sqlite3.connect(db) as conn:
+            conn.execute("DROP TABLE alert_state")
+
+        action = _action("https://example.invalid/hook", on="all", cooldown_seconds=300)
+        transport = _RecordingTransport()
+        result = _result("failed", ("critical",))
+
+        outcomes = dispatch(result, [action], transport=transport, store=store)
+
+        assert outcomes[0].delivered is True
+        assert outcomes[0].suppressed is False
+        assert len(transport.calls) == 1
+
+    def test_action_config_bounds_the_new_keys(self) -> None:
+        default = _action("https://example.invalid/hook")
+        assert default.cooldown_seconds == 0
+        assert default.group_by_dimension is False
+
+        with pytest.raises(ValidationError):
+            _action("https://example.invalid/hook", cooldown_seconds=-1)
+        with pytest.raises(ValidationError):
+            _action("https://example.invalid/hook", cooldown_seconds=604801)
+
+    def test_the_cli_reports_a_suppressed_alert(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from dqt import cli
+
+        store = RunStore(db_path=tmp_path / "runs.db")
+        store.init_schema()
+        # A delivery inside the window, as an earlier scheduled run left it.
+        store.record_alert_sent("test-alert|conn-test", "run-earlier", datetime.now(UTC))
+        action = _action("https://example.invalid/hook", on="all", cooldown_seconds=300)
+
+        cli._dispatch_alerts([action], _result("failed", ("critical",)), str(tmp_path / "runs.db"))
+
+        err = capsys.readouterr().err
+        assert "suppressed" in err
+        assert "within cooldown" in err

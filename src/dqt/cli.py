@@ -73,7 +73,7 @@ from dqt.common.models import (
     PipelineResult,
 )
 from dqt.common.storage import RunStore
-from dqt.exceptions import ConfigurationError
+from dqt.exceptions import ConfigurationError, StorageError
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
 from dqt.i18n import Language, translate
 from dqt.semantic import validate_rules
@@ -690,7 +690,9 @@ def _print_issues_table(result: PipelineResult) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _dispatch_alerts(actions: list[ActionConfig], result: PipelineResult) -> None:
+def _dispatch_alerts(
+    actions: list[ActionConfig], result: PipelineResult, store_path: str | None = None
+) -> None:
     """Fire the configured outbound alerts for a finished run.
 
     Delivery is best-effort and reported, never fatal: the exit code is a
@@ -698,28 +700,53 @@ def _dispatch_alerts(actions: list[ActionConfig], result: PipelineResult) -> Non
     operations problem, not a finding about the data. Outcomes go to stderr
     so stdout stays reserved for the report path.
 
+    Cooldown suppression (parity DQT-13) engages when *store_path* names a
+    store: the ``alert_state`` table there carries the windows across
+    processes, and a suppressed delivery is reported as such rather than
+    passed over in silence. ``dqt check`` persists no runs, so it passes no
+    store and never suppresses -- a CI gate is a one-shot invocation with no
+    yesterday. A store this DQT cannot use (newer than it writes) disables
+    suppression with a loud note rather than failing the finished run.
+
     Args:
         actions: The configured actions; empty is a no-op.
         result: The finished run.
+        store_path: The run store for suppression state; ``None`` disables
+            suppression entirely.
 
     Returns:
         None.
 
     Example::
 
-        _dispatch_alerts(pipeline_config.actions, result)
+        _dispatch_alerts(pipeline_config.actions, result, args.store)
     """
     if not actions:
         return
-    for outcome in dispatch(result, actions):
+    store = None
+    if store_path is not None:
+        store = RunStore(store_path)
+        try:
+            store.init_schema()  # idempotent; migrates an older store forward
+        except StorageError as error:
+            _err.print(f"[red]Alert suppression unavailable:[/red] {error}")
+            _err.print("[red]Delivering every triggered alert without cooldowns.[/red]")
+            store = None
+    for outcome in dispatch(result, actions, store=store):
         if not outcome.triggered:
             continue
-        if outcome.delivered:
+        scope = f" [{outcome.dimension}]" if outcome.dimension else ""
+        if outcome.suppressed:
             _err.print(
-                f"[green]Alert '{outcome.name}': delivered (HTTP {outcome.status_code}).[/green]"
+                f"[yellow]Alert '{outcome.name}'{scope}: suppressed (within cooldown).[/yellow]"
+            )
+        elif outcome.delivered:
+            _err.print(
+                f"[green]Alert '{outcome.name}'{scope}: delivered "
+                f"(HTTP {outcome.status_code}).[/green]"
             )
         else:
-            _err.print(f"[red]Alert '{outcome.name}' FAILED: {outcome.error}[/red]")
+            _err.print(f"[red]Alert '{outcome.name}'{scope} FAILED: {outcome.error}[/red]")
 
 
 @dataclass(frozen=True)
@@ -1030,7 +1057,7 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         Path(args.json_out).write_text(export_run_json(result) + "\n", encoding="utf-8")
         _err.print(f"[bold]JSON:[/bold] {args.json_out}")
 
-    _dispatch_alerts(pipeline_config.actions, result)
+    _dispatch_alerts(pipeline_config.actions, result, args.store)
 
     # Only the report path goes to stdout for shell capture
     _out.print(str(report_path))

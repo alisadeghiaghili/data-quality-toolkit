@@ -421,14 +421,21 @@ omits a key means, so changing one is a decision, not a refactor.
 ## 4. Storage schema
 
 SQLite via `common/storage.py` (`RunStore`). The DDL below is what the code
-actually creates, at `SCHEMA_VERSION = 3`, stamped into `PRAGMA user_version`
-after every statement has run. A store file written by a different DQT version
-is refused on open in both directions rather than migrated — the store is a
-local artifact meant to be recreated. Tests:
-`tests/unit/common/test_store_rule_results.py::TestTheSchemaVersionIsAnInteger`.
+actually creates, at `SCHEMA_VERSION = 6`, stamped into `PRAGMA user_version`
+after every statement has run. Since parity DQT-13 (2026-12-30) a store file
+written by an older DQT *migrates*: `init_schema` carries a version-3-or-newer
+store forward through the ordered, purely additive chain (`_MIGRATION_DDL`),
+one transaction, every row intact; a store newer than the running DQT, one
+below the baseline, or one that is not a readable database is refused as
+`StorageError`. Tests:
+`tests/unit/common/test_store_rule_results.py::TestTheSchemaVersionIsAnInteger`,
+`tests/unit/common/test_storage_migration.py`.
 
-Six tables: `runs`, `run_metrics`, `run_issues`, `run_rule_results`,
-`cleansing_plans`, `cleansing_log`.
+The complete, current set is nine tables — `runs`, `run_metrics`,
+`run_issues`, `run_rule_results`, `cleansing_plans`, `cleansing_log`,
+`run_excluded_tables`, `run_table_probes`, `alert_state` — and the
+authoritative list is exactly what `RunStore._current_ddl()` creates. §4.1–§4.4
+document the core shapes; §4.5 documents the three the migration chain adds.
 
 ### 4.1 `runs`
 
@@ -569,7 +576,30 @@ with `DQT-05`:
   `tests/integration/test_cleansing_roundtrip.py` (apply/undo checksum),
   `tests/integration/test_cleansing_revert.py`.
 
-### 4.5 Retention
+### 4.5 Tables the migration chain adds
+
+Three tables arrived after the version-3 core, each as one purely additive
+step (the chain is git-verified additive — no column was ever altered):
+
+- **`run_excluded_tables`** (v4) — one row per `(run_id, schema_name,
+  table_name)` with the `reason` the include/exclude filters dropped it, so a
+  run records what it skipped instead of the exclusion vanishing into the
+  result. `save_run` writes `PipelineResult.excluded_tables`; the UI's run
+  explorer reads it back.
+- **`run_table_probes`** (v5) — one row per `(run_id, schema_name,
+  table_name)` with the change gate's probe value (stringified `MAX(column)`),
+  so the next run compares against what was recorded instead of re-deriving
+  "nothing changed". Unknown is not "unchanged": the first run always profiles.
+- **`alert_state`** (v6, parity DQT-13) — one row per alert identity
+  (`alert_key`: action, connection, and dimension when grouped) with
+  `last_sent_at` and `last_run_id`. The cooldown suppression's durable memory:
+  a scheduled job is a fresh process each run, so the window has to outlive
+  the process. Written only after a successful delivery (`record_alert_sent`,
+  an upsert), read by `load_alert_last_sent`; a failed delivery is never
+  recorded, so it is retried rather than suppressed by an alert that never
+  arrived. Tests: `tests/unit/test_alerts.py::TestSuppressionAndGrouping`.
+
+### 4.6 Retention
 
 There is no retention policy and no pruning code — `storage.py` contains no
 `DELETE` at all. A long-running monitoring deployment grows the store without

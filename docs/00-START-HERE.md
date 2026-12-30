@@ -221,7 +221,13 @@ without one.
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.
 - **Storage (`RunStore`)** — SQLite, with `runs`, `run_metrics`, `run_issues`,
-  `run_rule_results` and `cleansing_log`. Held by `tests/unit/common/`.
+  `run_rule_results`, `cleansing_log`, `run_excluded_tables`,
+  `run_table_probes` and `alert_state` (the exact current set is what
+  `_current_ddl()` creates). Since parity DQT-13 (2026-12-30) the store
+  migrates forward: `init_schema` carries a v3-or-newer store through the
+  ordered, purely additive chain with every row intact, and refuses only a
+  newer or unrecognisable store (`StorageError`). Held by
+  `tests/unit/common/`, including `test_storage_migration.py`.
 - **Config loading** — Pydantic v2 validation, `${VAR}` expansion, and unknown
   keys refused. Held by `tests/unit/common/test_config_loader.py`,
   `test_config_schema_frozen.py`.
@@ -317,9 +323,13 @@ without one.
   `tests/unit/sql/test_run_comparison.py`.
 - **Outbound alerts** — webhook actions with a trigger ladder (`all` /
   `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,
-  and URL masking so a webhook token never reaches a log. Stdlib-only. Held
-  by `tests/unit/test_alerts.py`, including a live localhost server
-  end-to-end and a full CLI run.
+  and URL masking so a webhook token never reaches a log. Since parity
+  DQT-13 (2026-12-30) a scheduled job's repeated identical failures are
+  suppressed inside a durable `cooldown_seconds` window (`alert_state`,
+  schema v6), optionally grouped per DQ dimension (`group_by_dimension`);
+  failed deliveries are retried, never suppressed. Stdlib-only. Held by
+  `tests/unit/test_alerts.py`, including a live localhost server
+  end-to-end, a full CLI run, and the suppression contract.
 - **CI** — ruff, format, mypy `--strict`, the documentation and architecture
   audits, unit tests behind a 95% floor, SQLite integration, and live
   PostgreSQL 16 and SQL Server 2022 containers whose jobs **fail if their suite
@@ -338,10 +348,13 @@ The honest list. Each is tracked, and none is described elsewhere as closed.
 - **Approximate distinct is dialect-dependent.** SQL Server has
   `APPROX_COUNT_DISTINCT`; SQLite and PostgreSQL return `None` and DQT falls
   back to an exact count, which is the safe direction.
-- **No alert suppression or grouping.** A scheduled job is a fresh process
-  each run, and cross-run suppression needs durable state the RunStore's
-  refuse-don't-migrate schema is not for. v1 delivers every triggered action
-  and reports failures on stderr; email and retries are likewise absent.
+- **No email or retries on alerts.** Webhook delivery is best-effort: a
+  failed delivery is reported on stderr and the run's exit code is
+  unchanged, never retried; email is absent. (Suppression and grouping were
+  listed here too until 2026-12-30, when parity DQT-13 landed them: durable
+  cooldowns and per-dimension grouping through the store's `alert_state`
+  table — which migration v6 added for exactly this. Held by
+  `tests/unit/test_alerts.py`.)
 
 ### 3.3 Confirmed *not* problems
 

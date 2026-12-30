@@ -54,10 +54,16 @@ to make and expensive to undo.
 - **The CLI's internal helpers.** `dqt profile`'s flags and
   [exit codes](../README.md#exit-codes) are a contract; the functions behind
   them are not.
-- **The storage schema.** `dqt_runs.db` is a local artifact meant to be
-  recreated, not migrated. Querying it directly is supported for reading;
-  its shape may change in a minor release, and `RunStore.init_schema` refuses
-  a store written by an older DQT rather than half-using it.
+- **The storage schema.** `dqt_runs.db` is a local artifact whose shape may
+  change in a minor release — but since parity DQT-13 (2026-12-30) it
+  migrates rather than being recreated: `RunStore.init_schema` carries a
+  version-3-or-newer store forward through the ordered, purely additive
+  chain (`_MIGRATION_DDL`, one transaction), preserving every row, and
+  refuses only a store *newer* than the running DQT writes or one below the
+  v3 baseline, with `StorageError` naming the file and the fix. Querying it
+  directly is supported for reading. The schema itself is still not a
+  promise: the chain promises history survives a schema change, not that
+  the shape is stable.
 
 ## 3. What the version number means
 

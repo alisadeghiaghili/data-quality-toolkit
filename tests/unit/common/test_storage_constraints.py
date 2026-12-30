@@ -179,20 +179,22 @@ def test_the_natural_key_still_prevents_duplicate_metrics(
 
 
 class TestStaleStoreIsDetected:
-    """A store created before `NEW-A` / `DQT-05` must fail clearly, not cryptically.
+    """A store from before the version stamp must fail clearly, not cryptically.
 
-    The DDL uses ``CREATE TABLE IF NOT EXISTS``, so an existing
-    ``dqt_runs.db`` is left exactly as it was and the new columns never
-    appear. `CONVENTIONS-DQT.md` calls the store a local artifact meant to be
-    recreated rather than migrated, which is a reasonable decision -- but only
-    if the tool says so. Without this check the first symptom is
-    ``sqlite3.OperationalError: table run_metrics has no column named
-    metric_name``, thrown from the middle of a run that already did its work,
-    which tells a DBA nothing about what to do.
+    `NEW-A` and `DQT-05` changed the schema, and a file written before them
+    has tables DQT's writes no longer fit. Parity DQT-13 made the response
+    graduated: a store from version 3 forward migrates (the contract is held
+    by ``test_storage_migration.py``); a store below the baseline -- including
+    this one, a versionless file carrying pre-NEW-A tables -- is still
+    refused, because its schema is not reconstructible from what the running
+    DQT knows. Without the refusal the first symptom is ``sqlite3.
+    OperationalError: table run_metrics has no column named metric_name``,
+    thrown from the middle of a run that already did its work, which tells a
+    DBA nothing about what to do.
     """
 
     def test_a_pre_new_a_store_is_rejected_with_an_actionable_message(self, tmp_path: Path) -> None:
-        """The error names the file and says to recreate it."""
+        """The error names the file, the version found, and the fix."""
         db = tmp_path / "old.db"
         connection = sqlite3.connect(str(db))
         try:
@@ -206,7 +208,7 @@ class TestStaleStoreIsDetected:
             connection.close()
 
         store = RunStore(db_path=db)
-        with pytest.raises(RuntimeError, match="recreate|out of date"):
+        with pytest.raises(RuntimeError, match="migration baseline"):
             store.init_schema()
 
     def test_a_fresh_store_initialises_without_complaint(self, tmp_path: Path) -> None:
