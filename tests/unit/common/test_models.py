@@ -405,6 +405,34 @@ class TestDQPipelineConfig:
         assert cfg.include_schemas is None
         assert cfg.rule_files == []
 
+    def test_reference_connections_defaults_to_empty(self) -> None:
+        cfg = DQPipelineConfig(connection_id="pg-prod")
+        assert cfg.reference_connections == {}
+
+    def test_reference_connection_must_be_read_only(self) -> None:
+        """A secondary connection opened for reconciliation is DQT opening
+        it, so it must be read-only — a writable reference connection is a
+        configuration mistake refused at load (parity DQT-09), not a
+        surprise at run time."""
+        with pytest.raises(ValidationError, match="read_only"):
+            DQPipelineConfig(
+                connection_id="pg",
+                reference_connections={
+                    "warehouse": ConnectionConfig(
+                        id="warehouse", dsn="sqlite:///w.db", read_only=False
+                    )
+                },
+            )
+
+    def test_reference_connection_defaults_to_read_only(self) -> None:
+        cfg = DQPipelineConfig(
+            connection_id="pg",
+            reference_connections={
+                "warehouse": ConnectionConfig(id="warehouse", dsn="sqlite:///w.db")
+            },
+        )
+        assert cfg.reference_connections["warehouse"].read_only is True
+
     def test_include_exclude_overlap_schemas_raises(self) -> None:
         with pytest.raises(ValidationError, match="include_schemas and exclude_schemas"):
             DQPipelineConfig(

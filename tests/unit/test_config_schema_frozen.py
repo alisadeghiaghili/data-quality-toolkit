@@ -81,6 +81,12 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         # run, which is what makes it a minor rather than a break.
         "only_if_changed",
         "change_probe_column",
+        # Added 2026-12-30 for cross-connection reconciliation (parity
+        # DQT-09). Optional and empty by default -- a config written before
+        # it parses unchanged and reconciles within one connection, which is
+        # what makes it a minor rather than a break. The model enforces that
+        # every named secondary connection is read-only.
+        "reference_connections",
     },
     "SamplingConfig": {"strategy", "limit", "seed"},
     "ProfilingConfig": {"distinct_counts", "approximate_distinct"},

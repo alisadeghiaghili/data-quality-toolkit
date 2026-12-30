@@ -1000,6 +1000,12 @@ class DQPipelineConfig(BaseModel):
             ``--only-if-changed``.
         change_probe_column: The monotonic column the gate probes (e.g.
             ``id`` or ``created_at``); recorded on every run that has one.
+        reference_connections: Named secondary connections (added
+            2026-12-30, parity DQT-09) a reconciliation's ``reference_connection``
+            param may name. DQT opens each one itself, read-only (enforced at
+            load), to read the reference side of a cross-connection
+            reconciliation; empty by default, so a config written before the
+            key reconciles within one connection as before.
 
     Example::
 
@@ -1036,6 +1042,50 @@ class DQPipelineConfig(BaseModel):
     actions: list[ActionConfig] = Field(default_factory=list)
     only_if_changed: bool = False
     change_probe_column: str | None = Field(default=None, min_length=1)
+    # Added 2026-12-30 for cross-connection reconciliation (parity DQT-09).
+    # Optional and empty by default -- a config written before it parses
+    # unchanged, which is what makes it a minor rather than a break. Each
+    # named secondary connection is opened by DQT for a reconciliation's
+    # reference side, so it must be read-only (enforced below).
+    reference_connections: dict[str, ConnectionConfig] = Field(default_factory=dict)
+
+    @field_validator("reference_connections")
+    @classmethod
+    def reference_connections_must_be_read_only(
+        cls, v: dict[str, ConnectionConfig]
+    ) -> dict[str, ConnectionConfig]:
+        """Refuse a writable secondary connection (parity DQT-09).
+
+        DQT opens every ``reference_connections`` entry itself, to read the
+        reference side of a reconciliation. A connection it opens must be
+        read-only: a writable reference is a configuration mistake refused at
+        load, not a surprise at run time. ``ConnectionConfig`` defaults to
+        ``read_only=True``, so an entry that says nothing is safe; one that
+        says ``read_only=False`` is refused by name.
+
+        Args:
+            v: The named secondary connections.
+
+        Returns:
+            The mapping unchanged.
+
+        Raises:
+            ValueError: If any entry is not read-only.
+
+        Example:
+            DQPipelineConfig(
+                connection_id="pg",
+                reference_connections={"wh": ConnectionConfig(id="wh", dsn="r.db")},
+            )
+        """
+        for name, connection in v.items():
+            if not connection.read_only:
+                raise ValueError(
+                    f"reference_connections[{name!r}] must be read_only=True: DQT "
+                    "opens a secondary connection for reconciliation, and a writable "
+                    "reference connection is a configuration mistake refused at load."
+                )
+        return v
 
     @model_validator(mode="after")
     def check_no_overlap_in_include_exclude(self) -> DQPipelineConfig:
