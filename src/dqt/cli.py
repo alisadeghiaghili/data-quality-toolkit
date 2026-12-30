@@ -467,6 +467,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Write the bilingual HTML diff here. Default: print a text summary.",
     )
 
+    mcp = sub.add_parser(
+        "mcp",
+        help=(
+            "Run the read-only MCP server (JSON-RPC 2.0 over stdio) over a "
+            "run store: list runs, summaries, issues, fleet health, and "
+            "suggested rules. Read-only by import graph -- it cannot cleanse."
+        ),
+    )
+    mcp.add_argument(
+        "--store",
+        default=_DEFAULT_STORE_FILENAME,
+        metavar="PATH",
+        help="RunStore path to serve (default: dqt_runs.db). Opened read-only.",
+    )
+
     return parser
 
 
@@ -1479,6 +1494,30 @@ def _cmd_diff_runs(args: argparse.Namespace) -> int:
     return int(ExitCode.SUCCESS)
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Run the read-only MCP server over stdio.
+
+    The server reads JSON-RPC 2.0 requests from stdin and writes responses to
+    stdout until end of input; it exposes DQT's stored results to an MCP
+    client and, by import graph, cannot reach cleansing -- an agent looking at
+    DQT's results through this server cannot change the database. The store is
+    opened read-only: no schema is created or migrated here.
+
+    Args:
+        args: Parsed CLI arguments (store).
+
+    Returns:
+        Exit code 0 once stdin closes.
+
+    Example:
+        code = _cmd_mcp(argparse.Namespace(store="dqt_runs.db"))
+    """
+    from dqt.mcp_server import serve
+
+    serve(str(args.store), sys.stdin, sys.stdout)
+    return int(ExitCode.SUCCESS)
+
+
 def main() -> None:
     """CLI entry point — parse args and dispatch to the appropriate command.
 
@@ -1499,6 +1538,7 @@ def main() -> None:
         "check": _cmd_check,
         "suggest-rules": _cmd_suggest_rules,
         "diff-runs": _cmd_diff_runs,
+        "mcp": _cmd_mcp,
     }
     handler = handlers.get(args.command)
     if handler is None:
