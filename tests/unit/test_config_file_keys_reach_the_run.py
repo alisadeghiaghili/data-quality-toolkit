@@ -83,6 +83,7 @@ class TestNoKeyIsSilentlyDropped:
             "actions": [{"name": "test-alert", "url": "https://example.com/hook"}],
             "only_if_changed": True,
             "change_probe_column": "id",
+            "reference_connections": {"ref": {"id": "ref", "dsn": "sqlite:///r.db"}},
         }
 
         missing = set(DQPipelineConfig.model_fields) - set(payload)

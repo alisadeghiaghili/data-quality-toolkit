@@ -152,6 +152,21 @@ Dates are the merge dates on `main`.
   arithmetic; it is refused by name, as are `sample_rows` (carried with
   `group_by`) and every non-count expression. Parity task DQT-08; held by
   `tests/unit/sql/test_group_by_rules.py`.
+- **Cross-connection reconciliation, and grouped/filtered matching
+  (`ROW_COUNT_MATCH` / `AGGREGATE_MATCH`).** The reconciliation pair gains
+  three things (parity DQT-09). `params.source_filter` /
+  `params.reference_filter` narrow each side through the closed `RuleFilter`
+  operator set — zero raw SQL. `group_by` segments the reconciliation per
+  group, reporting the total mismatching groups and the worst ten in
+  `evidence["mismatched_groups"]`. And `params.reference_connection` names a
+  secondary connection (`DQPipelineConfig.reference_connections`, each
+  enforced read-only at config load — DQT opens it itself), so two databases
+  on two engines can be reconciled: each side is one read-only aggregate
+  query, compared in Python on `Decimal` — never float drift on financial
+  sums — with the group cardinality capped at 10 000 distinct groups (a side
+  exceeding it is refused loudly, never materialised). The plain scalar
+  same-connection case keeps the proven CROSS JOIN. Parity task DQT-09; held
+  by `tests/unit/sql/test_cross_connection_reconciliation.py`.
 
 ## [1.17.0] — 2026-12-28
 

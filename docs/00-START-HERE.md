@@ -157,7 +157,13 @@ without one.
   `allow_extra_columns`; zero queries, the SCHEMA_MATCH shape).
   Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
-  reference table, with `tolerance` / `tolerance_percent`).
+  reference table, with `tolerance` / `tolerance_percent`; added 2026-12-30,
+  parity DQT-09: per-side `source_filter` / `reference_filter` through the
+  closed operator set, `group_by` segmentation reporting the worst ten
+  mismatching groups, and `reference_connection` — a named read-only
+  secondary connection from `DQPipelineConfig.reference_connections`, each
+  side one read-only aggregate compared in `Decimal`, the group set capped
+  at 10 000).
   Count-based rules also carry an optional two-tier `thresholds` ladder
   (`warn_at`/`fail_at` counts or percents — added 2026-12-14, parity Phase
   1.5a) and an `enabled` switch; a `--fail-on error` gate ignores the warn
@@ -189,7 +195,8 @@ without one.
   is refused with it.
   Held by `test_rules.py`,
   `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`,
-  `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
+  `test_reconciliation_rules.py`, `test_cross_connection_reconciliation.py`,
+  `test_volume_freshness_schema_rules.py`,
   `test_threshold_rules.py`,
   `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
   `test_sample_rows.py`, `test_not_null_sentinels.py`,
