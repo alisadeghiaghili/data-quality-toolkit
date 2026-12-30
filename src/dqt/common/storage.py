@@ -19,13 +19,20 @@ Security notes:
       operations (DROP, DELETE without filter) are intentionally absent.
 
 Default backend: SQLite (via the standard-library ``sqlite3`` module).
-The three managed tables are::
+The core tables are::
 
     runs(run_id, connection_id, started_at, ended_at, status)
     run_metrics(run_id, schema_name, table_name, column_name,
                 dimension, score, value, metadata)
     run_issues(issue_id, run_id, schema_name, table_name, column_name,
                dimension, severity, message, evidence, rule_name)
+
+-- with rule summaries, cleansing plans/logs, excluded tables, change-gate
+probes and the alert-suppression state beside them. The complete, current set
+is exactly what :meth:`RunStore._current_ddl` creates, and
+:data:`SCHEMA_VERSION` (with :data:`_MIGRATION_DDL`) is what carries an
+existing store up to it: forward migrations from version 3 preserve every
+row, while a newer or unrecognisable store is refused by name.
 """
 
 from __future__ import annotations
@@ -47,6 +54,7 @@ from dqt.common.models import (
     DQMetric,
     PipelineResult,
 )
+from dqt.exceptions import StorageError
 
 # ---------------------------------------------------------------------------
 # Default database path (can be overridden via RunStore constructor)
@@ -55,13 +63,16 @@ from dqt.common.models import (
 _DEFAULT_DB_PATH: Path = Path("dqt_runs.db")
 
 
-#: Schema version written to ``PRAGMA user_version`` and required on open.
+#: Schema version written to ``PRAGMA user_version``.
 #:
 #: One integer, rather than a growing chain of "does this column exist yet"
 #: probes: each of those only ever detects the specific past it was taught
 #: about. Bump it whenever the DDL below changes, or whenever what is written
-#: into a column changes shape -- the store is a local artifact meant to be
-#: recreated rather than migrated.
+#: into a column changes shape, AND add the step that carries an existing
+#: store across: since parity DQT-13 (2026-12-30) the store migrates forward
+#: through the ordered chain in :data:`_MIGRATION_DDL` instead of refusing
+#: its own past. A store below :data:`_MIGRATION_BASELINE`, or above this
+#: version, is still refused -- loudly, by name, with no rows touched.
 #:
 #: 3 (`NEW-U`): cleansing_log's before_value and after_value are JSON. They
 #: were written raw, which worked for the strings standardize produces and
@@ -74,7 +85,77 @@ _DEFAULT_DB_PATH: Path = Path("dqt_runs.db")
 #: 5: added ``run_table_probes``, so the change gate can compare a probe
 #: column against the previous run's recorded value instead of re-deriving
 #: what "nothing changed" means.
-SCHEMA_VERSION = 5
+#:
+#: 6: added ``alert_state``, so alert suppression survives the process: a
+#: scheduled job is a fresh process each run, and honest cooldowns need the
+#: last delivery to be durable (parity DQT-13).
+SCHEMA_VERSION = 6
+
+#: The oldest store version this DQT migrates forward from. A store below it
+#: is refused, not guessed at: a pre-baseline schema is not reconstructible
+#: from what this code knows, and half-migrating one is worse than refusing.
+_MIGRATION_BASELINE = 3
+
+#: Ordered forward migrations, keyed by the version they migrate FROM: the
+#: DDL that carries a store of that version to the next. Every step is
+#: purely additive -- new tables and indexes, ``CREATE ... IF NOT EXISTS``,
+#: which never touches an existing row -- so the whole chain runs in one
+#: transaction and history survives intact. The shapes mirror
+#: :meth:`RunStore._current_ddl`; they are frozen history (what each version
+#: bump actually ran), kept verbatim rather than regenerated from the live
+#: DDL, so a migration cannot drift with later comment edits.
+_MIGRATION_DDL: dict[int, tuple[str, ...]] = {
+    3: (
+        """
+        CREATE TABLE IF NOT EXISTS run_excluded_tables (
+            run_id      TEXT NOT NULL REFERENCES runs(run_id),
+            schema_name TEXT NOT NULL,
+            table_name  TEXT NOT NULL,
+            reason      TEXT NOT NULL,
+            PRIMARY KEY (run_id, schema_name, table_name)
+        );
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_run_excluded_tables_run_id
+            ON run_excluded_tables(run_id);
+        """,
+    ),
+    4: (
+        """
+        CREATE TABLE IF NOT EXISTS run_table_probes (
+            run_id      TEXT NOT NULL REFERENCES runs(run_id),
+            schema_name TEXT NOT NULL DEFAULT '',
+            table_name  TEXT NOT NULL,
+            probe_value TEXT NOT NULL,
+            PRIMARY KEY (run_id, schema_name, table_name)
+        );
+        """,
+    ),
+    5: (
+        """
+        CREATE TABLE IF NOT EXISTS alert_state (
+            alert_key    TEXT PRIMARY KEY,
+            last_sent_at TEXT NOT NULL,
+            last_run_id  TEXT NOT NULL DEFAULT ''
+        );
+        """,
+    ),
+}
+
+#: Every table this DQT manages. Used to tell a fresh store file (no tables,
+#: no version) from a pre-versioning artifact (tables, no version): the
+#: first is created, the second is refused.
+_DQT_TABLES = (
+    "runs",
+    "run_metrics",
+    "run_issues",
+    "run_rule_results",
+    "cleansing_plans",
+    "cleansing_log",
+    "run_excluded_tables",
+    "run_table_probes",
+    "alert_state",
+)
 
 #: How long a queued writer waits for the write lock, in seconds. SQLite's
 #: default five is shorter than a realistic busy moment -- a fleet run has
@@ -195,65 +276,137 @@ class RunStore:
     # Schema management
     # ------------------------------------------------------------------
 
-    def _assert_store_is_current(self) -> None:
-        """Refuse a store whose schema is not the one this DQT writes.
+    def _read_schema_version(self) -> int | None:
+        """Return the store's ``PRAGMA user_version``, or None when no file.
 
-        The DDL is ``CREATE TABLE IF NOT EXISTS``, so an existing file is left
-        exactly as it was and anything added since never appears. The store is
-        a local artifact meant to be recreated rather than migrated
-        (``CONVENTIONS-DQT.md``), and this is what makes that decision
-        survivable: without it the first symptom is an ``OperationalError``
-        thrown from the middle of a run that has already done its work.
+        A file that exists but is not a readable SQLite database is
+        corruption, not a fresh store: it is refused as
+        :class:`~dqt.exceptions.StorageError` rather than treated as empty,
+        because overwriting it would destroy whatever was in it.
 
-        Both directions are refused. An older store is missing columns this
-        DQT writes; a newer one has columns this DQT would silently ignore,
-        which is how a run reports numbers computed from a schema it only
-        half understands.
+        Returns:
+            The version integer the file claims, or ``None`` when the path
+            does not exist yet.
 
         Raises:
-            RuntimeError: If the file exists with a different
-                :data:`SCHEMA_VERSION`.
+            StorageError: If the file is not a readable database.
 
         Example:
-            store._assert_store_is_current()
+            version = store._read_schema_version()
         """
         if not self._db_path.exists():
-            return
+            return None
+        try:
+            with self._transaction() as conn:
+                return int(conn.execute("PRAGMA user_version").fetchone()[0])
+        except sqlite3.DatabaseError as error:
+            raise StorageError(
+                f"The run store at {self._db_path} is not a readable SQLite database: "
+                f"{error}. Delete it and re-run, or point --store at a new path."
+            ) from error
 
+    def _has_dqt_tables(self) -> bool:
+        """Report whether any DQT-managed table exists in the store file.
+
+        The fresh-store test needs it: a file with no version and no tables
+        is a store not yet written (fresh), while the same absence of a
+        version *with* tables is a pre-versioning artifact -- corruption,
+        refused by :meth:`init_schema`.
+
+        Returns:
+            True when at least one table DQT manages is present.
+
+        Example:
+            if store._has_dqt_tables(): ...
+        """
         with self._transaction() as conn:
-            found = int(conn.execute("PRAGMA user_version").fetchone()[0])
-
-        if found == SCHEMA_VERSION:
-            return
-
-        direction = "older" if found < SCHEMA_VERSION else "newer"
-        raise RuntimeError(
-            f"The run store at {self._db_path} was written by a {direction} DQT: "
-            f"its schema version is {found}, and this DQT writes {SCHEMA_VERSION}. "
-            "DQT does not migrate this file -- it is a local artifact meant to be "
-            "recreated. Delete it and re-run, or point --store at a new path."
-        )
+            rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        present = {row[0] for row in rows}
+        return any(name in present for name in _DQT_TABLES)
 
     def init_schema(self) -> None:
-        """Create the DQT storage tables if they do not already exist.
+        """Bring the store file up to the current schema, preserving history.
 
-        Safe to call multiple times (uses ``CREATE TABLE IF NOT EXISTS``).
-        The database file and any missing parent directories are created
-        automatically.
+        Three cases, decided by ``PRAGMA user_version``:
 
-        Tables created:
+        * **Fresh** (no file, or no version and no DQT tables): create the
+          current schema from scratch.
+        * **Behind but migratable** (version 3 to one below the current):
+          run the ordered, purely additive migrations in
+          :data:`_MIGRATION_DDL`, then the current schema's full DDL as a
+          completeness pass, in one transaction -- either the store reaches
+          the current schema with every row intact, or it stays exactly as
+          it was. Parity DQT-13 replaced the old refuse-and-recreate.
+        * **Ahead, below the baseline, or unreadable**: refused loudly as
+          :class:`~dqt.exceptions.StorageError`, naming the file, the version
+          found and the fix. Nothing is written on refusal.
 
-        * ``runs`` – pipeline run metadata.
-        * ``run_metrics`` – per-dimension quality scores.
-        * ``run_issues`` – per-issue diagnostics.
+        Safe to call multiple times at the current version (every statement
+        is ``CREATE ... IF NOT EXISTS``). The database file and any missing
+        parent directories are created automatically.
+
+        Raises:
+            StorageError: If the file is newer than this DQT writes, predates
+                the migration baseline, or is not a readable database. The
+                refusal writes nothing.
 
         Example::
 
             store = RunStore()
-            store.init_schema()  # idempotent
+            store.init_schema()  # idempotent; migrates a v3-v5 store forward
         """
-        self._assert_store_is_current()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        version = self._read_schema_version()
+        if version is None or (version == 0 and not self._has_dqt_tables()):
+            # A fresh file -- or one SQLite created but never written to.
+            self._write_current_schema()
+            return
+        if version > SCHEMA_VERSION:
+            raise StorageError(
+                f"The run store at {self._db_path} was written by a newer DQT: "
+                f"its schema version is {version}, and this DQT writes "
+                f"{SCHEMA_VERSION}. Reading it forwards would silently ignore "
+                "columns this DQT does not know -- the half-understood schema "
+                "the version stamp exists to prevent. Upgrade DQT, or point "
+                "--store at a new path."
+            )
+        if version < _MIGRATION_BASELINE:
+            raise StorageError(
+                f"The run store at {self._db_path} carries schema version "
+                f"{version}, which predates this DQT's migration baseline "
+                f"({_MIGRATION_BASELINE}) or is a version DQT does not "
+                "recognise. Its schema is not reconstructible from what this "
+                "DQT knows, so nothing was touched. Delete it and re-run, or "
+                "point --store at a new path."
+            )
+        if version == SCHEMA_VERSION:
+            # Already current: the idempotent re-init path.
+            self._write_current_schema()
+            return
+        # Behind but migratable: ordered forward steps, each purely additive,
+        # plus the completeness pass, in one transaction.
+        with self._transaction() as conn:
+            for source in range(version, SCHEMA_VERSION):
+                for statement in _MIGRATION_DDL[source]:
+                    conn.execute(statement)
+            for statement in self._current_ddl():
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _current_ddl(self) -> list[str]:
+        """Return every DDL statement of the current schema, in order.
+
+        The single source of the live schema: a fresh store and the tail of
+        every migration run exactly these statements, so the two can never
+        drift into different shapes.
+
+        Returns:
+            The DDL statements, each one statement, ``CREATE ... IF NOT
+            EXISTS`` throughout.
+
+        Example:
+            statements = store._current_ddl()
+        """
         ddl = [
             """
             CREATE TABLE IF NOT EXISTS runs (
@@ -427,13 +580,31 @@ class RunStore:
                 PRIMARY KEY (run_id, schema_name, table_name)
             );
             """,
+            """
+            CREATE TABLE IF NOT EXISTS alert_state (
+                alert_key    TEXT PRIMARY KEY,
+                last_sent_at TEXT NOT NULL,
+                last_run_id  TEXT NOT NULL DEFAULT ''
+            );
+            """,
         ]
+        return ddl
+
+    def _write_current_schema(self) -> None:
+        """Create every current-schema object, then stamp the version.
+
+        Safe to call repeatedly (every statement is ``CREATE ... IF NOT
+        EXISTS``). The stamp goes last, so a file only claims this version
+        once every statement above has actually run: a crash midway leaves a
+        store the migration will redo or the guard will refuse, rather than
+        one it will half-trust.
+
+        Example:
+            store._write_current_schema()
+        """
         with self._transaction() as conn:
-            for stmt in ddl:
+            for stmt in self._current_ddl():
                 conn.execute(stmt)
-            # Stamped last, so a file only claims this version once every
-            # statement above has actually run. A crash midway leaves a store
-            # the guard will refuse rather than one it will half-trust.
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # ------------------------------------------------------------------
@@ -768,6 +939,68 @@ class RunStore:
             (str(row["schema_name"]), str(row["table_name"])): str(row["probe_value"])
             for row in rows
         }
+
+    def record_alert_sent(self, alert_key: str, run_id: str, sent_at: datetime) -> None:
+        """Record one alert's successful delivery for cooldown suppression.
+
+        The audit half of alert suppression (parity DQT-13): a scheduled job
+        is a fresh process each run, so the last delivery has to be durable
+        for the next run to know whether it is inside the cooldown. One
+        upsert per key; called only after a delivery actually succeeded --
+        a failed delivery leaves the previous state, so the next run retries
+        rather than being suppressed by an alert that never arrived.
+
+        Args:
+            alert_key: The alert's identity (action, connection, and
+                dimension when grouped).
+            run_id: The run whose delivery succeeded.
+            sent_at: When the delivery succeeded.
+
+        Example:
+            store.record_alert_sent("slack|pg-prod", "run-001", datetime.now(UTC))
+        """
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO alert_state (alert_key, last_sent_at, last_run_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(alert_key) DO UPDATE SET
+                    last_sent_at = excluded.last_sent_at,
+                    last_run_id = excluded.last_run_id
+                """,
+                (alert_key, sent_at.isoformat(), run_id),
+            )
+
+    def load_alert_last_sent(self, alert_key: str) -> datetime | None:
+        """Return when *alert_key* last delivered successfully, or None.
+
+        ``None`` means the alert has never been sent (or the store predates
+        suppression), which is never a reason to suppress: the first delivery
+        always goes.
+
+        Args:
+            alert_key: The alert's identity.
+
+        Returns:
+            The last successful delivery as a timezone-aware datetime when
+            the stored stamp is timezone-aware, else naive -- callers compare
+            against the same clock that wrote it.
+
+        Raises:
+            ValueError: If the stored stamp is not a parseable timestamp --
+                corruption is loud, not treated as "never sent".
+
+        Example:
+            last = store.load_alert_last_sent("slack|pg-prod")
+        """
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT last_sent_at FROM alert_state WHERE alert_key = ?",
+                (alert_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return datetime.fromisoformat(str(row["last_sent_at"]))
 
     def load_metric_history(
         self,

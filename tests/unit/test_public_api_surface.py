@@ -84,6 +84,9 @@ TOP_LEVEL_API = {
     "DQTError",
     "ReadOnlyViolationError",
     "RuleEvaluationError",
+    # Added 2026-12-30 for parity DQT-13 (the run store's refusal, named).
+    # Additive: inherits RuntimeError, the built-in the refusal raised before.
+    "StorageError",
     "ExitCode",
     "FAIL_ON_CHOICES",
     "decide_exit_code",
@@ -120,6 +123,7 @@ SUBMODULE_API = {
         "DQTError",
         "ReadOnlyViolationError",
         "RuleEvaluationError",
+        "StorageError",
     },
     "dqt.exit_codes": {"ExitCode", "FAIL_ON_CHOICES", "decide_exit_code"},
     # Added 2026-12-14 for parity Phase 1.5d: the validator's own surface —

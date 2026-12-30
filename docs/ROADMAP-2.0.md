@@ -72,6 +72,14 @@ yet", the honest alternative is to say in `docs/API-STABILITY.md` that run
 history is **not** durable across minor versions — which is currently true and
 undocumented.
 
+**Update 2026-12-30 (parity DQT-13, shipping in 1.18.0):** the forward-only
+migration landed ahead of this roadmap's recommendation. `init_schema` now
+migrates a store from version 3 forward through an ordered, purely additive
+chain (`_MIGRATION_DDL`, one transaction), keeping refusal for a store
+*newer* than the running DQT and for schemas below the v3 baseline. What
+remains of this section is the structural half: `RunStore` still owns the
+DDL, the reads, the writes, and the migration decision in one class.
+
 ### 1.2 `RunStore` never closes a connection (`NEW-T`, open since 2026-09-05)
 
 **Verified:** 15 occurrences of `with self._connect() as conn:` in

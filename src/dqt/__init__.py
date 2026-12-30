@@ -66,6 +66,7 @@ from dqt.exceptions import (
     DQTError,
     ReadOnlyViolationError,
     RuleEvaluationError,
+    StorageError,
 )
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
 from dqt.semantic import SemanticFinding, validate_rules
@@ -144,6 +145,9 @@ __all__ = [
     "DQTError",
     "ReadOnlyViolationError",
     "RuleEvaluationError",
+    # Added 2026-12-30 for parity DQT-13: the run store's refusal, named.
+    # Additive — every name above is unchanged.
+    "StorageError",
     "__version__",
     "decide_exit_code",
     # Literal / enum types

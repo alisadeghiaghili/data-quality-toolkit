@@ -32,6 +32,11 @@ local artifact meant to be recreated rather than migrated
 (``docs/CONVENTIONS-DQT.md``), and the refusal is what makes that survivable:
 without it the first symptom is an ``OperationalError`` thrown from the middle
 of a run that has already done its work.
+
+(Since parity DQT-13 that last sentence is history: stores from version 3
+forward are migrated forward rather than refused, while a store *newer* than
+the running DQT is still refused by name. The version stamp remains one
+integer; ``test_storage_migration.py`` holds the migration contract.)
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ import pytest
 
 from dqt.common.models import PipelineResult, RuleRunResult
 from dqt.common.storage import SCHEMA_VERSION, RunStore
+from dqt.exceptions import StorageError
 
 
 def _result(
@@ -299,23 +305,25 @@ class TestTheSchemaVersionIsAnInteger:
         with sqlite3.connect(tmp_path / "runs.db") as conn:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
-    def test_an_older_store_is_refused_by_name(self, tmp_path: Path) -> None:
-        """The refusal names the file and the fix, not just the symptom.
+    def test_an_older_store_is_migrated_not_refused(self, tmp_path: Path) -> None:
+        """A store one version behind migrates forward (parity DQT-13).
 
-        Half-using a store written by an older DQT surfaces as an
-        ``OperationalError`` from the middle of a run that has already done
-        its work -- the worst possible moment to find out.
+        The refusal this test used to assert was the defect DQT-13 removed:
+        the alternative to half-using an older store was deleting the
+        history. The migration chain now carries it across; the full
+        contract (rows intact, refusals loud) is held by
+        ``test_storage_migration.py``.
         """
         db_path = tmp_path / "runs.db"
         RunStore(db_path=db_path).init_schema()
         with sqlite3.connect(db_path) as conn:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
 
-        store = RunStore(db_path=db_path)
-        with pytest.raises(RuntimeError, match=str(db_path.name)) as raised:
-            store.init_schema()
+        RunStore(db_path=db_path).init_schema()
 
-        assert "recreate" in str(raised.value).lower()
+        with sqlite3.connect(db_path) as conn:
+            found = conn.execute("PRAGMA user_version").fetchone()[0]
+        assert found == SCHEMA_VERSION
 
     def test_a_store_from_a_newer_dqt_is_refused_too(self, tmp_path: Path) -> None:
         """Reading forwards is no safer than reading backwards.
@@ -330,7 +338,7 @@ class TestTheSchemaVersionIsAnInteger:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
 
         store = RunStore(db_path=db_path)
-        with pytest.raises(RuntimeError):
+        with pytest.raises(StorageError):
             store.init_schema()
 
     def test_initialising_twice_is_still_safe(self, tmp_path: Path) -> None:
