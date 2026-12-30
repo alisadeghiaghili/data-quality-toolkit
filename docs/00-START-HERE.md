@@ -122,7 +122,7 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — twenty-one expressions over a closed set; an unknown one
+- **Rules engine** — twenty-two expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
   (character length within `params.min`/`params.max`; NULLs are never
@@ -151,7 +151,10 @@ without one.
   NULL upper bound an open interval, orphans excluded because
   `FOREIGN_KEY` owns them) and `PARENT_COVERAGE` (added 2026-12-30,
   parity DQT-06: every parent row has at least `min_children` matching
-  child rows; one correlated aggregate, no rows materialised).
+  child rows; one correlated aggregate, no rows materialised), and
+  `SCHEMA_SPEC` (added 2026-12-30, parity DQT-07: the table matches
+  `params.expected_columns` — `{col: {type?, nullable?}}` plus
+  `allow_extra_columns`; zero queries, the SCHEMA_MATCH shape).
   Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
   reference table, with `tolerance` / `tolerance_percent`).
@@ -183,6 +186,7 @@ without one.
   `test_sample_rows.py`, `test_not_null_sentinels.py`,
   `test_string_hygiene_rules.py`, `test_aggregate_range_monotonic.py`,
   `test_column_order.py`, `test_cross_table_rules.py`,
+  `test_schema_spec_rule.py`, `test_odcs_contracts.py`,
   `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
@@ -249,6 +253,11 @@ without one.
   endpoints and six HTML screens, refusing to bind a non-loopback address
   without an explicit flag. Held by `tests/unit/ui/`.
 - **i18n** — English and Persian, with RTL. Held by `test_i18n.py`.
+- **Contract conversion** — `contracts.py` converts ODCS v3 documents to
+  `list[RuleConfig]` and back (added 2026-12-30, parity DQT-07); the seven
+  supported checks, and both refusal directions (unsupported ODCS check;
+  unexpressible rule), are held by named tests. Held by
+  `tests/unit/test_odcs_contracts.py`.
 - **Bridges** — `missingly` behind `bridges/`, optional; DQT is fully usable
   without it. Held by `tests/unit/bridges/`.
 - **CLI** — `dqt profile`, `dqt check`, `dqt serve` and `dqt suggest-rules`,
