@@ -151,6 +151,12 @@ class ColumnProfile:
         empty_string_count: Count of ``''`` values (text columns).
         min_length: Shortest value's character count (text columns).
         max_length: Longest value's character count (text columns).
+        format_patterns: The most common character-class masks of a text
+            column's sampled values (parity DQT-11), each
+            ``{"pattern": mask, "count": n}``, or ``None`` when
+            ``extract_patterns`` is off or the column is not text. The
+            Persian-vs-ASCII digit split is visible here: ``۹۹۹۹`` and
+            ``9999`` are different masks.
 
     Example:
         profile = ColumnProfile(
@@ -183,6 +189,9 @@ class ColumnProfile:
     empty_string_count: int | None = None
     min_length: int | None = None
     max_length: int | None = None
+    # Parity DQT-11: opt-in format-pattern mining (extract_patterns). None
+    # unless the column is text and mining ran.
+    format_patterns: list[dict[str, Any]] | None = None
 
 
 @dataclass(slots=True)
@@ -214,6 +223,72 @@ class TableProfile:
     row_count: int
     columns: list[ColumnProfile]
     sampling: dict[str, object] | None = None
+
+
+#: How many values a text column samples when format-pattern mining runs
+#: (parity DQT-11). Bounded so the opt-in cost stays flat no matter how wide
+#: the table is; ``extract_patterns`` is off by default, so this never runs
+#: unless asked.
+_PATTERN_SAMPLE_LIMIT = 1000
+
+#: How many of the most common masks a column's profile keeps.
+_PATTERN_TOP_N = 5
+
+
+def _char_class(ch: str) -> str:
+    """One character's format class (parity DQT-11).
+
+    An ASCII letter becomes ``A``, an ASCII digit ``9``, a
+    Persian/Arabic-Indic digit ``۹`` (U+06F9), a Persian/Arabic
+    letter ``ف`` (U+0641); whitespace and punctuation are returned
+    unchanged. Digits are tested before letters because the Arabic block
+    holds both, and a digit misread as a letter would collapse the very
+    distinction this exists to surface.
+
+    Args:
+        ch: A single character.
+
+    Returns:
+        The character's class marker, or the character itself.
+
+    Example:
+        assert _char_class("۹") == "۹"
+    """
+    if ch.isspace():
+        return ch
+    if "a" <= ch <= "z" or "A" <= ch <= "Z":
+        return "A"
+    if "0" <= ch <= "9":
+        return "9"
+    # Arabic-Indic (U+0660-U+0669) and Extended Arabic-Indic / Persian
+    # (U+06F0-U+06F9) digits, before the wider Arabic letter block.
+    if "\u0660" <= ch <= "\u0669" or "\u06f0" <= ch <= "\u06f9":
+        return "\u06f9"
+    # The Arabic block (covers the Persian پ چ ژ گ) and Arabic Supplement.
+    if "\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f":
+        return "\u0641"
+    return ch
+
+
+def _format_mask(value: str) -> str:
+    """Map one string to its fixed-width character-class format mask.
+
+    Each character becomes its class (see :func:`_char_class`), so the
+    structure survives: a Persian date reads ``۹۹۹۹/۹۹/۹۹`` and a code
+    ``AAA-9999``. The ASCII-vs-Persian digit split (``9`` vs ``۹``) is the
+    point — a column mixing the two encodings yields two masks, turning the
+    mixed-encoding bug common in Iranian databases into a visual finding.
+
+    Args:
+        value: One sampled string value.
+
+    Returns:
+        The fixed-width character-class mask.
+
+    Example:
+        assert _format_mask("abc-1234") == "AAA-9999"
+    """
+    return "".join(_char_class(ch) for ch in value)
 
 
 def _read_count(row: Any, position: int | None) -> int | None:
@@ -665,6 +740,11 @@ class SqlProfiler:
         # than no rows; reading it as "no result" would make row_count wrong.
         row_count = int(row[0])
         columns = [plan.read(row, row_count) for plan in plans]
+        # Parity DQT-11: opt-in format-pattern mining. Only when asked does
+        # this add statements — the contract's hard invariant is that
+        # extract_patterns off costs zero extra queries per table.
+        if self._profiling.extract_patterns:
+            self._mine_patterns(conn, table, columns)
         return TableProfile(
             schema_name=table.schema_name,
             table_name=table.table_name,
@@ -672,3 +752,45 @@ class SqlProfiler:
             columns=columns,
             sampling=sampling,
         )
+
+    def _mine_patterns(
+        self, conn: Any, table: DiscoveredTable, columns: list[ColumnProfile]
+    ) -> None:
+        """Attach character-class format masks to the table's text columns.
+
+        Parity DQT-11. Called only when ``extract_patterns`` is on, so the
+        default profile costs no extra statement. Each text column gets one
+        bounded sample of its non-NULL values; every value becomes a
+        fixed-width character-class mask, and the most common
+        ``_PATTERN_TOP_N`` ride on the column's profile. The ASCII-vs-Persian
+        digit split (``9`` vs ``۹``) is preserved, so a column
+        mixing the two encodings shows two masks instead of one.
+
+        Args:
+            conn: Open connection to the profiled database.
+            table: The table being profiled.
+            columns: The column profiles, mutated in place.
+
+        Example:
+            profiler._mine_patterns(conn, table, columns)
+        """
+        table_ref = self._dialect.qualified_identifier(table.schema_name, table.table_name)
+        for column, profile in zip(table.columns, columns, strict=True):
+            if not self._dialect.is_text_type(column.data_type):
+                continue
+            quoted = self._dialect.quote_identifier(column.column_name)
+            statement = self._dialect.limited_select_sql(
+                table_ref,
+                [quoted],
+                where_clause=f"{quoted} IS NOT NULL",
+                limit=_PATTERN_SAMPLE_LIMIT,
+            )
+            rows = conn.execute(statement).fetchall()
+            counts: dict[str, int] = {}
+            for row in rows:
+                value = row[0]
+                if isinstance(value, str):
+                    mask = _format_mask(value)
+                    counts[mask] = counts.get(mask, 0) + 1
+            top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:_PATTERN_TOP_N]
+            profile.format_patterns = [{"pattern": mask, "count": count} for mask, count in top]

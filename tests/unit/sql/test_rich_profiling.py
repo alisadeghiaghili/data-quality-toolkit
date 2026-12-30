@@ -35,13 +35,25 @@ from typing import Any
 
 import pytest
 
-from dqt.common.models import ConnectionConfig
+from dqt.common.models import ConnectionConfig, ProfilingConfig
 from dqt.sql.dialects.postgresql import PostgresqlDialect
 from dqt.sql.dialects.sqlite import SqliteDialect
 from dqt.sql.dialects.sqlserver import SqlServerDialect
-from dqt.sql.profiling import SqlProfiler
+from dqt.sql.profiling import SqlProfiler, _format_mask
 from dqt.sql.schema_discovery import discover_schema
 from tests.counting import CountingConnection
+
+#: A text column whose values make the masks unambiguous: ASCII-letter/code
+#: format, Persian digits, ASCII digits, and a bare word — plus an INTEGER
+#: column, so mining skips a non-text column too.
+PATTERN_SEED = """
+    CREATE TABLE codes (id INTEGER, code TEXT);
+    INSERT INTO codes (id, code) VALUES
+        (1, 'abc-1234'), (2, 'abc-5678'),
+        (3, '۱۲۳۴'), (4, '۵۶۷۸'),
+        (5, '1234'),
+        (6, 'xyz');
+"""
 
 SEED = """
     CREATE TABLE metrics (
@@ -187,3 +199,65 @@ class TestStddevSql:
 
     def test_sqlite_has_no_genuine_deviation(self) -> None:
         assert SqliteDialect().stddev_sql('"x"') is None
+
+
+class TestFormatMask:
+    """The character-class mask, unit-tested (parity DQT-11, contract item 2)."""
+
+    def test_persian_digits_mask_to_persian_nines(self) -> None:
+        assert _format_mask("۱۲۳۴") == "۹۹۹۹"
+
+    def test_ascii_digits_mask_to_ascii_nines(self) -> None:
+        assert _format_mask("1234") == "9999"
+
+    def test_persian_and_ascii_digits_are_different_masks(self) -> None:
+        # The whole point: a mixed-encoding column shows two masks, so the
+        # bug that mixing ۹ and 9 in one column is a visual finding.
+        assert _format_mask("۱۲") == "۹۹"
+        assert _format_mask("12") == "99"
+        assert _format_mask("۱۲") != _format_mask("12")
+
+    def test_letters_and_punctuation_are_kept(self) -> None:
+        assert _format_mask("abc-1234") == "AAA-9999"
+
+    def test_persian_letters_mask_to_feh(self) -> None:
+        assert _format_mask("سلام123") == "فففف999"
+
+    def test_persian_date_mask(self) -> None:
+        # The contract's example shape.
+        assert _format_mask("۱۳۹۹/۰۱/۰۱") == "۹۹۹۹/۹۹/۹۹"
+
+    def test_whitespace_is_literal(self) -> None:
+        # Every ASCII letter masks to the one canonical ``A``; the space
+        # between them is kept literally.
+        assert _format_mask("a b") == "A A"
+
+
+class TestPatternMining:
+    """extract_patterns mines masks; off by default, costing no query."""
+
+    def test_mining_is_off_by_default(self, make_sqlite_db: Callable[[str, str], Path]) -> None:
+        db = make_sqlite_db("pat_off.db", PATTERN_SEED)
+        config = ConnectionConfig(id="p", dsn=f"sqlite:///{db}")
+        profiles = SqlProfiler(config).profile_tables(discover_schema(config))
+        code = {c.column_name: c for c in profiles[0].columns}["code"]
+
+        assert code.format_patterns is None
+
+    def test_mining_attaches_top_masks_by_frequency(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        db = make_sqlite_db("pat.db", PATTERN_SEED)
+        config = ConnectionConfig(id="p", dsn=f"sqlite:///{db}")
+        profiler = SqlProfiler(config, profiling=ProfilingConfig(extract_patterns=True))
+        profiles = profiler.profile_tables(discover_schema(config))
+        code = {c.column_name: c for c in profiles[0].columns}["code"]
+
+        assert code.format_patterns is not None
+        patterns = {p["pattern"]: p["count"] for p in code.format_patterns}
+        assert patterns["AAA-9999"] == 2
+        assert patterns["۹۹۹۹"] == 2  # Persian digits — its own mask
+        assert patterns["9999"] == 1  # ASCII digits — a different mask
+        assert patterns["AAA"] == 1
+        # Ordered by frequency, most common first.
+        assert code.format_patterns[0] == {"pattern": "AAA-9999", "count": 2}

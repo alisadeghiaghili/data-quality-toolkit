@@ -1206,6 +1206,7 @@ class DQTPipeline:
                         ),
                         metrics=column_metrics,
                         issues=column_issues,
+                        patterns=column_profile.format_patterns,
                     )
                 )
 

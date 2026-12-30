@@ -240,6 +240,11 @@ class ColumnResult:
             produced no result for this column.
         metrics: List of :class:`DQMetric` instances scoped to this column.
         issues: List of :class:`DQIssue` instances scoped to this column.
+        patterns: The most common character-class format masks of the
+            column's sampled text values (parity DQT-11), each
+            ``{"pattern": mask, "count": n}``, or ``None`` when pattern
+            mining was off or the column is not text. Carried from
+            ``ColumnProfile.format_patterns``.
 
     Example::
 
@@ -261,6 +266,7 @@ class ColumnResult:
     semantic_type: str | None = None
     metrics: list[DQMetric] = field(default_factory=list)
     issues: list[DQIssue] = field(default_factory=list)
+    patterns: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -769,6 +775,14 @@ class ProfilingConfig(BaseModel):
             SQL Server does (``APPROX_COUNT_DISTINCT``); asking elsewhere is
             harmless and yields the exact count, and the profile then reports
             that it was exact.
+        extract_patterns: Whether to mine character-class format masks from
+            sampled text values (parity DQT-11). Defaults to ``False`` —
+            unlike the statistics above, it does NOT ride the single
+            aggregate query: it samples bounded values per text column and
+            so adds statements, which is why it is off by default. On, each
+            text column's profile carries its most common masks, the
+            Persian-vs-ASCII digit split visible (``۹`` vs
+            ``9``).
 
     Example::
 
@@ -779,6 +793,7 @@ class ProfilingConfig(BaseModel):
 
     distinct_counts: bool = True
     approximate_distinct: bool = False
+    extract_patterns: bool = False
 
 
 class RuleScope(BaseModel):

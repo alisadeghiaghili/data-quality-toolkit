@@ -89,7 +89,12 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         "reference_connections",
     },
     "SamplingConfig": {"strategy", "limit", "seed"},
-    "ProfilingConfig": {"distinct_counts", "approximate_distinct"},
+    # Added 2026-12-30 for format-pattern mining (parity DQT-11). Optional
+    # and off by default -- unlike the statistics above it does not ride the
+    # single aggregate query (it samples bounded values per text column), so
+    # a config written before it parses unchanged and profiles without
+    # patterns, which is what makes it a minor rather than a break.
+    "ProfilingConfig": {"distinct_counts", "approximate_distinct", "extract_patterns"},
     "ClassificationConfig": {
         "enabled",
         "sample_size",
