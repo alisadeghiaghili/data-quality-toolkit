@@ -27,6 +27,7 @@ Example:
 
 from __future__ import annotations
 
+import statistics
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -1930,6 +1931,33 @@ def _pass_rate(entry: Mapping[str, Any]) -> float:
     return max(0.0, (checked - bad) / checked)
 
 
+def _descriptive_band(scores: Sequence[float]) -> tuple[float, float] | None:
+    """Return the plotted series' own spread as a ``(lower, upper)`` band.
+
+    The trends screen's band is a *description* of the history it draws --
+    the mean +/- one sample standard deviation, clipped to ``[0, 1]`` -- so a
+    reader sees where the metric usually sits and whether the latest point
+    falls outside it. It is not an anomaly verdict: verdicts are the configured
+    engine's issues, reported in the run's issue table and alerts. Fewer than
+    two observations have no spread to describe, so there is no band.
+
+    Args:
+        scores: The series' scores, in any order (mean and stdev are
+            order-independent).
+
+    Returns:
+        The clipped band, or ``None`` when there are fewer than two scores.
+
+    Example:
+        band = _descriptive_band([0.9, 0.8, 0.9])
+    """
+    if len(scores) < 2:
+        return None
+    mean = statistics.mean(scores)
+    spread = statistics.stdev(scores)
+    return (max(0.0, mean - spread), min(1.0, mean + spread))
+
+
 def trends_page(
     *,
     metric_trends: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
@@ -1972,15 +2000,21 @@ def trends_page(
             element("h1", title),
             element("p", translate("no_trends", language), attrs={"class": "empty"}),
         )
-    figures = [
-        _chart_block(
-            trend_line(
-                [(str(row["when"])[:10], float(row["score"])) for row in observations],
-                title=label,
+    figures = []
+    for label, observations in metric_trends:
+        scores = [float(row["score"]) for row in observations]
+        figures.append(
+            _chart_block(
+                trend_line(
+                    [
+                        (str(row["when"])[:10], score)
+                        for row, score in zip(observations, scores, strict=True)
+                    ],
+                    title=label,
+                    band=_descriptive_band(scores),
+                )
             )
         )
-        for label, observations in metric_trends
-    ]
     return _page(
         title,
         language,
