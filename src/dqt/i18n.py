@@ -241,6 +241,19 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
     "rows_sampled": {"en": "Rows sampled", "fa": "ردیف‌های نمونه‌گرفته"},
     "unspecified": {"en": "unspecified", "fa": "نامشخص"},
     "approximate": {"en": "(approximate)", "fa": "(تقریبی)"},
+    # Run-to-run diff (parity DQT-12). The compare_runs key above predates
+    # this section and names the action; these name the diff report's parts.
+    "comparison_summary": {"en": "Comparison summary", "fa": "خلاصهٔ مقایسه"},
+    "base_run": {"en": "Base run", "fa": "اجرای پایه"},
+    "target_run": {"en": "Target run", "fa": "اجرای هدف"},
+    "schema_changes": {"en": "Schema changes", "fa": "تغییرهای طرح"},
+    "tables_added": {"en": "Tables added", "fa": "جدول‌های افزوده‌شده"},
+    "tables_removed": {"en": "Tables removed", "fa": "جدول‌های حذف‌شده"},
+    "columns_added": {"en": "Columns added", "fa": "ستون‌های افزوده‌شده"},
+    "columns_removed": {"en": "Columns removed", "fa": "ستون‌های حذف‌شده"},
+    "row_count_changes": {"en": "Row count changes", "fa": "تغییر تعداد ردیف‌ها"},
+    "column_changes": {"en": "Column changes", "fa": "تغییرات ستون‌ها"},
+    "no_changes": {"en": "No changes.", "fa": "تغییری رخ نداده است."},
 }
 
 

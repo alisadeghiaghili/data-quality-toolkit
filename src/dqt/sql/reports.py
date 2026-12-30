@@ -27,6 +27,7 @@ from dqt._theme import STYLESHEET
 from dqt.common.models import ColumnResult, DQMetric, PipelineResult, get_args_of_dq_dimension
 from dqt.exceptions import ConfigurationError
 from dqt.i18n import Language, is_rtl, ltr_span, translate
+from dqt.sql.monitoring import RunDiff
 from dqt.viz import Chart, bar_chart, scorecard, severity_indicator
 
 #: The UTC timestamp format the report stamps its run times with
@@ -1358,6 +1359,193 @@ def _render(result: PipelineResult, language: Language = "en") -> str:
 
     return document(
         title=f"{translate('document_title', language)} - {result.run_id}",
+        body=body,
+        css=STYLESHEET,
+        language=language,
+    )
+
+
+def _delta_text(value: float | int | None) -> str:
+    """Render a measured delta as a signed number, or an em dash when absent.
+
+    Args:
+        value: The delta, or ``None`` when one run did not measure the
+            quantity.
+
+    Returns:
+        A signed number (three decimals for scores, plain for counts), or
+        ``"—"`` for absent. Absent is never printed as zero: a declined
+        distinct count and a zero distinct count are different facts.
+
+    Example:
+        assert _delta_text(-0.5) == "-0.500"
+        assert _delta_text(None) == "—"
+    """
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:+.3f}"
+    return f"{value:+d}"
+
+
+def _movement(base: object, target: object, language: Language) -> object:
+    """Render one min/max movement as ``base -> target``, or the value alone.
+
+    A min/max delta is not always a number -- text and dates order but do not
+    subtract -- so the renderer shows the two stored values with an arrow
+    between them, and collapses to the single value when they did not move.
+
+    Args:
+        base: The base run's stored value.
+        target: The target run's stored value.
+        language: The report's language; identifiers stay in reading order.
+
+    Returns:
+        The movement, as text. The arrow is the typographic one, because a
+        plain ``->`` would be escaped to ``-&gt;`` inside a table cell and
+        read as markup debris rather than movement.
+
+    Example:
+        assert _movement(1, 5, "en") == "1 → 5"
+    """
+    if base == target:
+        return _ident(base, language)
+    return f"{_ident(base, language)} → {_ident(target, language)}"
+
+
+def render_diff_html(diff: RunDiff, language: Language = "en") -> str:
+    """Render a run-to-run diff as a self-contained bilingual HTML page.
+
+    The diff report is the run report's sibling: same document discipline --
+    inlined stylesheet, every reader-facing word from :mod:`dqt.i18n`,
+    identifiers wrapped for RTL -- but the content is what changed between
+    two stored runs rather than what one run found.
+
+    Args:
+        diff: The :class:`~dqt.sql.monitoring.RunDiff` to render.
+        language: ``"en"`` or ``"fa"``. A ``"fa"`` page is laid out
+            right-to-left; data (ids, table names, messages) is data in both.
+
+    Returns:
+        A complete HTML document.
+
+    Example:
+        page = render_diff_html(compare_runs(store, "run-1", "run-2"), "en")
+    """
+
+    def named_list(keys: list[str]) -> Raw:
+        return Raw("<ul>" + "".join(f"<li>{_ident(key, language)}</li>" for key in keys) + "</ul>")
+
+    schema_children: list[object] = []
+    for heading, keys in (
+        (translate("tables_added", language), diff.tables_added),
+        (translate("tables_removed", language), diff.tables_removed),
+        (translate("columns_added", language), diff.columns_added),
+        (translate("columns_removed", language), diff.columns_removed),
+    ):
+        if keys:
+            schema_children.append(element("h3", heading))
+            schema_children.append(named_list(keys))
+    if not schema_children and not diff.row_count_deltas and not diff.column_deltas:
+        schema_children.append(element("p", translate("no_changes", language)))
+
+    column_rows = [
+        [
+            _ident(delta.schema_name, language),
+            _ident(delta.table_name, language),
+            _ident(delta.column_name, language),
+            _delta_text(delta.score_delta),
+            _delta_text(delta.null_count_delta),
+            _delta_text(delta.distinct_count_delta),
+            _movement(delta.min_value_base, delta.min_value_target, language),
+            _movement(delta.max_value_base, delta.max_value_target, language),
+        ]
+        for delta in diff.column_deltas
+    ]
+
+    def issue_table(rows: list[dict[str, Any]], empty_key: str) -> object:
+        if not rows:
+            return element("p", translate(empty_key, language))
+        return table(
+            [
+                translate("severity", language),
+                translate("table", language),
+                translate("column", language),
+                translate("rule", language),
+                translate("message", language),
+            ],
+            [
+                [
+                    _severity_badge(str(row["severity"]), language),
+                    _ident(row["table_name"] or "", language),
+                    _ident(row["column_name"] or "", language),
+                    _ident(row["rule_name"] or "", language),
+                    row["message"],
+                ]
+                for row in rows
+            ],
+        )
+
+    body = element(
+        "div",
+        element("h1", translate("compare_runs", language)),
+        element(
+            "p",
+            translate("base_run", language),
+            ": ",
+            _ident(diff.base_run_id, language),
+            "  |  ",
+            translate("target_run", language),
+            ": ",
+            _ident(diff.target_run_id, language),
+            attrs={"class": "meta"},
+        ),
+        element("h2", translate("comparison_summary", language)),
+        table(
+            [translate("field", language), translate("value", language)],
+            [
+                [translate("tables_added", language), len(diff.tables_added)],
+                [translate("tables_removed", language), len(diff.tables_removed)],
+                [translate("columns_added", language), len(diff.columns_added)],
+                [translate("columns_removed", language), len(diff.columns_removed)],
+                [translate("column_changes", language), len(diff.column_deltas)],
+                [translate("new_issues", language), len(diff.new_issues)],
+                [translate("resolved_issues", language), len(diff.resolved_issues)],
+            ],
+        ),
+        element("h2", translate("schema_changes", language)),
+        *schema_children,
+        element("h2", translate("row_count_changes", language)),
+        table(
+            [translate("table", language), translate("delta", language)],
+            [
+                [_ident(key, language), _delta_text(value)]
+                for key, value in diff.row_count_deltas.items()
+            ],
+        ),
+        element("h2", translate("column_changes", language)),
+        table(
+            [
+                translate("schema", language),
+                translate("table", language),
+                translate("column", language),
+                translate("score", language),
+                translate("null_count", language),
+                translate("distinct_label", language),
+                translate("min_label", language),
+                translate("max_label", language),
+            ],
+            column_rows,
+        ),
+        element("h2", translate("new_issues", language)),
+        issue_table(diff.new_issues, "no_new_issues"),
+        element("h2", translate("resolved_issues", language)),
+        issue_table(diff.resolved_issues, "no_resolved_issues"),
+    )
+
+    title = f"{translate('document_title', language)} - {diff.base_run_id} -> {diff.target_run_id}"
+    return document(
+        title=title,
         body=body,
         css=STYLESHEET,
         language=language,
