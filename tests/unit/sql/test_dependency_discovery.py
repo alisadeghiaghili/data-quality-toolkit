@@ -34,14 +34,16 @@ from typing import Any
 
 import pytest
 
-from dqt.common.models import ConnectionConfig
+from dqt.common.models import ConnectionConfig, ProfilingConfig
 from dqt.exceptions import RuleEvaluationError
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dependencies import (
     discover_functional_dependencies,
     discover_unique_column_combinations,
 )
+from dqt.sql.profiling import SqlProfiler
 from dqt.sql.schema_discovery import discover_schema
+from dqt.suggest import suggest_rules
 
 CLEAN_ZIP_CITY = """
     CREATE TABLE addresses (zip_code TEXT, city TEXT);
@@ -188,9 +190,7 @@ class TestUniqueColumnCombinationDiscovery:
         # order_id is 1, 1, 2 — a duplicate, so not unique on its own.
         assert ("order_id",) not in combos
 
-    def test_an_empty_table_has_no_uccs(
-        self, make_sqlite_db: Callable[[str, str], Path]
-    ) -> None:
+    def test_an_empty_table_has_no_uccs(self, make_sqlite_db: Callable[[str, str], Path]) -> None:
         conn, table, dialect = _setup(
             make_sqlite_db,
             "CREATE TABLE empty_t (a INTEGER, b INTEGER);",
@@ -202,3 +202,67 @@ class TestUniqueColumnCombinationDiscovery:
             conn.close()
 
         assert uccs == []
+
+
+class TestDiscoveryIntegration:
+    """The profiler and suggest wire discovery in, opt-in (parity DQT-12)."""
+
+    def test_profiler_carries_discoveries_when_opted_in(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        db = make_sqlite_db("integ.db", ORDER_LINES)
+        config = ConnectionConfig(id="i", dsn=f"sqlite:///{db}")
+        profiler = SqlProfiler(config, profiling=ProfilingConfig(discover_dependencies=True))
+        profiles = profiler.profile_tables(discover_schema(config))
+
+        combos = [u.columns for u in profiles[0].unique_column_combinations]
+        assert ("order_id", "line_no") in combos
+        assert profiles[0].functional_dependencies
+
+    def test_profiler_default_discovers_nothing(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        db = make_sqlite_db("integ2.db", ORDER_LINES)
+        config = ConnectionConfig(id="i", dsn=f"sqlite:///{db}")
+        profiles = SqlProfiler(config).profile_tables(discover_schema(config))
+
+        assert profiles[0].unique_column_combinations == []
+        assert profiles[0].functional_dependencies == []
+
+    def test_suggest_emits_unique_together_for_a_composite_ucc(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        db = make_sqlite_db("integ3.db", ORDER_LINES)
+        config = ConnectionConfig(id="i", dsn=f"sqlite:///{db}")
+
+        rules = suggest_rules(config, discover_schema(config), discover_dependencies=True)
+
+        together = [r for r in rules if r["expression"] == "UNIQUE_TOGETHER"]
+        assert any(r["params"]["columns"] == ["order_id", "line_no"] for r in together)
+
+    def test_suggest_without_discovery_emits_no_unique_together(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        db = make_sqlite_db("integ4.db", ORDER_LINES)
+        config = ConnectionConfig(id="i", dsn=f"sqlite:///{db}")
+
+        rules = suggest_rules(config, discover_schema(config))
+
+        assert not any(r["expression"] == "UNIQUE_TOGETHER" for r in rules)
+
+    def test_profiler_skips_a_table_over_the_column_cap(
+        self, make_sqlite_db: Callable[[str, str], Path]
+    ) -> None:
+        columns = ", ".join(f"c{n} INTEGER" for n in range(16))
+        db = make_sqlite_db("integ_wide.db", f"CREATE TABLE wide ({columns});")
+        config = ConnectionConfig(id="i", dsn=f"sqlite:///{db}")
+        profiler = SqlProfiler(
+            config,
+            profiling=ProfilingConfig(discover_dependencies=True, max_fd_columns=15),
+        )
+        profiles = profiler.profile_tables(discover_schema(config))
+
+        # The wide table is skipped, not raised: profiling survives the cap,
+        # its discoveries simply stay empty.
+        assert profiles[0].unique_column_combinations == []
+        assert profiles[0].functional_dependencies == []

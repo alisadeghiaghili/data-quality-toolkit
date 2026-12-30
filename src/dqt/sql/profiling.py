@@ -41,13 +41,19 @@ Two statistics are conditional, for different reasons:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
 from dqt.common.models import ConnectionConfig, DQMetric, ProfilingConfig, SamplingConfig
 from dqt.sql._connect import get_connection, get_dialect_for
+from dqt.sql.dependencies import (
+    FunctionalDependency,
+    UniqueColumnCombination,
+    discover_functional_dependencies,
+    discover_unique_column_combinations,
+)
 from dqt.sql.dialects import Dialect
 from dqt.sql.schema_discovery import DiscoveredTable
 
@@ -208,6 +214,10 @@ class TableProfile:
         sampling: How the sample was taken, or None when every row was read.
             Absent rather than a falsy placeholder, so that a profile stored
             before sampling existed reads correctly as unsampled.
+        unique_column_combinations: Discovered unique column combinations
+            (parity DQT-12), empty unless ``discover_dependencies`` ran.
+        functional_dependencies: Discovered ``X -> Y`` dependencies with their
+            g1 violation counts, empty unless ``discover_dependencies`` ran.
 
     Example:
         profile = TableProfile(
@@ -223,6 +233,10 @@ class TableProfile:
     row_count: int
     columns: list[ColumnProfile]
     sampling: dict[str, object] | None = None
+    # Parity DQT-12: discovered keys/dependencies, empty unless
+    # ProfilingConfig.discover_dependencies ran for this table.
+    unique_column_combinations: list[UniqueColumnCombination] = field(default_factory=list)
+    functional_dependencies: list[FunctionalDependency] = field(default_factory=list)
 
 
 #: How many values a text column samples when format-pattern mining runs
@@ -749,12 +763,29 @@ class SqlProfiler:
         # extract_patterns off costs zero extra queries per table.
         if self._profiling.extract_patterns:
             self._mine_patterns(conn, table, columns)
+        # Parity DQT-12: opt-in dependency discovery. A table over the column
+        # cap is skipped (not raised) so one wide table never breaks the whole
+        # profile; the discovery functions still refuse it for a direct caller.
+        uccs: list[UniqueColumnCombination] = []
+        fds: list[FunctionalDependency] = []
+        if (
+            self._profiling.discover_dependencies
+            and len(table.columns) <= self._profiling.max_fd_columns
+        ):
+            uccs = discover_unique_column_combinations(
+                conn, table, self._dialect, max_columns=self._profiling.max_fd_columns
+            )
+            fds = discover_functional_dependencies(
+                conn, table, self._dialect, max_columns=self._profiling.max_fd_columns
+            )
         return TableProfile(
             schema_name=table.schema_name,
             table_name=table.table_name,
             row_count=row_count,
             columns=columns,
             sampling=sampling,
+            unique_column_combinations=uccs,
+            functional_dependencies=fds,
         )
 
     def _mine_patterns(
