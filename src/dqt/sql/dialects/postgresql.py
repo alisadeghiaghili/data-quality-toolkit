@@ -780,6 +780,49 @@ class PostgresqlDialect:
         """
         return f"CHAR_LENGTH({column_sql})"
 
+    def stddev_sql(self, quoted_column: str) -> str:
+        """Return the sample standard deviation (``STDDEV_SAMP``).
+
+        PostgreSQL's sample standard deviation over the column's values --
+        the ``n - 1`` denominator, the usual choice for a sample of a
+        larger population.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+
+        Returns:
+            ``STDDEV_SAMP(<column>)``.
+
+        Example:
+            assert PostgresqlDialect().stddev_sql('"x"') == 'STDDEV_SAMP("x")'
+        """
+        return f"STDDEV_SAMP({quoted_column})"
+
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Cast ``money`` through ``numeric``; every other numeric type as-is.
+
+        PostgreSQL has no ``STDDEV_SAMP(money)`` and no ``money = 0``
+        operator, so a money column must be read ``CAST(... AS NUMERIC)``
+        before the profiler's numeric counters and spread touch it — the same
+        cast :meth:`mean_expression` applies for ``AVG(money)``.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type.
+
+        Returns:
+            ``CAST(<column> AS NUMERIC)`` for money, otherwise the column.
+
+        Example:
+            assert (
+                PostgresqlDialect().numeric_value_sql('"price"', "money")
+                == 'CAST("price" AS NUMERIC)'
+            )
+        """
+        if normalized_type_name(data_type) == "money":
+            return f"CAST({quoted_column} AS NUMERIC)"
+        return quoted_column
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

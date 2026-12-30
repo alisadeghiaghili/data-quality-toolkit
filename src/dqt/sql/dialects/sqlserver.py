@@ -1157,6 +1157,42 @@ class SqlServerDialect:
         """
         return f"LEN({column_sql} + N'x') - 1"
 
+    def stddev_sql(self, quoted_column: str) -> str:
+        """Return the sample standard deviation (``STDEV``).
+
+        T-SQL's ``STDEV`` is the sample standard deviation (the ``n - 1``
+        denominator), matching PostgreSQL's ``STDDEV_SAMP``.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+
+        Returns:
+            ``STDEV(<column>)``.
+
+        Example:
+            assert SqlServerDialect().stddev_sql('"x"') == 'STDEV("x")'
+        """
+        return f"STDEV({quoted_column})"
+
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Return the column unchanged.
+
+        SQL Server's ``money`` takes the ordinary comparison operators and
+        ``STDEV`` directly (its integration profile runs a money column with
+        no cast), so no type here needs one.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type (unused).
+
+        Returns:
+            The column reference, unchanged.
+
+        Example:
+            assert SqlServerDialect().numeric_value_sql('"x"', "int") == '"x"'
+        """
+        return quoted_column
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

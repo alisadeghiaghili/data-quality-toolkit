@@ -119,9 +119,14 @@ Each bullet names the test or job that holds it. Nothing here is marked done
 without one.
 
 - **Schema discovery, profiling, diagnostics** — `sql/schema_discovery.py`,
-  `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
+  `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table
+  (added 2026-12-30, parity DQT-11: the same one query also computes
+  type-gated counters — zeros / negatives / stddev for numeric, empty-string
+  counts and length bounds for text — and `extract_patterns` opt-in
+  character-class format masks that keep Persian digits distinct from ASCII).
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
-  `test_schema_discovery.py`, `test_profiling_cost.py`.
+  `test_schema_discovery.py`, `test_profiling_cost.py`,
+  `test_rich_profiling.py`.
 - **Rules engine** — twenty-three expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`

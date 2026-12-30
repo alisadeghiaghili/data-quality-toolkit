@@ -835,6 +835,56 @@ class Dialect(Protocol):
         """
         ...
 
+    def stddev_sql(self, quoted_column: str) -> str | None:
+        """Return the standard-deviation aggregate for a numeric column, or None.
+
+        Added for parity DQT-11 (rich profiling). Only called where
+        :meth:`supports_mean` is already ``True``; this decides *how* to
+        measure a column's spread, not *whether*. The engines disagree on
+        which spread they offer, and each implementation says so plainly:
+        PostgreSQL and SQL Server give a **sample** standard deviation,
+        while SQLite has no built-in one and answers ``None`` rather than
+        pass off a differently-defined deviation as the same number. The
+        caller records the absence honestly
+        (:attr:`dqt.sql.profiling.ColumnProfile.stddev_value`).
+
+        Args:
+            quoted_column: An already-quoted column reference.
+
+        Returns:
+            A complete standard-deviation aggregate expression, or ``None``
+            when this engine offers no genuine one.
+
+        Example:
+            assert PostgresqlDialect().stddev_sql('"x"') == 'STDDEV_SAMP("x")'
+        """
+        ...
+
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Return an expression yielding the column's value as a number.
+
+        Most numeric types are already comparable and aggregatable as-is, so
+        the default returns the column unchanged. A dialect whose engine has
+        a numeric-flavoured type that does NOT take the ordinary numeric
+        operators or aggregates overrides this to cast it -- PostgreSQL's
+        ``money``, for one, has no ``STDDEV_SAMP`` and no ``= 0`` operator and
+        must be read ``CAST(... AS NUMERIC)`` first (parity DQT-11). The
+        caller (the profiler's numeric counters) asks this so a money column
+        is counted and spread like any other numeric, never silently skipped
+        or wrongly rejected.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type.
+
+        Returns:
+            An SQL expression yielding the column as a numeric value.
+
+        Example:
+            assert SqliteDialect().numeric_value_sql('"x"', "integer") == '"x"'
+        """
+        ...
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Return an expression whose distinct count is case- and space-sensitive.
 

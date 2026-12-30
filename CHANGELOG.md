@@ -179,6 +179,24 @@ Dates are the merge dates on `main`.
   join; `thresholds` tier the total discrepancy count, and `sample_rows`
   adds one bounded `LIMIT 5` sample query. Parity task DQT-10; held by
   `tests/unit/sql/test_key_diff_rule.py`.
+- **Rich profiling: type-gated counters and opt-in format-pattern mining.**
+  The profiler moves from the basic five statistics toward fg-data-profiling /
+  DataCleaner depth WITHOUT breaking the single-pass-per-table invariant
+  (parity DQT-11): the same single aggregate SELECT now also computes,
+  type-gated — numeric columns `zero_count`, `negative_count` and the
+  dialect's `stddev` (PostgreSQL `STDDEV_SAMP`, SQL Server `STDEV`, sample;
+  SQLite reports `None` rather than passing a population figure off as the
+  same statistic), text columns `empty_string_count`, `min_length`,
+  `max_length`. `ProfilingConfig.extract_patterns` (default off, frozen with
+  a dated comment) enables bounded format-pattern mining: each text column's
+  sampled values become fixed-width character-class masks, the most common
+  five riding on `ColumnResult.patterns`. The masks tell Persian/Arabic-Indic
+  digits (`۹`) from ASCII digits (`9`) and Persian/Arabic letters (`ف`)
+  from ASCII letters (`A`), so a column mixing the encodings — a bug common
+  in Iranian databases — shows as two masks, a visual finding. Mining is off
+  by default because it samples (adds statements); the single-pass profile
+  stays one query per table. Parity task DQT-11; held by
+  `tests/unit/sql/test_rich_profiling.py`.
 
 ## [1.17.0] — 2026-12-28
 

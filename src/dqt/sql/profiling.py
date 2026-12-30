@@ -141,6 +141,22 @@ class ColumnProfile:
         distinct_is_approximate: Whether *distinct_count* is an estimate.
             Set from what the engine actually did, not from what was asked
             for, so a request an engine cannot honour reads as exact.
+        zero_count: Count of ``0`` values (numeric columns; parity DQT-11),
+            or ``None`` for a type that does not suit it.
+        negative_count: Count of values below zero (numeric columns).
+        stddev_value: Standard deviation (numeric columns), or ``None``.
+            PostgreSQL and SQL Server give a **sample** deviation; SQLite
+            has no genuine one and reports ``None`` rather than passing a
+            population figure off as the same statistic.
+        empty_string_count: Count of ``''`` values (text columns).
+        min_length: Shortest value's character count (text columns).
+        max_length: Longest value's character count (text columns).
+        format_patterns: The most common character-class masks of a text
+            column's sampled values (parity DQT-11), each
+            ``{"pattern": mask, "count": n}``, or ``None`` when
+            ``extract_patterns`` is off or the column is not text. The
+            Persian-vs-ASCII digit split is visible here: ``۹۹۹۹`` and
+            ``9999`` are different masks.
 
     Example:
         profile = ColumnProfile(
@@ -164,6 +180,18 @@ class ColumnProfile:
     distinct_count: int | None = None
     normalized_distinct_count: int | None = None
     distinct_is_approximate: bool = False
+    # Parity DQT-11: type-gated counters, computed in the same single
+    # aggregate SELECT. Each is None for a column its type does not suit
+    # (or an empty table, where the aggregate is NULL) -- absent, not zero.
+    zero_count: int | None = None
+    negative_count: int | None = None
+    stddev_value: float | None = None
+    empty_string_count: int | None = None
+    min_length: int | None = None
+    max_length: int | None = None
+    # Parity DQT-11: opt-in format-pattern mining (extract_patterns). None
+    # unless the column is text and mining ran.
+    format_patterns: list[dict[str, Any]] | None = None
 
 
 @dataclass(slots=True)
@@ -195,6 +223,95 @@ class TableProfile:
     row_count: int
     columns: list[ColumnProfile]
     sampling: dict[str, object] | None = None
+
+
+#: How many values a text column samples when format-pattern mining runs
+#: (parity DQT-11). Bounded so the opt-in cost stays flat no matter how wide
+#: the table is; ``extract_patterns`` is off by default, so this never runs
+#: unless asked.
+_PATTERN_SAMPLE_LIMIT = 1000
+
+#: How many of the most common masks a column's profile keeps.
+_PATTERN_TOP_N = 5
+
+
+def _char_class(ch: str) -> str:
+    """One character's format class (parity DQT-11).
+
+    An ASCII letter becomes ``A``, an ASCII digit ``9``, a
+    Persian/Arabic-Indic digit ``۹`` (U+06F9), a Persian/Arabic
+    letter ``ف`` (U+0641); whitespace and punctuation are returned
+    unchanged. Digits are tested before letters because the Arabic block
+    holds both, and a digit misread as a letter would collapse the very
+    distinction this exists to surface.
+
+    Args:
+        ch: A single character.
+
+    Returns:
+        The character's class marker, or the character itself.
+
+    Example:
+        assert _char_class("۹") == "۹"
+    """
+    if ch.isspace():
+        return ch
+    if "a" <= ch <= "z" or "A" <= ch <= "Z":
+        return "A"
+    if "0" <= ch <= "9":
+        return "9"
+    # Arabic-Indic (U+0660-U+0669) and Extended Arabic-Indic / Persian
+    # (U+06F0-U+06F9) digits, before the wider Arabic letter block.
+    if "\u0660" <= ch <= "\u0669" or "\u06f0" <= ch <= "\u06f9":
+        return "\u06f9"
+    # The Arabic block (covers the Persian پ چ ژ گ) and Arabic Supplement.
+    if "\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f":
+        return "\u0641"
+    return ch
+
+
+def _format_mask(value: str) -> str:
+    """Map one string to its fixed-width character-class format mask.
+
+    Each character becomes its class (see :func:`_char_class`), so the
+    structure survives: a Persian date reads ``۹۹۹۹/۹۹/۹۹`` and a code
+    ``AAA-9999``. The ASCII-vs-Persian digit split (``9`` vs ``۹``) is the
+    point — a column mixing the two encodings yields two masks, turning the
+    mixed-encoding bug common in Iranian databases into a visual finding.
+
+    Args:
+        value: One sampled string value.
+
+    Returns:
+        The fixed-width character-class mask.
+
+    Example:
+        assert _format_mask("abc-1234") == "AAA-9999"
+    """
+    return "".join(_char_class(ch) for ch in value)
+
+
+def _read_count(row: Any, position: int | None) -> int | None:
+    """Read one optional integer aggregate from the shared row, NULL-safe.
+
+    An aggregate over no rows is NULL -- SQLite's ``SUM``/``MIN``/``MAX``
+    over an empty set answer ``NULL``, not zero -- and a statistic the
+    column's type does not suit has no position at all. Both read as
+    ``None`` rather than a misleading zero (parity DQT-11).
+
+    Args:
+        row: The single row the aggregate query returned.
+        position: The statistic's position, or None when not asked for.
+
+    Returns:
+        The integer value, or ``None``.
+
+    Example:
+        assert _read_count((5, None), 0) == 5
+    """
+    if position is None or row[position] is None:
+        return None
+    return int(row[position])
 
 
 @dataclass(slots=True)
@@ -232,6 +349,14 @@ class _ColumnPlan:
     distinct: int | None = None
     normalized_distinct: int | None = None
     distinct_is_approximate: bool = False
+    # Parity DQT-11: positions of the type-gated counters, each None when
+    # the column's type does not suit it (so it was never appended).
+    zero_count: int | None = None
+    negative_count: int | None = None
+    stddev: int | None = None
+    empty_string_count: int | None = None
+    min_length: int | None = None
+    max_length: int | None = None
 
     def read(self, row: Any, row_count: int) -> ColumnProfile:
         """Build this column's profile from the shared aggregate row.
@@ -262,6 +387,14 @@ class _ColumnPlan:
             distinct_count=distinct,
             normalized_distinct_count=folded,
             distinct_is_approximate=self.distinct_is_approximate,
+            zero_count=_read_count(row, self.zero_count),
+            negative_count=_read_count(row, self.negative_count),
+            stddev_value=(
+                None if self.stddev is None or row[self.stddev] is None else float(row[self.stddev])
+            ),
+            empty_string_count=_read_count(row, self.empty_string_count),
+            min_length=_read_count(row, self.min_length),
+            max_length=_read_count(row, self.max_length),
         )
 
 
@@ -428,6 +561,34 @@ class SqlProfiler:
         if self._dialect.supports_mean(column.data_type):
             plan.mean = len(expressions)
             expressions.append(self._dialect.mean_expression(quoted, column.data_type))
+            # Parity DQT-11: the numeric counters and the dialect's stddev
+            # ride this same single SELECT -- expressions, not queries, so
+            # the single-pass invariant holds. The column is read through
+            # numeric_value_sql, so a type needing a cast (PostgreSQL's money
+            # -- no STDDEV_SAMP and no `= 0` operator) is cast to a numeric
+            # first. SQLite's stddev_sql is None (no genuine stddev), so no
+            # expression is appended there.
+            numeric = self._dialect.numeric_value_sql(quoted, column.data_type)
+            plan.zero_count = len(expressions)
+            expressions.append(f"SUM(CASE WHEN {numeric} = 0 THEN 1 ELSE 0 END)")
+            plan.negative_count = len(expressions)
+            expressions.append(f"SUM(CASE WHEN {numeric} < 0 THEN 1 ELSE 0 END)")
+            stddev = self._dialect.stddev_sql(numeric)
+            if stddev is not None:
+                plan.stddev = len(expressions)
+                expressions.append(stddev)
+
+        if self._dialect.is_text_type(column.data_type):
+            # Parity DQT-11: the text counters and the character-length
+            # bounds, in the same single SELECT. char_length_sql carries
+            # each engine's honest character count (DQT-03).
+            plan.empty_string_count = len(expressions)
+            expressions.append(f"SUM(CASE WHEN {quoted} = '' THEN 1 ELSE 0 END)")
+            length = self._dialect.char_length_sql(quoted)
+            plan.min_length = len(expressions)
+            expressions.append(f"MIN({length})")
+            plan.max_length = len(expressions)
+            expressions.append(f"MAX({length})")
 
         # Distinct counting asks a question of its own: some types cannot be
         # compared for equality at all (PostgreSQL's json, geometric types;
@@ -583,6 +744,11 @@ class SqlProfiler:
         # than no rows; reading it as "no result" would make row_count wrong.
         row_count = int(row[0])
         columns = [plan.read(row, row_count) for plan in plans]
+        # Parity DQT-11: opt-in format-pattern mining. Only when asked does
+        # this add statements — the contract's hard invariant is that
+        # extract_patterns off costs zero extra queries per table.
+        if self._profiling.extract_patterns:
+            self._mine_patterns(conn, table, columns)
         return TableProfile(
             schema_name=table.schema_name,
             table_name=table.table_name,
@@ -590,3 +756,45 @@ class SqlProfiler:
             columns=columns,
             sampling=sampling,
         )
+
+    def _mine_patterns(
+        self, conn: Any, table: DiscoveredTable, columns: list[ColumnProfile]
+    ) -> None:
+        """Attach character-class format masks to the table's text columns.
+
+        Parity DQT-11. Called only when ``extract_patterns`` is on, so the
+        default profile costs no extra statement. Each text column gets one
+        bounded sample of its non-NULL values; every value becomes a
+        fixed-width character-class mask, and the most common
+        ``_PATTERN_TOP_N`` ride on the column's profile. The ASCII-vs-Persian
+        digit split (``9`` vs ``۹``) is preserved, so a column
+        mixing the two encodings shows two masks instead of one.
+
+        Args:
+            conn: Open connection to the profiled database.
+            table: The table being profiled.
+            columns: The column profiles, mutated in place.
+
+        Example:
+            profiler._mine_patterns(conn, table, columns)
+        """
+        table_ref = self._dialect.qualified_identifier(table.schema_name, table.table_name)
+        for column, profile in zip(table.columns, columns, strict=True):
+            if not self._dialect.is_text_type(column.data_type):
+                continue
+            quoted = self._dialect.quote_identifier(column.column_name)
+            statement = self._dialect.limited_select_sql(
+                table_ref,
+                [quoted],
+                where_clause=f"{quoted} IS NOT NULL",
+                limit=_PATTERN_SAMPLE_LIMIT,
+            )
+            rows = conn.execute(statement).fetchall()
+            counts: dict[str, int] = {}
+            for row in rows:
+                value = row[0]
+                if isinstance(value, str):
+                    mask = _format_mask(value)
+                    counts[mask] = counts.get(mask, 0) + 1
+            top = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:_PATTERN_TOP_N]
+            profile.format_patterns = [{"pattern": mask, "count": count} for mask, count in top]

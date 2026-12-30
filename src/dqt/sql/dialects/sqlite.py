@@ -848,6 +848,46 @@ class SqliteDialect:
         """
         return f"LENGTH({column_sql})"
 
+    def stddev_sql(self, quoted_column: str) -> str | None:
+        """Report that SQLite has no genuine standard deviation.
+
+        SQLite has no built-in ``STDDEV``. The single-pass population form
+        ``SQRT(AVG(x*x) - AVG(x)*AVG(x))`` would answer a *different*
+        question from the sample deviations PostgreSQL and SQL Server give,
+        so passing it off as the same statistic would be exactly the
+        wrong-number-wears-a-real-label failure this profiler refuses. The
+        honest answer is ``None``; the profile records the absence rather
+        than filling it with a differently-defined number.
+
+        Args:
+            quoted_column: An already-quoted column reference (unused).
+
+        Returns:
+            ``None``.
+
+        Example:
+            assert SqliteDialect().stddev_sql('"x"') is None
+        """
+        return None
+
+    def numeric_value_sql(self, quoted_column: str, data_type: str) -> str:
+        """Return the column unchanged.
+
+        SQLite has no money-like type that needs a cast before the numeric
+        counters and spread touch it; every numeric type is used as-is.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+            data_type: The column's declared type (unused).
+
+        Returns:
+            The column reference, unchanged.
+
+        Example:
+            assert SqliteDialect().numeric_value_sql('"x"', "integer") == '"x"'
+        """
+        return quoted_column
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 
