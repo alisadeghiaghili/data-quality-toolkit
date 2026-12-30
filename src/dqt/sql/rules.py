@@ -11,33 +11,40 @@ All evaluation is read-only; no data is modified.
 Supported expressions
 ---------------------
 
-+------------------+-----------------------------------------------------------+
-| Expression       | Checks                                                    |
-+==================+===========================================================+
-| ``NOT NULL``     | No NULL values in column (completeness / validity).       |
-+------------------+-----------------------------------------------------------+
-| ``UNIQUE``       | All values in column are distinct (uniqueness).           |
-+------------------+-----------------------------------------------------------+
-| ``range``        | Values fall within [min, max] (validity).                 |
-|                  | Requires ``params.min`` and/or ``params.max``.            |
-+------------------+-----------------------------------------------------------+
-| ``regex``        | Values match a regular expression (validity).             |
-|                  | Requires ``params.pattern``.                              |
-|                  | Each dialect owns how it matches: SQLite registers a       |
-|                  | Python ``re``-backed ``REGEXP`` function, PostgreSQL uses  |
-|                  | its native ``~``, and SQL Server matches natively when a   |
-|                  | probe verifies ``REGEXP_LIKE`` in the exact compiled       |
-|                  | shape; otherwise it refuses by name — never a false        |
-|                  | result.                                                    |
-+------------------+-----------------------------------------------------------+
-| ``STRING_LENGTH``| Character length within [min, max] (validity).            |
-|                  | Requires ``params.min`` and/or ``params.max``.            |
-+------------------+-----------------------------------------------------------+
-| ``WHITESPACE``   | Values failing a whitespace mode (validity).              |
-|                  | Requires ``params.mode``.                                 |
-+------------------+-----------------------------------------------------------+
++---------------------+-----------------------------------------------------------+
+| Expression          | Checks                                                    |
++=====================+============================================================
+| ``NOT NULL``        | No NULL values in column (completeness / validity).       |
++---------------------+-----------------------------------------------------------+
+| ``UNIQUE``          | All values in column are distinct (uniqueness).           |
++---------------------+-----------------------------------------------------------+
+| ``range``           | Values fall within [min, max] (validity).                 |
+|                     | Requires ``params.min`` and/or ``params.max``.            |
++---------------------+-----------------------------------------------------------+
+| ``regex``           | Values match a regular expression (validity).             |
+|                     | Requires ``params.pattern``.                              |
+|                     | Each dialect owns how it matches: SQLite registers a      |
+|                     | Python ``re``-backed ``REGEXP`` function, PostgreSQL uses |
+|                     | its native ``~``, and SQL Server matches natively when a  |
+|                     | probe verifies ``REGEXP_LIKE`` in the exact compiled      |
+|                     | shape; otherwise it refuses by name — never a false       |
+|                     | result.                                                   |
++---------------------+-----------------------------------------------------------+
+| ``STRING_LENGTH``   | Character length within [min, max] (validity).            |
+|                     | Requires ``params.min`` and/or ``params.max``.            |
++---------------------+-----------------------------------------------------------+
+| ``WHITESPACE``      | Values failing a whitespace mode (validity).              |
+|                     | Requires ``params.mode``.                                 |
++---------------------+-----------------------------------------------------------+
+| ``AGGREGATE_RANGE`` | Aggregate within [min, max] (validity).                   |
+|                     | Requires ``params.func`` (AVG/SUM/MIN/MAX) and            |
+|                     | ``params.min`` and/or ``params.max``.                     |
++---------------------+-----------------------------------------------------------+
+| ``MONOTONIC``       | Order versus ``params.order_by`` (consistency).           |
+|                     | Requires ``params.direction``.                            |
++---------------------+-----------------------------------------------------------+
 
-The closed set is sixteen expressions. The table above lists the
+The closed set is eighteen expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
 ``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``
 and ``DATE_GAP`` are table-level (one target per table), and
@@ -792,6 +799,7 @@ COUNT_BASED_EXPRESSIONS = frozenset(
         "REFERENCE",
         "STRING_LENGTH",
         "WHITESPACE",
+        "MONOTONIC",
         "UNIQUE_TOGETHER",
         "FOREIGN_KEY",
         "CONDITIONAL_NOT_NULL",
@@ -3311,6 +3319,284 @@ def _compile_whitespace_check(
     )
 
 
+#: The closed set of AGGREGATE_RANGE functions: the aggregates whose value
+# is a single number a bound can judge. COUNT is deliberately absent -- a
+# row count is ROW_COUNT's verdict, not an aggregate bound.
+_AGGREGATE_FUNCS = frozenset({"AVG", "SUM", "MIN", "MAX"})
+
+#: The closed set of MONOTONIC directions, and the comparison each one
+# turns into: a row violates when it moves against the direction relative
+# to its predecessor (the LAG value). Non-strict directions admit ties;
+# strict ones do not.
+_MONOTONIC_COMPARISONS: dict[str, str] = {
+    "increasing": "<",
+    "strictly_increasing": "<=",
+    "decreasing": ">",
+    "strictly_decreasing": ">=",
+}
+
+
+def _compile_aggregate_range(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+) -> _CompiledCheck:
+    """Compile an AGGREGATE_RANGE check: is the aggregate within [min, max]?
+
+    The aggregate rides the table's shared query shape -- one statement,
+    one scan -- and the verdict is a single finding, not a count: an
+    expression that produces no violation count has nothing to ladder, so
+    ``thresholds`` on this expression is refused by name (the guard in
+    :func:`_compile_check`). An empty table or an all-NULL column makes
+    the aggregate NULL, and that is a **named finding**, never a silent
+    pass: the NEW-P lesson FRESHNESS established, kept here.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+
+    Returns:
+        The compiled check.
+
+    Raises:
+        RuleEvaluationError: If the parameters do not describe a runnable
+            check, or the dialect refuses the aggregate over the column's
+            type.
+
+    Example:
+        check = _compile_aggregate_range("run-1", rule, 0, table, "amount", dialect, qc)
+    """
+    raw_func = rule.params.get("func")
+    func = raw_func.strip().upper() if isinstance(raw_func, str) else ""
+    if func not in _AGGREGATE_FUNCS:
+        raise RuleEvaluationError(
+            f"AGGREGATE_RANGE requires params.func from the closed set "
+            f"({', '.join(sorted(_AGGREGATE_FUNCS))}), got {raw_func!r}."
+        )
+    min_val = rule.params.get("min")
+    max_val = rule.params.get("max")
+    for name, value in (("min", min_val), ("max", max_val)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int | float)):
+            raise RuleEvaluationError(
+                f"AGGREGATE_RANGE params.{name} must be a number (or absent), got {value!r}."
+            )
+    if min_val is None and max_val is None:
+        raise RuleEvaluationError(
+            "AGGREGATE_RANGE requires at least one of params.min or params.max."
+        )
+    if min_val is not None and max_val is not None and min_val > max_val:
+        raise RuleEvaluationError(
+            f"AGGREGATE_RANGE params.min ({min_val}) is above params.max ({max_val}): "
+            "no aggregate can satisfy both."
+        )
+
+    data_type = next((c.data_type for c in table.columns if c.column_name == column_name), "")
+    supported = (
+        dialect.supports_mean(data_type)
+        if func in ("AVG", "SUM")
+        else dialect.supports_min_max(data_type)
+    )
+    if not supported:
+        raise RuleEvaluationError(
+            f"AGGREGATE_RANGE over '{column_name}' is not meaningful on {data_type} "
+            f"in this dialect: {func} is refused over this type."
+        )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+    aggregate = f"{func}({quoted_column})"
+    placeholder = dialect.parameter_placeholder
+    if min_val is not None and max_val is not None:
+        flag = (
+            f"CASE WHEN {aggregate} < {placeholder} OR {aggregate} > {placeholder} "
+            "THEN 1 ELSE 0 END"
+        )
+        binds: tuple[Any, ...] = (min_val, max_val)
+    elif min_val is not None:
+        flag = f"CASE WHEN {aggregate} < {placeholder} THEN 1 ELSE 0 END"
+        binds = (min_val,)
+    else:
+        flag = f"CASE WHEN {aggregate} > {placeholder} THEN 1 ELSE 0 END"
+        binds = (max_val,)
+
+    def decode_aggregate_range(values: Sequence[Any]) -> list[DQIssue]:
+        total, out_of_bounds, aggregate_value = int(values[0]), int(values[1] or 0), values[2]
+        if aggregate_value is None:
+            return [
+                _issue(
+                    run_id,
+                    rule,
+                    table,
+                    column_name,
+                    message=(
+                        f"AGGREGATE_RANGE: '{table.table_name}.{column_name}' {func}() "
+                        "returned no value (empty table or all NULL) -- a named finding, "
+                        "not a silent pass."
+                    ),
+                    evidence={
+                        "column": column_name,
+                        "func": func,
+                        "aggregate_value": None,
+                        "min": min_val,
+                        "max": max_val,
+                        "total_rows": total,
+                    },
+                )
+            ]
+        if out_of_bounds == 0:
+            return []
+        return [
+            _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"AGGREGATE_RANGE: '{table.table_name}.{column_name}' {func} is "
+                    f"{aggregate_value}, outside [{min_val}, {max_val}]."
+                ),
+                evidence={
+                    "column": column_name,
+                    "func": func,
+                    "aggregate_value": _json_safe_evidence_value(aggregate_value),
+                    "min": min_val,
+                    "max": max_val,
+                    "total_rows": total,
+                },
+            )
+        ]
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        qualified_table,
+        (_COUNT_STAR_SQL, flag, aggregate),
+        binds,
+        decode_aggregate_range,
+    )
+
+
+def _compile_monotonic(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str,
+    dialect: Dialect,
+    quoted_column: str,
+) -> _CompiledCheck:
+    """Compile a MONOTONIC check: does the column ascend/descend?
+
+    One window function over a derived table -- ``LAG(column) OVER (ORDER
+    BY order_column)`` -- and one aggregate pass: a row violates when it
+    moves against the direction relative to its predecessor. NULLs are
+    skipped cleanly (the comparison against NULL is UNKNOWN, and the
+    predicate's own ``prev IS NOT NULL`` guard keeps the first row out);
+    the counted set is the sampled... there is no sample: moving rows
+    would move the order, so quarantine refuses this expression by name,
+    and the filter/sample knobs are refused by the same guards that refuse
+    them elsewhere.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column.
+        dialect: Resolved dialect.
+        quoted_column: The quoted column name.
+
+    Returns:
+        The compiled check.
+
+    Raises:
+        RuleEvaluationError: If ``params.order_by`` is missing or is not a
+            column of the target table, or ``params.direction`` is outside
+            the closed set. An injection string is not a column, and says
+            so.
+
+    Example:
+        check = _compile_monotonic("run-1", rule, 0, table, "amount", dialect, qc)
+    """
+    raw_order_by = rule.params.get("order_by")
+    if not isinstance(raw_order_by, str) or not raw_order_by.strip():
+        raise RuleEvaluationError(
+            "MONOTONIC requires params.order_by: the column whose order defines the "
+            f"sequence (got {raw_order_by!r})."
+        )
+    known_columns = {c.column_name for c in table.columns}
+    if raw_order_by not in known_columns:
+        raise RuleEvaluationError(
+            f"MONOTONIC params.order_by {raw_order_by!r} is not a column of "
+            f"'{table.table_name}'. Known columns: {sorted(known_columns)}."
+        )
+    raw_direction = rule.params.get("direction")
+    if not isinstance(raw_direction, str) or raw_direction not in _MONOTONIC_COMPARISONS:
+        raise RuleEvaluationError(
+            f"MONOTONIC requires params.direction from the closed set "
+            f"({', '.join(sorted(_MONOTONIC_COMPARISONS))}), got {raw_direction!r}."
+        )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+    quoted_order_by = dialect.quote_identifier(raw_order_by)
+    previous_alias = dialect.quote_identifier("dqt_prev")
+    table_alias = dialect.quote_identifier("dqt_monotonic")
+    from_clause = (
+        f"(SELECT {quoted_column}, LAG({quoted_column}) OVER (ORDER BY {quoted_order_by}) "
+        f"AS {previous_alias} FROM {qualified_table}) AS {table_alias}"
+    )
+    comparison = _MONOTONIC_COMPARISONS[raw_direction]
+    condition = f"{previous_alias} IS NOT NULL AND {quoted_column} {comparison} {previous_alias}"
+
+    def decode_monotonic(values: Sequence[Any]) -> list[DQIssue]:
+        total, violations = int(values[0]), int(values[1] or 0)
+        if violations == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            column_name,
+            message=(
+                f"Column '{column_name}' in '{table.table_name}' has {violations} "
+                f"out-of-order value(s) for {raw_direction} (ordered by "
+                f"'{raw_order_by}') out of {total} total rows."
+            ),
+            evidence={
+                "monotonic_violation_count": violations,
+                "total_rows": total,
+                "order_by": raw_order_by,
+                "direction": raw_direction,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=violations,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        from_clause,
+        (_COUNT_STAR_SQL, f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)"),
+        (),
+        decode_monotonic,
+    )
+
+
 def _compile_regex_check(
     run_id: str,
     rule: RuleConfig,
@@ -3691,6 +3977,16 @@ def _compile_check(
             quoted_column,
             effective_table,
             filter_binds,
+        )
+
+    if expression == "AGGREGATE_RANGE":
+        return _compile_aggregate_range(
+            run_id, rule, rule_index, table, column_name, dialect, quoted_column
+        )
+
+    if expression == "MONOTONIC":
+        return _compile_monotonic(
+            run_id, rule, rule_index, table, column_name, dialect, quoted_column
         )
 
     def decode_unknown(_: Sequence[Any]) -> list[DQIssue]:

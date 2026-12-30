@@ -289,7 +289,7 @@ rules:
 Point a config file at it and pass that to `--config`. There are working
 examples in `examples/rules/`.
 
-Sixteen expressions are available; this section walks through the ones a
+Eighteen expressions are available; this section walks through the ones a
 first rule file needs. Seven apply to a **column** — `NOT NULL`, `UNIQUE`,
 `RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference list or
 table), plus `STRING_LENGTH` and `WHITESPACE` (added 2026-12-30, parity
@@ -535,9 +535,10 @@ evaluates — total rows, or the non-NULL checked count for `REFERENCE`. A
 `--fail-on error` CI gate ignores the warn tier and fails only on the fail
 tier: that split is the whole point.
 
-The ladder applies to the eleven count-based expressions (`NOT NULL`,
+The ladder applies to the twelve count-based expressions (`NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`, `WHITESPACE`,
-`UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `DATE_GAP`) —
+`MONOTONIC`, `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`,
+`DATE_GAP`) —
 percent bounds are refused for the three table-level expressions whose
 aggregates compute no row count (`DATE_GAP` excepted: its denominator is
 the business days in the span). The rest have their own knob
@@ -579,8 +580,9 @@ every count zero, and zero violations pass. Percent thresholds are of the
 **filtered** population — "warn at 1%" for a rule that only sees active
 rows means 1% of active rows.
 
-The filterable set is the six column-level count-based expressions
-(`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `STRING_LENGTH`, `WHITESPACE`).
+The filterable set is six of the column-level count-based expressions
+(`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `STRING_LENGTH`, `WHITESPACE`);
+`MONOTONIC` is refused, because filtering changes the sequence it judges.
 The table-level expressions and `REFERENCE` are refused by name — their
 shapes need per-fragment filter integration — rather than silently
 ignoring the key.

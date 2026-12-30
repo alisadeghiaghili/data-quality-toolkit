@@ -227,10 +227,11 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly sixteen values, normalised to upper
-case and dispatched in `sql/rules.py`: seven column-level — `NOT NULL`,
+The `expression` field accepts exactly eighteen values, normalised to upper
+case and dispatched in `sql/rules.py`: nine column-level — `NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH` and `WHITESPACE`
-(added 2026-12-30, parity DQT-03) — seven table-level
+(added 2026-12-30, parity DQT-03), `AGGREGATE_RANGE` and `MONOTONIC`
+(added 2026-12-30, parity DQT-04) — seven table-level
 (`TABLE_LEVEL_EXPRESSIONS`) — `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
 `CONDITIONAL_NOT_NULL`, the three added 2026-12-13 (parity Phase 1.3a):
 `FRESHNESS` (newest timestamp vs `max_age` + `unit`, minute/hour/day; naive

@@ -74,6 +74,10 @@ SemanticType = Literal[
     "iranian_mobile_number",
     "iranian_landline_number",
     "shamsi_date",
+    "uuid",
+    "ipv4_address",
+    "url",
+    "iso_currency",
     "unknown",
 ]
 
@@ -126,6 +130,31 @@ _IBAN_SHAPE = re.compile(r"[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}")
 _IRANIAN_MOBILE_SHAPE = re.compile(r"09[0-9]{9}")
 _IRANIAN_LANDLINE_SHAPE = re.compile(r"0[1-8][0-9]{9}")
 _SHAMSI_DATE_SHAPE = re.compile(r"([0-9]{4})([/-])([0-9]{2})\2([0-9]{2})")
+# UUID (RFC 4122 §4.1.2): the canonical textual form -- 32 hex digits
+# grouped 8-4-4-4-12 with hyphens. The version/variant nibbles are not
+# interpreted; the shape is what a column either holds or does not.
+_UUID_SHAPE = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+)
+# One IPv4 octet, no leading zeros: 25[0-5] | 2[0-4]d | 1dd | [1-9]d | d.
+# The no-leading-zero rule is deliberate: "010.0.0.1" reads as octal in
+# some parsers, and a validator that guesses octal lies about what it
+# accepted.
+_IPV4_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])"
+_IPV4_SHAPE = re.compile(_IPV4_OCTET + r"(?:\." + _IPV4_OCTET + r"){3}")
+# The pragmatic URL shape: closed schemes, a host of dot-separated
+# alphanumeric labels (at least one dot, so bare "localhost" is out), an
+# optional port, an optional whitespace-free path/query/fragment.
+_URL_SHAPE = re.compile(
+    r"(?:https?|ftp)://"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?::[0-9]{1,5})?"
+    r"(?:[/?#][^\s]*)?"
+)
+# ISO 4217's code shape: three uppercase letters. The active-code register
+# is deliberately not embedded here -- see is_iso_currency_code.
+_ISO_CURRENCY_SHAPE = re.compile(r"[A-Z]{3}")
 _EMAIL_SHAPE = re.compile(
     r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
     r"(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
@@ -492,6 +521,98 @@ def is_email_address(value: str) -> bool:
     return bool(_EMAIL_SHAPE.fullmatch(value))
 
 
+def is_uuid(value: str) -> bool:
+    """Report whether *value* has the shape of a UUID (RFC 4122 §4.1.2).
+
+    The canonical textual form: 32 hex digits grouped 8-4-4-4-12 with
+    hyphens, hex digits case-insensitive. The version and variant nibbles
+    are not interpreted -- a column of structurally valid UUIDs is a UUID
+    column whatever its version nibble says.
+
+    Args:
+        value: The candidate value.
+
+    Returns:
+        ``True`` when the value matches the canonical form in full.
+
+    Example::
+
+        is_uuid("550e8400-e29b-41d4-a716-446655440000")   # -> True
+    """
+    return bool(_UUID_SHAPE.fullmatch(value))
+
+
+def is_ipv4_address(value: str) -> bool:
+    """Report whether *value* is a dotted-decimal IPv4 address.
+
+    Four octets 0..255 (RFC 1123 §11), no leading zeros: "010.0.0.1" is
+    refused because some parsers read it as octal. Only ASCII digits count
+    -- a Persian-digit address is not an IPv4 address (the module's
+    standing ``[0-9]`` contract).
+
+    Args:
+        value: The candidate value.
+
+    Returns:
+        ``True`` when the value is four octets in range.
+
+    Example::
+
+        is_ipv4_address("192.168.1.1")   # -> True
+        is_ipv4_address("256.1.1.1")     # -> False
+    """
+    return bool(_IPV4_SHAPE.fullmatch(value))
+
+
+def is_url(value: str) -> bool:
+    """Report whether *value* has the shape of a URL.
+
+    The pragmatic shape, deliberately not RFC 3986 in full: an
+    ``http``/``https``/``ftp`` scheme, ``://``, a host of dot-separated
+    alphanumeric labels (hyphens allowed inside a label; at least one dot,
+    so bare ``localhost`` is out of scope), an optional ``:port``, and an
+    optional path/query/fragment carrying no whitespace. This is a shape
+    check, not a reachability check, and it validates no TLD against any
+    list.
+
+    Args:
+        value: The candidate value.
+
+    Returns:
+        ``True`` when the value matches the shape in full.
+
+    Example::
+
+        is_url("https://example.com/x?q=1")   # -> True
+    """
+    return bool(_URL_SHAPE.fullmatch(value))
+
+
+def is_iso_currency_code(value: str) -> bool:
+    """Report whether *value* has the shape of an ISO 4217 currency code.
+
+    Three uppercase letters -- the code *shape*. The standard's
+    active-code register is deliberately not embedded: a copy would be a
+    snapshot that rots silently (a code the register adds after the copy
+    would be refused), and refusing a real code is the worse failure for a
+    data-quality tool. The validator answers "looks like an ISO 4217
+    code"; "XYZ" passes that question, and the boundary is pinned by a
+    test rather than hidden in prose.
+
+    Args:
+        value: The candidate value.
+
+    Returns:
+        ``True`` when the value is three ASCII uppercase letters.
+
+    Example::
+
+        is_iso_currency_code("USD")   # -> True
+        is_iso_currency_code("usd")   # -> False
+    """
+    return bool(_ISO_CURRENCY_SHAPE.fullmatch(value))
+
+
 # ---------------------------------------------------------------------------
 # Detector registry and column-name hints
 # ---------------------------------------------------------------------------
@@ -507,6 +628,10 @@ _DETECTORS: tuple[tuple[SemanticType, Callable[[str], bool]], ...] = (
     ("iranian_landline_number", is_iranian_landline_number),
     ("email", is_email_address),
     ("shamsi_date", is_shamsi_date),
+    ("uuid", is_uuid),
+    ("ipv4_address", is_ipv4_address),
+    ("url", is_url),
+    ("iso_currency", is_iso_currency_code),
 )
 
 # Substring hints checked in order against the squashed column name, so the
@@ -532,6 +657,15 @@ _COLUMN_NAME_HINTS: tuple[tuple[str, SemanticType], ...] = (
     ("phone", "iranian_landline_number"),
     ("shamsi", "shamsi_date"),
     ("jalali", "shamsi_date"),
+    # No bare "ip" hint: it would substring-match "description". The
+    # specific spellings carry the hint instead.
+    ("uuid", "uuid"),
+    ("ipv4", "ipv4_address"),
+    ("ipaddress", "ipv4_address"),
+    ("website", "url"),
+    ("url", "url"),
+    ("currency", "iso_currency"),
+    ("ccy", "iso_currency"),
 )
 
 
@@ -757,9 +891,13 @@ __all__ = [
     "classify_column_name",
     "classify_value",
     "is_email_address",
+    "is_ipv4_address",
     "is_iranian_landline_number",
     "is_iranian_mobile_number",
+    "is_iso_currency_code",
     "is_shamsi_date",
+    "is_url",
+    "is_uuid",
     "is_valid_iban",
     "is_valid_iranian_national_id",
     "is_valid_sheba",
