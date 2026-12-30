@@ -124,9 +124,12 @@ without one.
   type-gated counters — zeros / negatives / stddev for numeric, empty-string
   counts and length bounds for text — and `extract_patterns` opt-in
   character-class format masks that keep Persian digits distinct from ASCII).
-  Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
-  `test_schema_discovery.py`, `test_profiling_cost.py`,
-  `test_rich_profiling.py`.
+  Dependency discovery is opt-in beside it (parity DQT-12, 2026-12-30:
+  `sql/dependencies.py`, clean-room set-based UCC and `X -> Y` FD discovery
+  with g1 violation counts, bounded by `max_fd_columns`; NULLs not
+  special-cased in v1). Held by `tests/unit/sql/test_profiling.py`,
+  `test_diagnostics.py`, `test_schema_discovery.py`, `test_profiling_cost.py`,
+  `test_rich_profiling.py`, `test_dependency_discovery.py`.
 - **Rules engine** — twenty-three expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
@@ -253,7 +256,12 @@ without one.
   `exit_codes.py`, `exceptions.py`. Held by `test_exit_codes.py`,
   `test_cli_exit_codes.py`, `test_exception_hierarchy.py`.
 - **Monitoring and drift** — `sql/monitoring.py` compares a run against the
-  stored previous one and reports falls only. Held by `test_drift_detection.py`.
+  stored previous one and reports falls only. Since parity DQT-12 it also
+  carries `compare_runs(store, base_run_id, target_run_id)`: a two-run diff
+  (schema, row counts, column stats, issues appeared vs resolved) read from
+  the store, rendered bilingually by `reports.render_diff_html` and surfaced
+  as `dqt diff-runs`. Held by `test_drift_detection.py`,
+  `test_run_comparison.py`.
 - **Six quality dimensions** — completeness, uniqueness, validity,
   timeliness, referential_integrity and consistency are all emitted. (This
   bullet read "accuracy" until 2026-12-13; the closed set in
@@ -286,22 +294,27 @@ without one.
   `tests/unit/test_odcs_contracts.py`.
 - **Bridges** — `missingly` behind `bridges/`, optional; DQT is fully usable
   without it. Held by `tests/unit/bridges/`.
-- **CLI** — `dqt profile`, `dqt check`, `dqt serve` and `dqt suggest-rules`,
-  each executed end-to-end against a real SQLite file with its exit code
-  checked, not only through the test suite. `suggest-rules` (added
-  2026-12-13, parity Phase 1.4; store mode and YAML output added 2026-12-21,
-  parity follow-ups) derives candidate rules from a profile — NOT NULL for
-  complete columns, UNIQUE for keys, REFERENCE for string enums, RANGE for
-  numeric bounds — and writes a file for review; nothing is applied. Since
-  1.16.0 it also derives from a run store (`--from-store`: the most recent
-  run's stored statistics, no enum suggestions — the store holds
-  measurements, not values) and writes JSON or YAML (`--format`, or inferred
-  from a `.yaml`/`.yml` output path). `check` and `profile` also export the
-  whole run as machine-readable JSON (`--json-out`, added 2026-12-14, parity
-  Phase 1.6a), and the HTML report carries a Rule Verdicts section with the
-  threshold tiers. Held by `tests/unit/test_suggest_rules.py`,
-  `tests/unit/test_suggest_store_format.py` and
-  `tests/unit/sql/test_run_export.py`.
+- **CLI** — `dqt profile`, `dqt check`, `dqt serve`, `dqt suggest-rules` and
+  `dqt diff-runs`, each executed end-to-end against a real SQLite file with
+  its exit code checked, not only through the test suite. `suggest-rules`
+  (added 2026-12-13, parity Phase 1.4; store mode and YAML output added
+  2026-12-21, parity follow-ups) derives candidate rules from a profile —
+  NOT NULL for complete columns, UNIQUE for keys, REFERENCE for string enums,
+  RANGE for numeric bounds — and writes a file for review; nothing is
+  applied. Since 1.16.0 it also derives from a run store (`--from-store`:
+  the most recent run's stored statistics, no enum suggestions — the store
+  holds measurements, not values) and writes JSON or YAML (`--format`, or
+  inferred from a `.yaml`/`.yml` output path). Since parity DQT-12
+  (2026-12-30) `--discover-dependencies` adds `UNIQUE_TOGETHER` candidates
+  for composite keys found by discovery (live mode only), and `diff-runs`
+  compares two stored runs as a text summary or a bilingual HTML diff
+  (`--language fa` renders right-to-left) — an inspection command, not a
+  gate. `check` and `profile` also export the whole run as machine-readable
+  JSON (`--json-out`, added 2026-12-14, parity Phase 1.6a), and the HTML
+  report carries a Rule Verdicts section with the threshold tiers. Held by
+  `tests/unit/test_suggest_rules.py`, `tests/unit/test_suggest_store_format.py`,
+  `tests/unit/sql/test_run_export.py` and
+  `tests/unit/sql/test_run_comparison.py`.
 - **Outbound alerts** — webhook actions with a trigger ladder (`all` /
   `on_failure` / `on_critical_failure` / `warning`), a bounded JSON payload,
   and URL masking so a webhook token never reaches a log. Stdlib-only. Held

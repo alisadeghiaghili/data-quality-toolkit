@@ -119,6 +119,12 @@ computed with SQL, against the live database, without extracting the data.
   (or, with `--from-store`, what the most recent run stored) and proposes
   the rules that would keep it measured: a file for a human to review,
   never applied, in JSON or YAML.
+- **Candidate key discovery** — opt-in
+  (`ProfilingConfig.discover_dependencies`, or
+  `suggest-rules --discover-dependencies`) clean-room SQL discovery of
+  unique column combinations and `X -> Y` functional dependencies (g1
+  violation counts), fed into the suggestions as `UNIQUE_TOGETHER`
+  candidates for discovered composite keys.
 - **Contract conversion** — `dqt.contracts` converts Open Data Contract
   Standard (v3) documents to DQT rules and back, for the seven checks the
   expressions can carry; an unsupported check — or a rule the check shapes
@@ -128,6 +134,9 @@ computed with SQL, against the live database, without extracting the data.
 - **Monitoring** — every metric records how far it moved since the previous
   run. A **fall** past a configured tolerance is reported; an improvement never
   is, and a metric seen for the first time has no drift rather than zero drift.
+  Two stored runs can also be diffed end to end — `compare_runs`, surfaced as
+  `dqt diff-runs` — schema changes, row-count and column-stat deltas, and
+  issues appeared versus resolved, as a bilingual EN/FA HTML page.
 - **Reporting** — a self-contained HTML report, **bilingual EN/FA**
   (`--language fa` renders it right-to-left), with score bars, severity
   badges, per-rule verdicts and sample failing rows, a machine-readable JSON
@@ -192,13 +201,21 @@ dqt check   --dsn "..." --rules rules.yaml          # rules only, for CI
 dqt serve   --store dqt_runs.db                     # the read-only dashboard
 dqt suggest-rules --dsn "..." --output rules.json   # candidate rules to review
 dqt suggest-rules --from-store --output rules.yaml  # same, from a run store
+dqt diff-runs --base RUN_A --target RUN_B           # what changed between two runs
 ```
 
 `suggest-rules` reads what a profile measured — or, with `--from-store`,
 the most recent run's stored statistics, which cannot carry enum suggestions
 because the store holds measurements, not values — and proposes the rules
 that would keep it measured. The review file is JSON or YAML (`--format`, or
-inferred from a `.yaml`/`.yml` output path); nothing is applied.
+inferred from a `.yaml`/`.yml` output path); nothing is applied. With
+`--discover-dependencies` it also proposes `UNIQUE_TOGETHER` candidates for
+composite keys found by dependency discovery (live profiling mode only).
+
+`dqt diff-runs` compares two stored runs and prints a text summary, or with
+`--output` writes a bilingual HTML diff (`--language fa` renders it
+right-to-left). It is an inspection command, not a gate: it exits 0 whenever
+the comparison worked, and 3 only when a named run is not in the store.
 
 `dqt serve` binds `127.0.0.1` and **refuses** any address other machines can
 reach, unless told that something authenticates in front of it. The dashboard

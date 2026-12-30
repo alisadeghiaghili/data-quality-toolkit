@@ -197,6 +197,32 @@ Dates are the merge dates on `main`.
   by default because it samples (adds statements); the single-pass profile
   stays one query per table. Parity task DQT-11; held by
   `tests/unit/sql/test_rich_profiling.py`.
+- **Candidate key discovery in SQL, and run-to-run diff.** Parity task
+  DQT-12, two halves. *Discovery*: `ProfilingConfig.discover_dependencies`
+  (default off, frozen with a dated comment) turns on clean-room set-based
+  discovery in the new `dqt.sql.dependencies` — single-column and two-column
+  unique column combinations (`COUNT(*)` equals the distinct-combination
+  count) and `X -> Y` functional dependencies measured by the g1 violation
+  ratio (the distinct `(X, Y)` pairs beyond the one each `X` is allowed;
+  zero means the dependency holds). Bounded by `max_fd_columns` (default
+  15): the discovery functions refuse a wider table by name, and the
+  profiler skips it rather than failing the whole profile, because the pair
+  scan is quadratic. `dqt suggest-rules --discover-dependencies` (and
+  `suggest_rules(discover_dependencies=True)`) adds a `UNIQUE_TOGETHER`
+  candidate for every discovered composite key — the one suggestion the
+  per-column derive cannot make, because it sees one column at a time.
+  NULLs are not special-cased in v1; the module docstring states the
+  caveat. *Comparison*: `compare_runs(store, base_run_id, target_run_id)`
+  diffs two stored runs — schema additions/removals, row-count deltas,
+  per-column score/null/distinct/min/max deltas (a declined distinct count
+  is absent, never zero), and newly appeared versus resolved issues keyed
+  by `(rule, schema, table, column, dimension)` rather than the per-run id
+  — read from the store, never the live database, and refusing an unstored
+  run by name. Rendered as a bilingual EN/FA HTML diff or printed as a text
+  summary by `dqt diff-runs --base ... --target ...`; an inspection command,
+  not a gate (exit 3 only when a run is not stored). Held by
+  `tests/unit/sql/test_dependency_discovery.py` and
+  `tests/unit/sql/test_run_comparison.py`.
 
 ## [1.17.0] — 2026-12-28
 
