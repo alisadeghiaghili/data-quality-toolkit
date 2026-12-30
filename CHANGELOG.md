@@ -112,6 +112,25 @@ Dates are the merge dates on `main`.
   empty tables (the NEW-P lesson), and ladder thresholds with a real
   denominator. Parity task DQT-06; held by
   `tests/unit/sql/test_cross_table_rules.py`.
+- **SCHEMA_SPEC: the zero-query spec comparison, and the ODCS v3
+  contract converter.** The closed set grows from twenty-one to
+  twenty-two: `SCHEMA_SPEC` compares the discovered columns against
+  `params.expected_columns` (`{col: {"type"?: str, "nullable"?: bool}}`
+  plus `allow_extra_columns`) with **zero SQL queries** — the verdict is
+  computed from the discovery pass the run already paid for, the shape
+  `SCHEMA_MATCH` established; unknown keys inside a spec entry are
+  refused by name (a typo'd key is never silently ignored). The new
+  `dqt.contracts` module converts between the Open Data Contract Standard
+  (v3) and `list[RuleConfig]` — stdlib plus the existing YAML loader only
+  — for the seven checks DQT's expressions can carry (`not_null`,
+  `unique`, `range`, `regex`, `freshness`, `row_count`, `schema_spec`);
+  an unsupported ODCS check (a custom-SQL check, most dangerously) and an
+  unexpressible DQT rule (coded sentinels, `MONOTONIC`, …) are both
+  refused loudly by name rather than silently dropped (the NEW-Q rule, in
+  both directions). A rule that survives `export -> import` comes back
+  equal. Parity task DQT-07; held by
+  `tests/unit/sql/test_schema_spec_rule.py` (a CountingConnection proves
+  zero queries) and `tests/unit/test_odcs_contracts.py`.
 
 ## [1.17.0] — 2026-12-28
 

@@ -57,13 +57,19 @@ Supported expressions
 |                     | Requires ``params.child_table`` and ``join_keys``;        |
 |                     | ``min_children`` (default 1) is bound, never text.        |
 +---------------------+-----------------------------------------------------------+
+| ``SCHEMA_SPEC``     | Table matches its declared column spec.                   |
+|                     | Requires ``params.expected_columns``; zero queries.       |
++---------------------+-----------------------------------------------------------+
 
-The closed set is twenty-one expressions. The table above lists the
+The closed set is twenty-two expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
 ``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``,
-``DATE_GAP``, ``TEMPORAL_WINDOW`` and ``PARENT_COVERAGE`` are table-level
-(one target per table). The last two (added 2026-12-30, parity DQT-06)
-join the target against a second table discovered by name:
+``DATE_GAP``, ``TEMPORAL_WINDOW``, ``PARENT_COVERAGE`` and
+``SCHEMA_SPEC`` are table-level (one target per table). ``SCHEMA_SPEC``
+(added 2026-12-30, parity DQT-07) compares the discovered columns against
+``params.expected_columns`` with zero queries, the shape ``SCHEMA_MATCH``
+established. The parity DQT-06 pair join the target against a second
+table discovered by name:
 ``TEMPORAL_WINDOW`` asserts a child's ``event_column`` falls within the
 parent's ``[start_column, end_column]`` window -- either bound optional, a
 NULL upper bound an open interval, orphans excluded because
@@ -1594,6 +1600,9 @@ def _compile_table_check(
     if expression == "SCHEMA_MATCH":
         return _compile_schema_match(run_id, rule, rule_index, table, dialect, discovered)
 
+    if expression == "SCHEMA_SPEC":
+        return _compile_schema_spec(run_id, rule, rule_index, table, dialect)
+
     if expression == "DATE_GAP":
         return _compile_date_gap(run_id, rule, rule_index, table, dialect)
 
@@ -2618,6 +2627,157 @@ def _compile_schema_match(
     return _CompiledCheck(rule_index, table, None, qualified_table, (), (), decode_differs)
 
 
+def _compile_schema_spec(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+) -> _CompiledCheck:
+    """Compile a SCHEMA_SPEC check: does the table match its declared spec?
+
+    A pure comparison of the already-discovered column metadata against
+    ``params.expected_columns`` — no query runs at all, the shape
+    :func:`_compile_schema_match` established. The spec is
+    ``{column: {"type"?: str, "nullable"?: bool}}`` plus
+    ``allow_extra_columns`` (default False): a column the table has but
+    the spec does not name is an extra, and extras are violations unless
+    the rule says to allow them.
+
+    The type comparison follows SCHEMA_MATCH's settled semantics: the
+    leading type token (``VARCHAR(50)`` matches ``VARCHAR(100)``), because
+    lengths and precisions differ between environments without meaning a
+    different column. Unknown keys inside a spec entry are refused by
+    name — a typo'd ``typeul`` is a configuration mistake, never a key
+    that silently does nothing (NEW-Q).
+
+    Args:
+        run_id: The current run.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+
+    Returns:
+        The compiled check. Its decode returns the verdict computed at
+        compile time; the check contributes no expressions, so no query
+        runs for it.
+
+    Raises:
+        RuleEvaluationError: If the params do not describe a runnable
+            spec.
+
+    Example:
+        check = _compile_schema_spec("run-1", rule, 0, table, dialect)
+    """
+    expected = rule.params.get("expected_columns")
+    if not isinstance(expected, dict) or not expected:
+        raise RuleEvaluationError(
+            "SCHEMA_SPEC requires params.expected_columns: a non-empty object of "
+            '{column: {"type"?, "nullable"?}} — the shape the table must have.'
+        )
+    allow_extra = rule.params.get("allow_extra_columns", False)
+    if not isinstance(allow_extra, bool):
+        raise RuleEvaluationError(
+            "SCHEMA_SPEC params.allow_extra_columns must be a boolean (or absent), "
+            f"got {allow_extra!r}."
+        )
+    for column, spec in expected.items():
+        if not isinstance(column, str) or not column:
+            raise RuleEvaluationError(
+                f"SCHEMA_SPEC expected_columns keys must be non-empty column names, got {column!r}."
+            )
+        if not isinstance(spec, dict):
+            raise RuleEvaluationError(
+                f"SCHEMA_SPEC expected_columns[{column!r}] must be an object with "
+                f"optional 'type' (string) and 'nullable' (boolean) keys, got {spec!r}."
+            )
+        unknown = set(spec) - {"type", "nullable"}
+        if unknown:
+            raise RuleEvaluationError(
+                f"SCHEMA_SPEC expected_columns[{column!r}] has unknown key(s) "
+                f"{sorted(unknown)}; the spec accepts only 'type' and 'nullable' — "
+                "a typo'd key is a configuration mistake named as one, never "
+                "ignored."
+            )
+        if "type" in spec and (not isinstance(spec["type"], str) or not spec["type"]):
+            raise RuleEvaluationError(
+                f"SCHEMA_SPEC expected_columns[{column!r}].type must be a non-empty "
+                f"string, got {spec['type']!r}."
+            )
+        if "nullable" in spec and not isinstance(spec["nullable"], bool):
+            raise RuleEvaluationError(
+                f"SCHEMA_SPEC expected_columns[{column!r}].nullable must be a "
+                f"boolean, got {spec['nullable']!r}."
+            )
+
+    actual = {c.column_name: c for c in table.columns}
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected)) if not allow_extra else []
+    type_mismatches = sorted(
+        (name, spec["type"], actual[name].data_type)
+        for name, spec in expected.items()
+        if name in actual
+        and "type" in spec
+        and _type_token(spec["type"]) != _type_token(actual[name].data_type)
+    )
+    nullable_mismatches = sorted(
+        (name, spec["nullable"], actual[name].nullable)
+        for name, spec in expected.items()
+        if name in actual
+        and "nullable" in spec
+        and bool(spec["nullable"]) != bool(actual[name].nullable)
+    )
+
+    qualified_table = dialect.qualified_identifier(table.schema_name, table.table_name)
+
+    if not (missing or extra or type_mismatches or nullable_mismatches):
+
+        def decode_agrees(_: Sequence[Any]) -> list[DQIssue]:
+            return []
+
+        return _CompiledCheck(rule_index, table, None, qualified_table, (), (), decode_agrees)
+
+    issue = _issue(
+        run_id,
+        rule,
+        table,
+        None,
+        message=(
+            f"SCHEMA_SPEC: '{table.table_name}' does not match its spec: "
+            f"{len(missing)} column(s) missing, {len(extra)} extra, "
+            f"{len(type_mismatches)} type mismatch(es), "
+            f"{len(nullable_mismatches)} nullable mismatch(es)."
+        ),
+        evidence={
+            "missing_columns": missing,
+            "missing_count": len(missing),
+            "extra_columns": extra,
+            "extra_count": len(extra),
+            "type_mismatches": [
+                {"column": name, "expected_type": expected_type, "actual_type": actual_type}
+                for name, expected_type, actual_type in type_mismatches
+            ],
+            "type_mismatch_count": len(type_mismatches),
+            "nullable_mismatches": [
+                {
+                    "column": name,
+                    "expected_nullable": expected_nullable,
+                    "actual_nullable": actual_nullable,
+                }
+                for name, expected_nullable, actual_nullable in nullable_mismatches
+            ],
+            "nullable_mismatch_count": len(nullable_mismatches),
+            "allow_extra_columns": allow_extra,
+        },
+    )
+
+    def decode_differs(_: Sequence[Any]) -> list[DQIssue]:
+        return [issue]
+
+    return _CompiledCheck(rule_index, table, None, qualified_table, (), (), decode_differs)
+
+
 def _evaluation_error_issue(
     run_id: str,
     rule: RuleConfig,
@@ -3085,6 +3245,7 @@ TABLE_LEVEL_EXPRESSIONS = frozenset(
         "COLUMN_ORDER",
         "TEMPORAL_WINDOW",
         "PARENT_COVERAGE",
+        "SCHEMA_SPEC",
     }
 )
 

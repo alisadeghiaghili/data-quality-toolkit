@@ -533,11 +533,11 @@ class TestTheExpressionCountIsHeld:
     DQT-03 added ``STRING_LENGTH`` and ``WHITESPACE``; DQT-04 added
     ``AGGREGATE_RANGE`` and ``MONOTONIC``). The code side is computed
     from the engine's own sets, so a doc that disagrees with them fails
-    here rather than in a reader's head — and adding a twenty-second
+    here rather than in a reader's head — and adding a twenty-third
     expression without moving the docs fails the same way.
     """
 
-    def test_the_closed_set_holds_twenty_one_expressions(self) -> None:
+    def test_the_closed_set_holds_twenty_two_expressions(self) -> None:
         # AGGREGATE_RANGE produces a single verdict, not a violation count,
         # so it sits outside both count-based and table-level sets; the
         # union names it explicitly so the closed set has one derivable
@@ -545,9 +545,9 @@ class TestTheExpressionCountIsHeld:
         # the docs and this test move with it.
         closed = COUNT_BASED_EXPRESSIONS | TABLE_LEVEL_EXPRESSIONS | {"AGGREGATE_RANGE"}
 
-        assert len(closed) == 21, (
+        assert len(closed) == 22, (
             f"The engine's closed set holds {len(closed)} expressions; the "
-            "docs and this test say twenty-one. Update both together."
+            "docs and this test say twenty-two. Update both together."
         )
 
     def test_no_entry_document_claims_a_stale_count(self) -> None:
@@ -560,8 +560,8 @@ class TestTheExpressionCountIsHeld:
         ):
             text = (_ROOT / relative).read_text(encoding="utf-8").lower()
 
-            for stale in ("fourteen", "sixteen", "eighteen", "nineteen"):
+            for stale in ("fourteen", "sixteen", "eighteen", "nineteen", "twenty-one"):
                 assert stale not in text, (
                     f"{relative} still claims {stale} expressions; the closed set moved."
                 )
-            assert "twenty-one" in text, f"{relative} does not state the current expression count."
+            assert "twenty-two" in text, f"{relative} does not state the current expression count."

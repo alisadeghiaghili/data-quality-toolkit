@@ -125,6 +125,12 @@ SUBMODULE_API = {
     # Added 2026-12-14 for parity Phase 1.5d: the validator's own surface —
     # additive, and the module declares exactly what it promises.
     "dqt.semantic": {"SemanticFinding", "validate_rules"},
+    # Added 2026-12-30 for parity DQT-07: the ODCS v3 contract converter.
+    # Additive, and the module declares exactly what it promises. Not at
+    # the top level because it is a boundary translator: it reads and
+    # writes the Open Data Contract Standard, a format DQT consumes and
+    # produces, not a surface of a run.
+    "dqt.contracts": {"export_odcs_contract", "import_odcs_contract"},
 }
 
 
