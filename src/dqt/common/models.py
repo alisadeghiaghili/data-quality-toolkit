@@ -413,6 +413,16 @@ class ExcludedTable:
         schema_name: The excluded table's schema.
         table_name: The excluded table's name.
         reason: Human-readable why -- the include/exclude rule that dropped it.
+
+    Example::
+
+        # The pipeline records one of these per table its filters dropped;
+        # the store round-trip test asserts exactly this shape:
+        dropped = ExcludedTable(
+            schema_name="main",
+            table_name="tmp_log",
+            reason="table 'tmp_log' matches exclude_tables",
+        )
     """
 
     schema_name: str
