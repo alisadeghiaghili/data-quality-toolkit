@@ -266,8 +266,14 @@ without one.
   carries `compare_runs(store, base_run_id, target_run_id)`: a two-run diff
   (schema, row counts, column stats, issues appeared vs resolved) read from
   the store, rendered bilingually by `reports.render_diff_html` and surfaced
-  as `dqt diff-runs`. Held by `test_drift_detection.py`,
-  `test_run_comparison.py`.
+  as `dqt diff-runs`. Since parity DQT-14 (2026-12-30) it also carries
+  `anomaly_issues(...)`: the `sql/anomaly.py` statistical engine judges each
+  metric against the distribution of its last `window_size` stored runs
+  (z-score / MAD / EWMA / relative-rate / same-weekday bands, stdlib-only) and
+  stays silent below `min_history_runs` rather than inventing a verdict; the
+  trends chart draws each series' own spread as a band. Held by
+  `test_drift_detection.py`, `test_run_comparison.py`,
+  `test_anomaly_detection.py`.
 - **Six quality dimensions** — completeness, uniqueness, validity,
   timeliness, referential_integrity and consistency are all emitted. (This
   bullet read "accuracy" until 2026-12-13; the closed set in
