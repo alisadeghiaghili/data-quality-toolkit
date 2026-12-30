@@ -750,6 +750,69 @@ class MonitoringConfig(BaseModel):
     )
 
 
+class AnomalyConfig(BaseModel):
+    """When a metric moving past its *history* counts as an anomaly.
+
+    :class:`MonitoringConfig` judges a run against the previous one -- two
+    points. This judges the current run against the distribution of the last
+    ``window_size`` stored runs for the same metric, which is what a DBA
+    with months of history actually wants to know: is today's value out of
+    family, not merely different from yesterday? Strategies and direction
+    follow Deequ's ``MetricsRepository`` and Elementary's training-window
+    anomaly detection; the statistics are 100% stdlib (:mod:`statistics`),
+    because a dependency "just in case" is a repo rule.
+
+    **The honesty rule is the load-bearing half.** Fewer than
+    ``min_history_runs`` stored observations is *insufficient history*: zero
+    anomalies are emitted and the count is recorded
+    (``anomaly_insufficient_history_count``), never a verdict invented from
+    two data points. ``weekday_seasonal`` applies the same rule to the runs
+    of the current run's weekday alone.
+
+    Attributes:
+        strategy: Which statistic defines "out of family". Required -- the
+            choice is a judgement, not a default. ``"z_score"`` (mean ±
+            ``k`` × sample stdev), ``"mad"`` (median ± ``k`` × 1.4826 ×
+            MAD, robust to a prior spike that would widen a z band),
+            ``"ewma"`` (exponentially weighted moving average center),
+            ``"relative_rate"`` (change relative to the previous run),
+            ``"weekday_seasonal"`` (z-style band over the runs of the same
+            weekday).
+        k: The band multiplier for the spread strategies and the relative
+            bound for ``"relative_rate"`` (a fraction: 0.5 means "more than
+            a 50% relative change"). Note that a non-negative *fall* is
+            bounded at 1.0 relative, so ``fall_only`` under the default
+            ``k=3`` never fires on ``relative_rate`` -- lower ``k`` to
+            detect volume drops, or use ``"both"``.
+        tolerance: The smallest change worth reporting when the history has
+            no spread (stdev or MAD of zero): any move past it flags, a
+            zero move passes. ``0`` (the default) flags any move.
+        alpha: The EWMA smoothing factor, in ``(0, 1]``. Only read by
+            ``"ewma"``.
+        window_size: How many prior runs form the baseline. Defaults to 14.
+        min_history_runs: The silence threshold -- below it, no verdict. At
+            least 2: a variance band needs two observations to exist.
+        direction: ``"fall_only"`` (the default, for quality scores in
+            ``[0, 1]`` so cleaner data never alerts), ``"rise_only"``, or
+            ``"both"`` -- the last essential for row-count volume, where a
+            10x duplicate load is a *rise*.
+
+    Example::
+
+        cfg = AnomalyConfig(strategy="z_score", min_history_runs=14)
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: Literal["z_score", "mad", "ewma", "relative_rate", "weekday_seasonal"]
+    k: float = Field(default=3.0, gt=0.0)
+    tolerance: float = Field(default=0.0, ge=0.0)
+    alpha: float = Field(default=0.3, gt=0.0, le=1.0)
+    window_size: int = Field(default=14, ge=2, le=3650)
+    min_history_runs: int = Field(default=5, ge=2, le=3650)
+    direction: Literal["fall_only", "rise_only", "both"] = "fall_only"
+
+
 class ProfilingConfig(BaseModel):
     """Which column statistics to compute, and how exactly.
 
@@ -1026,6 +1089,14 @@ class DQPipelineConfig(BaseModel):
         monitoring: Optional :class:`MonitoringConfig` saying how far a
             score may fall between runs. Without it drift is measured but
             not judged.
+        anomaly: Optional :class:`AnomalyConfig` (added 2026-12-30, parity
+            DQT-14) judging the current run against the *distribution* of
+            the last ``window_size`` stored runs, not merely the previous
+            one. ``None`` (the default) leaves it off: a config written
+            before the key parses unchanged and behaves identically. When
+            given, the run also records
+            ``anomaly_insufficient_history_count`` -- the honesty rule's
+            count of metrics too young for a verdict.
         timeliness: Optional :class:`TimelinessConfig` saying how old the
             newest row may be. Without it the age is measured but not judged.
         classification: Optional :class:`ClassificationConfig` enabling
@@ -1080,6 +1151,13 @@ class DQPipelineConfig(BaseModel):
     classification: ClassificationConfig | None = None
     timeliness: TimelinessConfig | None = None
     monitoring: MonitoringConfig | None = None
+    # Added 2026-12-30 for the statistical anomaly engine (parity DQT-14).
+    # Optional and None by default -- a config written before it parses
+    # unchanged and runs identically, which is what makes it a minor rather
+    # than a break. When present it judges each monitored series against its
+    # stored history, and silence below min_history_runs is the rule, not a
+    # fallback.
+    anomaly: AnomalyConfig | None = None
     missingness: MissingnessConfig | None = None
     metric_thresholds: dict[str, float] | None = None
     rule_files: list[str] = Field(default_factory=list)

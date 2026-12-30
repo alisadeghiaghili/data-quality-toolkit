@@ -27,10 +27,19 @@ them. It reads the store, never the live database.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from dqt.common.models import DQIssue, DQMetric, MonitoringConfig
+from dqt.common.models import AnomalyConfig, DQIssue, DQMetric, MonitoringConfig
 from dqt.common.storage import RunStore
+from dqt.sql.anomaly import (
+    JudgeResult,
+    ewma_verdict,
+    mad_verdict,
+    relative_rate_verdict,
+    weekday_seasonal_verdict,
+    z_score_verdict,
+)
 
 
 def monitor(metrics: list[DQMetric], store: Any = None) -> list[DQMetric]:
@@ -211,6 +220,238 @@ def threshold_issues(
             )
         )
     return issues
+
+
+def _judge_strategy(
+    strategy: str, values: list[float], current: float, config: AnomalyConfig
+) -> JudgeResult:
+    """Dispatch one flat baseline to its strategy's judge.
+
+    ``weekday_seasonal`` is not here: it needs ``(weekday, value)`` pairs and
+    the current run's weekday, so :func:`anomaly_issues` handles it inline.
+    The four strategies here take plain float sequences.
+
+    Args:
+        strategy: The configured strategy name.
+        values: The baseline, oldest first.
+        current: The value being judged.
+        config: The anomaly configuration (k, tolerance, alpha, direction).
+
+    Returns:
+        The strategy's :class:`~dqt.sql.anomaly.JudgeResult`.
+
+    Raises:
+        ValueError: If *strategy* is not one of the four -- unreachable for a
+            typed :class:`~dqt.common.models.AnomalyConfig`, loud for a
+            hand-built one.
+
+    Example:
+        verdict = _judge_strategy("z_score", [0.9, 0.8], 0.5, config)
+    """
+    if strategy == "z_score":
+        return z_score_verdict(
+            values,
+            current,
+            k=config.k,
+            tolerance=config.tolerance,
+            direction=config.direction,
+        )
+    if strategy == "mad":
+        return mad_verdict(
+            values,
+            current,
+            k=config.k,
+            tolerance=config.tolerance,
+            direction=config.direction,
+        )
+    if strategy == "ewma":
+        return ewma_verdict(
+            values,
+            current,
+            k=config.k,
+            alpha=config.alpha,
+            tolerance=config.tolerance,
+            direction=config.direction,
+        )
+    if strategy == "relative_rate":
+        return relative_rate_verdict(values, current, k=config.k, direction=config.direction)
+    raise ValueError(
+        f"Unknown anomaly strategy {strategy!r}; weekday_seasonal is handled separately."
+    )
+
+
+def anomaly_issues(
+    store: RunStore,
+    config: AnomalyConfig,
+    run_id: str,
+    metrics: list[DQMetric],
+    *,
+    run_started_at: datetime,
+) -> tuple[list[DQIssue], dict[str, int]]:
+    """Judge this run's metrics against their stored history (parity DQT-14).
+
+    The store-wired half of :mod:`dqt.sql.anomaly`: for every monitored
+    series it loads the prior runs' observations and asks the configured
+    strategy whether the current value is out of family. Call it **before**
+    persistence, like :func:`monitor` -- the store then holds only prior
+    runs, and the current value is the metric object in hand, not a row being
+    compared against itself.
+
+    Two series kinds are monitored, and only these:
+
+    * **column-scoped dimension metrics** (a ``column_name`` and a
+      ``dimension``): the series is the dimension *score*, and an anomaly
+      becomes a ``DQIssue`` in that dimension, severity ``"warning"``.
+    * **``row_count``** (a ``metric_name`` measurement): the series is the
+      row *value*. An anomaly is **not** a ``DQIssue``: ``DQIssue.dimension``
+      is a required member of the closed six-dimension set (enforced by the
+      storage ``CHECK``), and none of the six honestly names a volume spike.
+      The verdict rides on the metric's ``metadata["anomaly"]`` instead of a
+      dishonest issue -- detected and counted, never faked into a dimension.
+
+    Table/run rollups (``metadata["scope"]``) are skipped: they share their
+    scope with the column series underneath and monitoring them too would
+    double-count.
+
+    **The honesty rule.** A series with fewer than ``min_history_runs``
+    stored observations emits no issue and is counted in
+    ``insufficient_history``; ``weekday_seasonal`` applies the same rule to
+    the runs of the current run's weekday alone. A verdict invented from two
+    data points is a false alarm dressed as statistics.
+
+    Args:
+        store: The run store holding the history.
+        config: The anomaly configuration (strategy, band, direction).
+        run_id: The current run, stamped on every issue.
+        metrics: The run's metrics; row-count anomalies annotate them in
+            place (their ``metadata``), matching :func:`monitor`'s in-place
+            annotation.
+        run_started_at: The current run's start; ``weekday_seasonal`` takes
+            the weekday from it.
+
+    Returns:
+        ``(issues, summary)`` where *issues* are the dimension anomalies and
+        *summary* counts ``checked``, ``anomalies`` and
+        ``insufficient_history``.
+
+    Example:
+        issues, summary = anomaly_issues(store, config, "run-2", metrics,
+                                         run_started_at=datetime.now(UTC))
+    """
+    issues: list[DQIssue] = []
+    checked = 0
+    anomalies = 0
+    insufficient = 0
+    current_weekday = run_started_at.weekday()
+
+    for metric in metrics:
+        scope = metric.metadata.get("scope")
+        if scope in ("table", "run"):
+            continue
+        if metric.metric_name == "row_count" and metric.table_name is not None:
+            field = "value"
+            dimension = None
+        elif (
+            metric.dimension is not None
+            and metric.column_name is not None
+            and metric.table_name is not None
+        ):
+            field = "score"
+            dimension = metric.dimension
+        else:
+            continue
+
+        current = metric.value if field == "value" else metric.score
+        if current is None:
+            continue
+        checked += 1
+
+        history = store.load_metric_history(
+            schema_name=metric.schema_name,
+            table_name=metric.table_name,
+            column_name=metric.column_name,
+            dimension=metric.dimension,
+            metric_name=metric.metric_name,
+            limit=config.window_size,
+        )
+        if len(history) < config.min_history_runs:
+            insufficient += 1
+            continue
+
+        # Newest first from the store; the EWMA and relative-rate judges read
+        # order, so flip to oldest first. Rows missing the field are dropped
+        # rather than guessed at.
+        rows = [row for row in history if row[field] is not None]
+        pairs = [
+            (datetime.fromisoformat(str(row["started_at"])).weekday(), float(row[field]))
+            for row in rows
+        ]
+        pairs.reverse()
+        values = [value for _, value in pairs]
+
+        if config.strategy == "weekday_seasonal":
+            verdict = weekday_seasonal_verdict(
+                pairs,
+                current,
+                current_weekday,
+                k=config.k,
+                tolerance=config.tolerance,
+                direction=config.direction,
+                min_history_runs=config.min_history_runs,
+            )
+        else:
+            verdict = _judge_strategy(config.strategy, values, current, config)
+
+        if verdict.reason == "insufficient_weekday_history":
+            insufficient += 1
+            continue
+
+        if verdict.anomaly:
+            anomalies += 1
+            detail = {
+                "detected": True,
+                "strategy": config.strategy,
+                "center": verdict.center,
+                "threshold": verdict.threshold,
+                "current": current,
+                "history_points": len(rows),
+                "k": config.k,
+                "direction": config.direction,
+                "reason": verdict.reason,
+            }
+            if dimension is not None:
+                issues.append(
+                    DQIssue(
+                        issue_id=(
+                            f"{run_id}:anomaly:{dimension}:"
+                            f"{metric.schema_name or ''}.{metric.table_name}.{metric.column_name}"
+                        ),
+                        run_id=run_id,
+                        dimension=dimension,
+                        severity="warning",
+                        message=(
+                            f"Anomaly ({config.strategy}): {dimension} on "
+                            f"'{metric.table_name}.{metric.column_name}' is {current:g}, "
+                            f"outside its {verdict.center:.4g} +/- {verdict.threshold:.4g} "
+                            f"band over {len(rows)} prior run(s) ({config.direction})."
+                        ),
+                        evidence=detail,
+                        schema_name=metric.schema_name,
+                        table_name=metric.table_name,
+                        column_name=metric.column_name,
+                    )
+                )
+            else:
+                # row_count (or any measurement series): no honest dimension
+                # exists in the closed set, so the verdict annotates the
+                # metric instead of forcing an issue.
+                metric.metadata["anomaly"] = detail
+
+    return issues, {
+        "checked": checked,
+        "anomalies": anomalies,
+        "insufficient_history": insufficient,
+    }
 
 
 #: Issue identity across runs: what the issue *is*, never which run raised it.

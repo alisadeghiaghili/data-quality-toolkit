@@ -26,6 +26,7 @@ import pytest
 
 from dqt.common.models import (
     ActionConfig,
+    AnomalyConfig,
     ClassificationConfig,
     ConnectionConfig,
     DQPipelineConfig,
@@ -66,6 +67,11 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         # without it DQT records how far each metric moved but declines to
         # call any of it a problem.
         "monitoring",
+        # Added 2026-12-30 for the statistical anomaly engine (parity
+        # DQT-14). Optional and None by default -- a config written before
+        # the key parses unchanged and runs identically, which is what makes
+        # it a minor rather than a break.
+        "anomaly",
         # Added 2026-09-07 for F11. Optional and off by default, because it
         # costs a second scan of every table on top of profiling's.
         "missingness",
@@ -112,6 +118,20 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
     },
     "TimelinessConfig": {"max_age_days"},
     "MonitoringConfig": {"max_score_drop"},
+    # Added 2026-12-30 for the statistical anomaly engine (parity DQT-14).
+    # strategy is required (the choice is a judgement, not a default); the
+    # rest default to the documented band (z/mad/ewma), the honesty silence
+    # threshold, and fall_only -- the direction that never alerts on cleaner
+    # data for scores in [0, 1].
+    "AnomalyConfig": {
+        "strategy",
+        "k",
+        "tolerance",
+        "alpha",
+        "window_size",
+        "min_history_runs",
+        "direction",
+    },
     "MissingnessConfig": {"enabled", "top_patterns"},
     "RuleConfig": {
         "name",
@@ -178,6 +198,7 @@ _MODELS = {
     "ClassificationConfig": ClassificationConfig,
     "TimelinessConfig": TimelinessConfig,
     "MonitoringConfig": MonitoringConfig,
+    "AnomalyConfig": AnomalyConfig,
     "MissingnessConfig": MissingnessConfig,
     "ActionConfig": ActionConfig,
     "ConnectionConfig": ConnectionConfig,

@@ -60,7 +60,7 @@ from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.diagnostics import DQDiagnostics
 from dqt.sql.metrics import compute_run_metrics, roll_up_dimension_scores
 from dqt.sql.missingness import missingness_patterns
-from dqt.sql.monitoring import drift_issues, monitor, threshold_issues
+from dqt.sql.monitoring import anomaly_issues, drift_issues, monitor, threshold_issues
 from dqt.sql.profiling import SqlProfiler, TableProfile
 from dqt.sql.referential import count_orphans
 from dqt.sql.reports import generate_html_report
@@ -450,6 +450,32 @@ class DQTPipeline:
             + drift_issues(result.metrics, self._pipeline_config.monitoring, run_id)
             + threshold_issues(result.metrics, self._pipeline_config.metric_thresholds, run_id)
         )
+        # Parity DQT-14: the distributional view -- is this run out of family
+        # with the stored history, not merely different from last run? Before
+        # persistence, like monitor(), so the store holds only prior runs.
+        if self._pipeline_config.anomaly is not None:
+            anomaly_found, anomaly_summary = anomaly_issues(
+                store,
+                self._pipeline_config.anomaly,
+                run_id,
+                result.metrics,
+                run_started_at=result.started_at,
+            )
+            result.issues = result.issues + anomaly_found
+            # The honesty rule's count is itself recorded: a metric too young
+            # for a verdict is silence that explains its own silence.
+            result.metrics.append(
+                DQMetric(
+                    run_id=run_id,
+                    metric_name="anomaly_insufficient_history_count",
+                    score=1.0,
+                    value=float(anomaly_summary["insufficient_history"]),
+                    metadata={
+                        "checked": anomaly_summary["checked"],
+                        "anomalies": anomaly_summary["anomalies"],
+                    },
+                )
+            )
 
         result.ended_at = datetime.now(UTC)
         stage_errors.extend(self._rule_file_errors)
