@@ -40,6 +40,7 @@ import dqt
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 _README = _ROOT / "README.md"
 _START_HERE = _ROOT / "docs" / "00-START-HERE.md"
+_ECOSYSTEM = _ROOT / "docs" / "dqt_ecosystem.md"
 
 
 def _pyproject() -> dict[str, object]:
@@ -423,4 +424,101 @@ class TestAgentsMdTeachesTheGateThatActuallyRuns:
         assert "SQL Server" in agents, (
             "AGENTS.md's scope line does not mention SQL Server, which the "
             "tree supports and .github/workflows/ci.yaml exercises."
+        )
+
+
+class TestTheEcosystemMatrixDescribesTheShippedDqt:
+    """`docs/dqt_ecosystem.md` was last verified 2026-08-17 at `4629925`.
+
+    Three of its claims have been false for months: that DQT is
+    "Pre-release" (1.17.0 is tagged and the trove classifier says
+    Production/Stable), that it meets "1 of 14" floor requirements
+    (`dqt_competitors.md` §1 counted 15 of 15 met on 2026-09-06), and that it
+    has no `bridges/` package (`bridges/missingly.py` has shipped and is
+    tested). The matrix also rates DQT's stack as SQLite+PostgreSQL while the
+    tree carries a SQL Server dialect CI exercises against a live server, and
+    it carries Baselinr as "Active (young)" a year after its repository went
+    quiet -- `dqt_competitors.md` §2.3 withdrew that status on 2026-12-13.
+
+    The stale direction is the dangerous one, as §3.4 of 00-START-HERE.md
+    records: a matrix that rates the old DQT sends roadmap decisions aimed at
+    a product that no longer ships.
+    """
+
+    def test_it_does_not_carry_the_stale_floor_claims(self) -> None:
+        """Each phrase is a claim a roadmap decision could be built on.
+
+        "1 of 14" understates a floor that closed at 15 of 15; "Pre-release"
+        denies six published tags; "No bridges/" denies a shipped package.
+        The test asserts absence rather than corrected wording, so a claim
+        cannot come back in different clothes.
+        """
+        doc = _ECOSYSTEM.read_text(encoding="utf-8")
+
+        for phrase in ("1 of 14", "Pre-release", "No bridges/"):
+            assert phrase not in doc, (
+                f"docs/dqt_ecosystem.md still claims {phrase!r}, which the "
+                "source tree has not said for months."
+            )
+
+    def test_the_dqt_row_names_sql_server(self) -> None:
+        """Targeted at the DQT row, because containment proves nothing.
+
+        Competitor rows already name SQL Server (SQL Server DQS, the SSIS
+        task), so a whole-document check would pass without DQT's own stack
+        cell ever mentioning the engine `src/dqt/sql/dialects/sqlserver.py`
+        supports and CI exercises against a live container.
+        """
+        doc = _ECOSYSTEM.read_text(encoding="utf-8")
+        dqt_rows = [line for line in doc.splitlines() if line.startswith("| **DQT")]
+
+        assert dqt_rows, "The matrix has no DQT row to check."
+        assert any("SQL Server" in line for line in dqt_rows), (
+            "The DQT row does not name SQL Server, which the tree supports "
+            "and .github/workflows/ci.yaml exercises."
+        )
+
+    def test_it_marks_baselinr_dormant(self) -> None:
+        """`dqt_competitors.md` §2.3 withdrew "Active" on 2026-12-13.
+
+        The repository (`baselinrhq/baselinr`) has not been pushed since
+        2025-12-28. A matrix carrying it as a live baseline benchmarks
+        against a ghost -- the file's own maintenance rule, in the one
+        direction it does not name.
+        """
+        doc = _ECOSYSTEM.read_text(encoding="utf-8")
+        baselinr_rows = [
+            line for line in doc.splitlines() if line.startswith("|") and "Baselinr" in line
+        ]
+
+        assert baselinr_rows, "The matrix has no Baselinr row."
+        assert any("Dormant" in line for line in baselinr_rows), (
+            "Baselinr is still marked active; dqt_competitors.md §2.3 "
+            "recorded it dormant since 2025-12-28 (re-verified 2026-12-13)."
+        )
+
+
+class TestTheStartHereEcosystemListNamesTheLiveSiblings:
+    """The sibling list still names `py-distfit-pro`.
+
+    GitHub renamed that repository to `veridist` -- the API for the old name
+    resolves to the new one -- and the parity campaign builds DQT's
+    distribution-fitting bridge against `veridist`. A list that names a
+    repository nobody can find sends readers to a dead end, and hides the
+    sibling DQT actually integrates with.
+    """
+
+    def test_it_names_veridist_in_the_ecosystem_list(self) -> None:
+        """Checked inside the list's own parentheses, not anywhere in the file.
+
+        "veridist" appearing in an unrelated sentence would not put it in
+        the ecosystem list, which is the claim under test.
+        """
+        start_here = _START_HERE.read_text(encoding="utf-8")
+        match = re.search(r"Aghili data ecosystem.*?\(([^)]*)\)", start_here, re.DOTALL)
+
+        assert match is not None, "00-START-HERE.md has no Aghili ecosystem list."
+        assert "veridist" in match.group(1), (
+            "docs/00-START-HERE.md's ecosystem list does not name veridist, "
+            "the renamed py-distfit-pro repository DQT bridges to."
         )
