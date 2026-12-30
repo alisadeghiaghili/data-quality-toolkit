@@ -909,6 +909,34 @@ class RunStore:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
+    def load_run(self, run_id: str) -> dict[str, Any] | None:
+        """Load one run's metadata row by id, or None when it is not stored.
+
+        The existence question :func:`~dqt.sql.monitoring.compare_runs` has
+        to answer before it can diff: a run that was never stored would
+        otherwise read as "everything changed", which is a different claim
+        from "this run is not here". One indexed lookup by primary key.
+
+        Args:
+            run_id: The run whose row to retrieve.
+
+        Returns:
+            A plain ``dict`` (column name → value) with the same keys as
+            :meth:`load_runs` rows, or ``None`` when no run carries this id.
+
+        Example::
+
+            row = store.load_run("run-001")
+        """
+        sql = """
+            SELECT run_id, connection_id, started_at, ended_at, status, dqt_version
+            FROM runs
+            WHERE run_id = ?
+        """
+        with self._transaction() as conn:
+            row = conn.execute(sql, (run_id,)).fetchone()
+        return dict(row) if row is not None else None
+
     def load_fleet_summary(self) -> list[dict[str, Any]]:
         """One aggregated-health row per connection, for the fleet view.
 

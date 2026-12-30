@@ -80,7 +80,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
-from dqt.common.models import ConnectionConfig
+from dqt.common.models import ConnectionConfig, ProfilingConfig
 from dqt.common.storage import RunStore
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dialects.base import Dialect
@@ -266,6 +266,7 @@ def suggest_rules(
     tables: Sequence[DiscoveredTable],
     *,
     max_enum_values: int = ENUM_MAX_VALUES,
+    discover_dependencies: bool = False,
 ) -> list[dict[str, Any]]:
     """Profile the tables and derive the candidate rules a DBA should review.
 
@@ -287,6 +288,10 @@ def suggest_rules(
         tables: Discovered tables to profile.
         max_enum_values: The enum cap; override only for tests or a
             deliberately different readability budget.
+        discover_dependencies: Run dependency discovery (parity DQT-12) and
+            add a ``UNIQUE_TOGETHER`` candidate for every discovered composite
+            unique key — the one suggestion the per-column derive cannot make.
+            Off by default; discovery scans column pairs, so it costs queries.
 
     Returns:
         Rule dicts in emission order — table order, then column order,
@@ -302,7 +307,10 @@ def suggest_rules(
     if max_enum_values < 1:
         raise ValueError(f"max_enum_values must be at least 1, got {max_enum_values}.")
 
-    profiles = SqlProfiler(connection_config).profile_tables(list(tables))
+    profiles = SqlProfiler(
+        connection_config,
+        profiling=ProfilingConfig(discover_dependencies=discover_dependencies),
+    ).profile_tables(list(tables))
     dialect = get_dialect_for(connection_config)
 
     suggestions: list[dict[str, Any]] = []
@@ -331,6 +339,23 @@ def suggest_rules(
                         },
                         "expression": "REFERENCE",
                         "params": {"values": values},
+                    }
+                )
+            # Parity DQT-12: a discovered composite unique key is a
+            # UNIQUE_TOGETHER candidate — the one suggestion the per-column
+            # derive cannot make, because it sees one column at a time.
+            for ucc in profile.unique_column_combinations:
+                if len(ucc.columns) < 2:
+                    continue
+                label = "_".join(ucc.columns)
+                suggestions.append(
+                    {
+                        "name": _rule_name(profile.table_name, label, "UNIQUE_TOGETHER"),
+                        "dimension": "consistency",
+                        "severity": SUGGESTED_SEVERITY,
+                        "scope": {"table_pattern": profile.table_name},
+                        "expression": "UNIQUE_TOGETHER",
+                        "params": {"columns": list(ucc.columns)},
                     }
                 )
     finally:

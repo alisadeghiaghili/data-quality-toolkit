@@ -75,9 +75,11 @@ from dqt.common.models import (
 from dqt.common.storage import RunStore
 from dqt.exceptions import ConfigurationError
 from dqt.exit_codes import FAIL_ON_CHOICES, ExitCode, decide_exit_code
+from dqt.i18n import Language, translate
 from dqt.semantic import validate_rules
+from dqt.sql.monitoring import RunDiff, compare_runs
 from dqt.sql.pipeline import DQTPipeline
-from dqt.sql.reports import export_run_json, generate_pdf_report
+from dqt.sql.reports import export_run_json, generate_pdf_report, render_diff_html
 from dqt.sql.rules import apply_rules
 from dqt.sql.schema_discovery import discover_schema
 from dqt.suggest import render_rules, suggest_rules, suggest_rules_from_store
@@ -412,10 +414,57 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Restrict suggestions to this schema (live profiling mode only).",
     )
     suggest.add_argument(
+        "--discover-dependencies",
+        action="store_true",
+        help=(
+            "Run dependency discovery while profiling and add UNIQUE_TOGETHER "
+            "candidates for discovered composite keys (live profiling mode "
+            "only; discovery scans column pairs, so it costs queries)."
+        ),
+    )
+    suggest.add_argument(
         "--output",
         default=None,
         metavar="PATH",
         help="Write the suggested rule file here. Default: print to stdout.",
+    )
+
+    diff_runs = sub.add_parser(
+        "diff-runs",
+        help=(
+            "Compare two stored runs: schema changes, row-count deltas, "
+            "column-stat deltas, and issues appeared versus resolved."
+        ),
+    )
+    diff_runs.add_argument(
+        "--base",
+        required=True,
+        metavar="RUN_ID",
+        help="The run to diff from (the older stored run).",
+    )
+    diff_runs.add_argument(
+        "--target",
+        required=True,
+        metavar="RUN_ID",
+        help="The run to diff to (the newer stored run).",
+    )
+    diff_runs.add_argument(
+        "--store",
+        default=_DEFAULT_STORE_FILENAME,
+        metavar="PATH",
+        help="RunStore path holding both runs (default: dqt_runs.db).",
+    )
+    diff_runs.add_argument(
+        "--language",
+        choices=["en", "fa"],
+        default="en",
+        help="Language of the HTML diff: en or fa (default: en).",
+    )
+    diff_runs.add_argument(
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Write the bilingual HTML diff here. Default: print a text summary.",
     )
 
     return parser
@@ -1243,7 +1292,8 @@ def _collect_suggestions(args: argparse.Namespace) -> list[dict[str, Any]]:
     one branch (S3776).
 
     Args:
-        args: Parsed CLI arguments (from_store, store, dsn, schema).
+        args: Parsed CLI arguments (from_store, store, dsn, schema,
+            discover_dependencies).
 
     Returns:
         The suggestion dicts, in emission order.
@@ -1269,7 +1319,9 @@ def _collect_suggestions(args: argparse.Namespace) -> list[dict[str, Any]]:
     tables = discover_schema(connection_config)
     if args.schema:
         tables = [table for table in tables if table.schema_name == args.schema]
-    return suggest_rules(connection_config, tables)
+    return suggest_rules(
+        connection_config, tables, discover_dependencies=args.discover_dependencies
+    )
 
 
 def _cmd_suggest_rules(args: argparse.Namespace) -> int:
@@ -1325,6 +1377,81 @@ def _cmd_suggest_rules(args: argparse.Namespace) -> int:
     return int(ExitCode.SUCCESS)
 
 
+def _diff_text_summary(diff: RunDiff, language: Language) -> str:
+    """Render a run diff as a plain-text summary for the terminal.
+
+    The HTML file is the artifact; this is the glance. Same facts, no
+    markup: every count and delta the diff carries, one line each, in the
+    language asked for.
+
+    Args:
+        diff: The run diff to summarize.
+        language: The summary's language.
+
+    Returns:
+        Newline-joined summary lines, no trailing newline.
+
+    Example:
+        text = _diff_text_summary(diff, "en")
+    """
+    lines = [f"{translate('compare_runs', language)}: {diff.base_run_id} -> {diff.target_run_id}"]
+    for label, keys in (
+        (translate("tables_added", language), diff.tables_added),
+        (translate("tables_removed", language), diff.tables_removed),
+        (translate("columns_added", language), diff.columns_added),
+        (translate("columns_removed", language), diff.columns_removed),
+    ):
+        suffix = f" ({', '.join(keys)})" if keys else ""
+        lines.append(f"{label}: {len(keys)}{suffix}")
+    for key, value in diff.row_count_deltas.items():
+        lines.append(f"{translate('row_count_changes', language)}: {key} {value:+d}")
+    lines.append(f"{translate('column_changes', language)}: {len(diff.column_deltas)}")
+    lines.append(f"{translate('new_issues', language)}: {len(diff.new_issues)}")
+    lines.append(f"{translate('resolved_issues', language)}: {len(diff.resolved_issues)}")
+    return "\n".join(lines)
+
+
+def _cmd_diff_runs(args: argparse.Namespace) -> int:
+    """Compare two stored runs and print or write the diff.
+
+    An inspection command, not a gate: it reads the run store only and exits
+    0 whenever the comparison itself worked, whatever it found. A run that
+    is not in the store is a wrong argument, not a data finding, and exits
+    with the configuration code rather than a findings code.
+
+    Args:
+        args: Parsed CLI arguments (base, target, store, language, output).
+
+    Returns:
+        Exit code 0 on success, 3 when a run is not stored.
+
+    Example:
+        code = _cmd_diff_runs(
+            argparse.Namespace(
+                base="run-001",
+                target="run-002",
+                store="dqt_runs.db",
+                language="en",
+                output=None,
+            )
+        )
+    """
+    store = RunStore(args.store)
+    try:
+        diff = compare_runs(store, args.base, args.target)
+    except ValueError as error:
+        _err.print(f"[red]{error}[/red]")
+        return int(ExitCode.CONFIGURATION_ERROR)
+
+    if args.output:
+        html = render_diff_html(diff, args.language)
+        Path(args.output).write_text(html, encoding="utf-8")
+        _err.print(f"[bold]Diff {args.base} -> {args.target}[/bold] -> {args.output}")
+    else:
+        print(_diff_text_summary(diff, args.language), end="")
+    return int(ExitCode.SUCCESS)
+
+
 def main() -> None:
     """CLI entry point — parse args and dispatch to the appropriate command.
 
@@ -1344,6 +1471,7 @@ def main() -> None:
         "serve": _cmd_serve,
         "check": _cmd_check,
         "suggest-rules": _cmd_suggest_rules,
+        "diff-runs": _cmd_diff_runs,
     }
     handler = handlers.get(args.command)
     if handler is None:

@@ -783,6 +783,16 @@ class ProfilingConfig(BaseModel):
             text column's profile carries its most common masks, the
             Persian-vs-ASCII digit split visible (``۹`` vs
             ``9``).
+        discover_dependencies: Whether to discover unique column combinations
+            and functional dependencies (parity DQT-12). Defaults to
+            ``False`` -- like ``extract_patterns``, it does NOT ride the
+            single aggregate query: it scans the table's column pairs, so it
+            costs real queries when on. On, each ``TableProfile`` carries the
+            discovered UCCs and dependencies, which ``dqt.suggest`` turns into
+            ``UNIQUE_TOGETHER`` candidates.
+        max_fd_columns: The column cap for dependency discovery (parity
+            DQT-12). A table over the cap is refused by name -- the pair scan
+            is quadratic in the column count. Defaults to 15.
 
     Example::
 
@@ -794,6 +804,8 @@ class ProfilingConfig(BaseModel):
     distinct_counts: bool = True
     approximate_distinct: bool = False
     extract_patterns: bool = False
+    discover_dependencies: bool = False
+    max_fd_columns: int = 15
 
 
 class RuleScope(BaseModel):
