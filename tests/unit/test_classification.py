@@ -19,6 +19,26 @@ Ground truths used:
 * **GB82 WEST 1234 5698 7654 32** is the IBAN example published in the ISO
   13616 / ECBS documentation and is used here as an external oracle for the
   generic IBAN path.  Its mod-97 reduction is written out below.
+* **UUID (RFC 4122 §4.1.2)** -- the canonical textual form is 32 hex digits
+  grouped 8-4-4-4-12 with hyphens.  The validator checks that shape,
+  case-insensitively on the hex digits; it does not interpret the
+  version/variant nibbles.
+* **IPv4 (RFC 1123 §11 / dotted-decimal, RFC 2673)** -- exactly four decimal
+  octets separated by dots, each 0..255.  A leading zero is refused: "010"
+  reads as octal in some parsers, and a validator that guesses octal is a
+  validator that lies about "010.0.0.1".
+* **URL** -- this module's pragmatic shape: an ``http``/``https``/``ftp``
+  scheme, ``://``, a host of dot-separated alphanumeric labels (hyphens
+  allowed inside a label; at least one dot, so bare ``localhost`` is out),
+  an optional ``:port``, and an optional path/query/fragment with no
+  whitespace.  It is a shape check, not a reachability check.
+* **ISO 4217** -- currency codes are three uppercase letters.  The validator
+  checks that shape and deliberately does not embed the standard's
+  active-code register: an embedded copy is a snapshot that rots silently
+  (a code the register adds after the copy would be refused), and refusing
+  a real code is the worse failure for a data-quality tool.  "XYZ"
+  therefore passes the shape -- the boundary is a test below, not a
+  footnote.
 
 There is no database access anywhere in this file, and
 ``test_classification_module_performs_no_io`` asserts the module under test
@@ -40,9 +60,13 @@ from dqt.classification import (
     classify_column_name,
     classify_value,
     is_email_address,
+    is_ipv4_address,
     is_iranian_landline_number,
     is_iranian_mobile_number,
+    is_iso_currency_code,
     is_shamsi_date,
+    is_url,
+    is_uuid,
     is_valid_iban,
     is_valid_iranian_national_id,
     is_valid_sheba,
@@ -637,3 +661,165 @@ def test_detector_patterns_are_compiled_once_at_module_scope() -> None:
     source = module_path.read_text(encoding="utf-8")
     for match in re.finditer(r"^(\s*).*re\.compile\(", source, re.M):
         assert match.group(1) == "", "re.compile must appear only at module scope"
+
+
+# ===========================================================================
+# UUID / IPv4 / URL / ISO currency -- shape validators (parity DQT-04)
+# ===========================================================================
+
+
+class TestUuidValidator:
+    """RFC 4122 §4.1.2 canonical form: 8-4-4-4-12 hex digits, hyphenated."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550E8400-E29B-41D4-A716-446655440000",  # hex case is not the shape's concern
+            "00000000-0000-0000-0000-000000000000",  # the nil UUID is still the shape
+        ],
+    )
+    def test_valid_uuids(self, value: str) -> None:
+        assert is_uuid(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "550e8400-e29b-41d4-a716",  # too short
+            "550e8400e29b41d4a716446655440000",  # no hyphens
+            "550e8400-e29b-41d4-a716-44665544000",  # last group: 11 digits
+            "550e840g-e29b-41d4-a716-446655440000",  # 'g' is not hex
+            "550e8400-e29b-41d4-a716-446655440000 ",  # trailing space: fullmatch, not startswith
+            "",
+        ],
+    )
+    def test_invalid_uuids(self, value: str) -> None:
+        assert is_uuid(value) is False
+
+
+class TestIpv4Validator:
+    """Dotted-decimal: four octets 0..255, no leading zeros."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "192.168.1.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "10.0.0.1",
+            "8.8.8.8",
+        ],
+    )
+    def test_valid_ipv4(self, value: str) -> None:
+        assert is_ipv4_address(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "256.1.1.1",  # 256 > 255
+            "1.2.3",  # three octets
+            "1.2.3.4.5",  # five octets
+            "01.2.3.4",  # leading zero: octal bait, refused
+            "1.2.3.400",  # 400 > 255
+            "1.2.3.4 ",  # trailing space
+            "1.2.3.-4",  # a minus is not a digit
+            "1.2.3.۴",  # Persian-Indic digit: [0-9] only, the module's standing contract
+            "",
+        ],
+    )
+    def test_invalid_ipv4(self, value: str) -> None:
+        assert is_ipv4_address(value) is False
+
+
+class TestUrlValidator:
+    """The pragmatic shape: closed schemes, dotted host, optional port/path."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://example.com",
+            "http://example.co.uk/path?q=1#frag",
+            "ftp://files.example.org",
+            "https://10.0.0.1:8443/api",  # an IPv4 literal host is still dot-separated labels
+            "https://sub.domain.example.com",
+        ],
+    )
+    def test_valid_urls(self, value: str) -> None:
+        assert is_url(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "example.com",  # no scheme
+            "https://",  # empty host
+            "http://a..com",  # empty label
+            "javascript:alert(1)",  # scheme outside the closed set
+            "https://example.com/path with space",  # whitespace
+            "http://localhost",  # no dot: the documented boundary, refused
+            "",
+        ],
+    )
+    def test_invalid_urls(self, value: str) -> None:
+        assert is_url(value) is False
+
+
+class TestIsoCurrencyValidator:
+    """Three uppercase letters -- the ISO 4217 code *shape*."""
+
+    @pytest.mark.parametrize("value", ["USD", "EUR", "IRR", "GBP", "JPY"])
+    def test_valid_codes(self, value: str) -> None:
+        assert is_iso_currency_code(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "US",  # two letters
+            "DOLLARS",  # seven letters
+            "usd",  # lowercase
+            "AB1",  # a digit
+            "AB CD",  # a space
+            "",
+        ],
+    )
+    def test_invalid_codes(self, value: str) -> None:
+        assert is_iso_currency_code(value) is False
+
+    def test_the_shape_boundary_is_pinned_not_hidden(self) -> None:
+        """The validator answers "looks like an ISO 4217 code", not "is in
+        the register". XYZ is not an active code, and passes -- the
+        embedded-register alternative was refused on purpose (a snapshot
+        rots silently; see the module docstring)."""
+        assert is_iso_currency_code("XYZ") is True
+
+
+class TestTheNewDetectorsAreWiredIn:
+    """Registry, hints, and the one hint the substring matcher must not have."""
+
+    def test_classify_value_routes_each_shape(self) -> None:
+        assert classify_value("550e8400-e29b-41d4-a716-446655440000") == "uuid"
+        assert classify_value("192.168.1.1") == "ipv4_address"
+        assert classify_value("https://example.com/x") == "url"
+        assert classify_value("USD") == "iso_currency"
+
+    def test_the_existing_detectors_are_unchanged(self) -> None:
+        assert classify_value("a@b.com") == "email"
+        assert classify_value("IR820620000000000000000001") == "sheba"
+
+    def test_column_name_hints(self) -> None:
+        assert classify_column_name("order_uuid") == "uuid"
+        assert classify_column_name("ipv4_address") == "ipv4_address"
+        assert classify_column_name("ip_address") == "ipv4_address"
+        assert classify_column_name("website_url") == "url"
+        assert classify_column_name("currency_code") == "iso_currency"
+        assert classify_column_name("ccy") == "iso_currency"
+
+    def test_the_description_column_does_not_pick_up_an_ip_hint(self) -> None:
+        """A bare "ip" hint would substring-match "description" -- it is
+        deliberately not in the table, and this test keeps it that way."""
+        assert classify_column_name("description") != "ipv4_address"
+
+    def test_classify_column_end_to_end(self) -> None:
+        result = classify_column("currency", ["USD", "EUR", "IRR", "GBP"])
+        assert result.semantic_type == "iso_currency"
+        assert result.confidence == 1.0
+        assert result.match_ratios["iso_currency"] == 1.0

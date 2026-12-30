@@ -60,6 +60,26 @@ Dates are the merge dates on `main`.
   DQT-03; held by `tests/unit/sql/test_string_hygiene_rules.py`,
   `tests/unit/sql/dialects/test_char_length_sql.py` and the extended
   `test_threshold_rules.py`.
+- **Aggregate bounds, monotonicity, and four new semantic validators.**
+  The closed set grows from sixteen to eighteen: `AGGREGATE_RANGE`
+  asserts a column's aggregate (`params.func` from AVG/SUM/MIN/MAX) lies
+  within `params.min`/`params.max` — one statement, one scan, and an empty
+  or all-NULL column is a **named finding**, never a silent pass (the
+  NEW-P lesson). `MONOTONIC` asserts the column ascends or descends
+  relative to `params.order_by` under a closed `params.direction`, through
+  one `LAG` window over a derived table; NULLs skip cleanly, ties violate
+  only under the strict directions, and quarantine refuses it by name —
+  moving rows moves the order. `order_by` is checked against the
+  discovered columns, so an injection string is a named configuration
+  error, not SQL. The classification facet gains four shape validators —
+  `uuid` (RFC 4122 canonical form), `ipv4_address` (dotted-decimal, no
+  leading zeros, ASCII digits only), `url` (the pragmatic http/https/ftp
+  shape — a shape check, not reachability) and `iso_currency` (three
+  uppercase letters; the register is deliberately not embedded, and the
+  boundary is pinned by a test). Off-by-default privacy contract
+  unchanged. Parity task DQT-04; held by
+  `tests/unit/sql/test_aggregate_range_monotonic.py` and the extended
+  `tests/unit/test_classification.py`.
 
 ## [1.17.0] — 2026-12-28
 

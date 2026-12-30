@@ -122,13 +122,19 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — sixteen expressions over a closed set; an unknown one
+- **Rules engine** — eighteen expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
   (character length within `params.min`/`params.max`; NULLs are never
   violations; the length comes from the dialect, so trailing spaces count
-  honestly on every engine) and `WHITESPACE` (closed `params.mode`:
-  `leading_or_trailing`, `blank_only`, `internal_double`). Table-level:
+  honestly on every engine), `WHITESPACE` (closed `params.mode`:
+  `leading_or_trailing`, `blank_only`, `internal_double`),
+  `AGGREGATE_RANGE` (`params.func` from AVG/SUM/MIN/MAX within
+  `params.min`/`params.max`; an empty or all-NULL column is a named
+  finding, never a silent pass) and `MONOTONIC` (the column ascends or
+  descends relative to `params.order_by` under a closed `params.direction`;
+  one `LAG` window, one scan; quarantine refuses it by name, because
+  moving rows moves the order). Table-level:
   `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`, `FRESHNESS`
   (newest timestamp vs `max_age` + `unit`; an empty table is a finding, not
   a crash), `ROW_COUNT` (absolute `min`/`max` range; neither bound is
@@ -165,7 +171,7 @@ without one.
   `test_threshold_rules.py`,
   `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
   `test_sample_rows.py`, `test_not_null_sentinels.py`,
-  `test_string_hygiene_rules.py`,
+  `test_string_hygiene_rules.py`, `test_aggregate_range_monotonic.py`,
   `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
