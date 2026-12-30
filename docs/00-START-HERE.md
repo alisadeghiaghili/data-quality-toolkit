@@ -149,12 +149,18 @@ without one.
   (1.6c, same day: UNIQUE's window keeps exactly the count's "extra"
   rows; REFERENCE samples through the fragment's own condition; REGEX
   through the dialect's predicate), table-level expressions refused by
-  name. Held by `test_rules.py`,
+  name. `params.sentinels` (added 2026-12-30, parity DQT-02) widens a NOT
+  NULL rule's missing-value predicate with up to 64 coded values —
+  uniform strings or uniform finite numbers, everything else refused
+  loudly by name — through one shared parameterized predicate across the
+  count, the sample and the quarantine move, so the counted, sampled and
+  moved sets are the same rows; without the key the SQL is byte-identical.
+  Held by `test_rules.py`,
   `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`,
   `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
   `test_threshold_rules.py`,
   `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
-  `test_sample_rows.py`.
+  `test_sample_rows.py`, `test_not_null_sentinels.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.

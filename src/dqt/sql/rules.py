@@ -107,6 +107,7 @@ from dqt.common.models import (
     RuleThresholds,
 )
 from dqt.exceptions import RuleEvaluationError
+from dqt.sql._coded_missing import checked_sentinels, coded_missing_predicate
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.knowledge import reference_set_from_params, unmatched_count_fragment
@@ -311,19 +312,35 @@ class _CompiledCheck:
     rows_fetch: _RowsFetch | None = None
 
 
-def _fragment_not_null(quoted_column: str) -> tuple[tuple[str, ...], tuple[Any, ...]]:
-    """Return the aggregates counting rows and NULLs for a column.
+def _fragment_not_null(
+    quoted_column: str, sentinels: tuple[Any, ...], dialect: Dialect
+) -> tuple[tuple[str, ...], tuple[Any, ...]]:
+    """Return the aggregates counting rows and missing values for a column.
+
+    Without sentinels the pair is the one DQT has always compiled --
+    ``COUNT(*)`` beside ``COUNT(*) - COUNT(col)``, byte-identical. With
+    coded sentinels (parity DQT-02) the second aggregate counts every row
+    the shared predicate names: NULLs and coded values alike, in the same
+    single pass, with the values bound.
 
     Args:
         quoted_column: An already-quoted column reference.
+        sentinels: Validated coded-missing values; empty means NULLs only.
+        dialect: Dialect supplying the placeholder syntax.
 
     Returns:
         The expressions and their binds.
 
     Example:
-        expressions, binds = _fragment_not_null('"email"')
+        expressions, binds = _fragment_not_null('"email"', (), dialect)
     """
-    return ((_COUNT_STAR_SQL, f"{_COUNT_STAR_SQL} - COUNT({quoted_column})"), ())
+    if not sentinels:
+        return ((_COUNT_STAR_SQL, f"{_COUNT_STAR_SQL} - COUNT({quoted_column})"), ())
+    predicate, sentinel_binds = coded_missing_predicate(quoted_column, sentinels, dialect)
+    return (
+        (_COUNT_STAR_SQL, f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)"),
+        sentinel_binds,
+    )
 
 
 def _fragment_unique(
@@ -2753,11 +2770,13 @@ def _compile_not_null_check(
     effective_table: str,
     filter_binds: tuple[Any, ...],
 ) -> _CompiledCheck:
-    """Compile a NOT NULL check: count the column's NULL values.
+    """Compile a NOT NULL check: count the column's missing values.
 
     Split out of :func:`_compile_check` so each column-level expression's
-    compile lives in one place (S3776). The fragment, the sample, and the
-    decode are unchanged.
+    compile lives in one place (S3776). With ``params.sentinels`` (parity
+    DQT-02) "missing" widens from NULLs to the rule's coded values, through
+    the same shared predicate the sample and the quarantine move use; the
+    no-sentinel path is byte-identical to before.
 
     Args:
         run_id: Pipeline run identifier.
@@ -2776,31 +2795,48 @@ def _compile_not_null_check(
     Example:
         check = _compile_not_null_check("run-1", rule, 0, table, "email", dialect, qc, et, ())
     """
-    expressions, binds = _fragment_not_null(quoted_column)
+    sentinels = checked_sentinels(rule.params["sentinels"]) if "sentinels" in rule.params else ()
+    expressions, binds = _fragment_not_null(quoted_column, sentinels, dialect)
     # The sample's placeholder order mirrors the statement's: the derived
-    # table's filter binds come from the FROM clause, ahead of the condition's.
+    # table's filter binds come from the FROM clause, ahead of the
+    # condition's -- and the condition now carries the sentinel binds.
+    predicate, predicate_binds = coded_missing_predicate(quoted_column, sentinels, dialect)
     sample_statement, sample_binds = _maybe_sample(
-        rule, dialect, effective_table, f"{quoted_column} IS NULL", filter_binds
+        rule, dialect, effective_table, predicate, (*filter_binds, *predicate_binds)
     )
 
     def decode_not_null(values: Sequence[Any]) -> list[DQIssue]:
-        total, null_count = int(values[0]), int(values[1])
-        if null_count == 0:
+        total, missing = int(values[0]), int(values[1])
+        if missing == 0:
             return []
-        issue = _issue(
-            run_id,
-            rule,
-            table,
-            column_name,
-            message=(
-                f"Column '{column_name}' in '{table.table_name}' has "
-                f"{null_count} NULL value(s) out of {total} total rows."
-            ),
-            evidence={"null_count": null_count, "total_rows": total},
-        )
+        if sentinels:
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{missing} missing value(s) (NULL or coded sentinel) "
+                    f"out of {total} total rows."
+                ),
+                evidence={"missing_count": missing, "total_rows": total},
+            )
+        else:
+            issue = _issue(
+                run_id,
+                rule,
+                table,
+                column_name,
+                message=(
+                    f"Column '{column_name}' in '{table.table_name}' has "
+                    f"{missing} NULL value(s) out of {total} total rows."
+                ),
+                evidence={"null_count": missing, "total_rows": total},
+            )
         return _apply_thresholds(
             [issue],
-            count=null_count,
+            count=missing,
             total_rows=total,
             thresholds=rule.thresholds,
             base_severity=rule.severity,
@@ -3267,6 +3303,16 @@ def _compile_check(
             "to ladder. Its own knob is the threshold — FRESHNESS takes max_age + "
             "unit, ROW_COUNT takes min/max, SCHEMA_MATCH compares shapes, and "
             "ROW_COUNT_MATCH/AGGREGATE_MATCH take tolerance/tolerance_percent."
+        )
+
+    # params.sentinels extends exactly one expression's missing-value
+    # predicate. Carried on any other it would be silently ignored -- the
+    # NEW-Q pattern -- so it is refused by name, before any dispatch.
+    if "sentinels" in rule.params and expression != _NOT_NULL_EXPRESSION:
+        raise RuleEvaluationError(
+            "params.sentinels is valid only on NOT NULL: it extends the "
+            "missing-value predicate with coded values, and no other "
+            "expression's verdict is a count of missing values."
         )
 
     # A row filter runs the rule's aggregates inside a filtered derived

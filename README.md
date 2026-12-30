@@ -250,6 +250,9 @@ becoming an arbitrary-SQL escape hatch.
 Count-based rules carry optional rule-level knobs: a two-tier `thresholds`
 ladder (`warn` before `fail`, counts or percents), a `filter` row subset,
 `sample_rows` (up to five failing rows in the evidence), and `enabled`.
+A `NOT NULL` rule also takes `params.sentinels` — up to 64 coded-missing
+values (uniform strings, or uniform finite numbers) counted as violations
+through the same predicate the sample and the quarantine move use.
 `docs/GETTING-STARTED.md` §5 covers each with its YAML.
 
 A rule file can be individually sound and together wrong, and `dqt check`

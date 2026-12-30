@@ -68,8 +68,10 @@ def eval_not_null(
     table_name: str,
     column_name: str,
     dialect: Dialect,
+    *,
+    sentinels: tuple[Any, ...] = (),
 ) -> tuple[int, int]:
-    """Count total rows and NULL rows for a column.
+    """Count total rows and missing values for a column.
 
     Args:
         cursor: Open DBAPI cursor.
@@ -77,14 +79,18 @@ def eval_not_null(
         table_name: Table name.
         column_name: Column to check.
         dialect: Target dialect.
+        sentinels: Coded-missing values to count as violations (parity
+            DQT-02); empty counts NULLs only.
 
     Returns:
-        Tuple of ``(total_rows, null_count)``.
+        Tuple of ``(total_rows, missing_count)``.
 
     Example:
         total, nulls = eval_not_null(cursor, None, "users", "email", dialect)
     """
-    expressions, binds = _fragment_not_null(dialect.quote_identifier(column_name))
+    expressions, binds = _fragment_not_null(
+        dialect.quote_identifier(column_name), sentinels, dialect
+    )
     values = _run(cursor, dialect, schema_name, table_name, expressions, binds)
     return int(values[0]), int(values[1])
 
