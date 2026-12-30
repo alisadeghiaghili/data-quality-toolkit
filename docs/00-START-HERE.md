@@ -4,7 +4,7 @@ Entry point for the **`dqt` (SQL Data Quality Toolkit)** documentation. Read thi
 page before any other document in this set.
 
 **Repository:** `alisadeghiaghili/data-quality-toolkit` · **Package:** `dqt` ·
-**Version:** 1.17.0 (released; see `CHANGELOG.md`)
+**Version:** 1.18.0 (released; see `CHANGELOG.md`)
 
 DQT is one of four repositories in the Aghili data ecosystem (`missingly`,
 `veridist`, `distfitr`, `data-quality-toolkit`); `veridist` is the repository
@@ -96,11 +96,11 @@ gone" as an inference (now verified absent), and it left `src/dqt/ui/` unread
 > of it. §3.4 records what the previous version of this section got wrong, and
 > why that direction of error is the dangerous one.
 
-**Version 1.17.0.** 2062 tests collected; 1988 passing, 74 skipped. Every skip
+**Version 1.18.0.** 2778 tests collected; 2703 passing, 75 skipped. Every skip
 is environment-conditional — no `DQT_POSTGRES_TEST_DSN` or
 `DQT_SQLSERVER_TEST_DSN`, or an optional extra that is not installed — and each
-carries its reason in the skip message. (Counts re-run 2026-12-28 on
-`feat/dq-assurance`: all gates green, line coverage 96.6%, diff coverage 100%.)
+carries its reason in the skip message. (Counts re-run 2026-12-30 at the
+1.18.0 release: all gates green, line coverage 97.4%.)
 
 **Re-verified 2026-12-21** against `main` at `423c487`: every gate re-run
 green (ruff, format, mypy strict, the architecture and documentation audits,

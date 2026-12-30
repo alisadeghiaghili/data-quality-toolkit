@@ -13,6 +13,8 @@ Dates are the merge dates on `main`.
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-12-30
+
 ### Added
 
 - **Automation: the change gate and `dqt schedule`.** A scheduled DQT has
