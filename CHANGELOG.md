@@ -96,6 +96,22 @@ Dates are the merge dates on `main`.
   aggregate projects `COUNT(*)`, so percent bounds have a real
   denominator, unlike `CONDITIONAL_NOT_NULL`'s. Parity task DQT-05;
   held by `tests/unit/sql/test_column_order.py`.
+- **TEMPORAL_WINDOW and PARENT_COVERAGE: the cross-table pair.** The
+  closed set grows from nineteen to twenty-one. `TEMPORAL_WINDOW`
+  asserts a child table's `event_column` falls within the parent's
+  `[start_column, end_column]` (either bound optional; a NULL upper bound
+  is an OPEN interval — the living person whose `death_date IS NULL` must
+  not have every event violate the rule), through one INNER JOIN: orphans
+  are excluded because `FOREIGN_KEY` owns them. `PARENT_COVERAGE` asserts
+  every row of the target (parent) table has at least `min_children`
+  (default 1, bound as a parameter) matching rows in `child_table`,
+  through one correlated aggregate — no rows materialised. Both validate
+  every table and column name against the discovered schema (an injection
+  string is a named configuration error; the tables survive the attempt),
+  quote through the live dialect, match composite keys whole, answer on
+  empty tables (the NEW-P lesson), and ladder thresholds with a real
+  denominator. Parity task DQT-06; held by
+  `tests/unit/sql/test_cross_table_rules.py`.
 
 ## [1.17.0] — 2026-12-28
 

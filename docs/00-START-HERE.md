@@ -122,7 +122,7 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — nineteen expressions over a closed set; an unknown one
+- **Rules engine** — twenty-one expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
   (character length within `params.min`/`params.max`; NULLs are never
@@ -142,10 +142,17 @@ without one.
   metadata — no query runs), `DATE_GAP` (added 2026-12-15, parity 1.3b:
   business days missing from a date column's coverage between its MIN and
   MAX — `exclude_weekends` / `exclude_dates` remove days from the count; an
-  empty table is a finding, like FRESHNESS) and `COLUMN_ORDER` (added
+  empty table is a finding, like FRESHNESS), `COLUMN_ORDER` (added
   2026-12-30, parity DQT-05: one row's `left_column <op> right_column`
   over a closed operator map; NULLs on either side are not violations;
-  filterable, sampleable, quarantinable, one scan). Cross-table reconciliation:
+  filterable, sampleable, quarantinable, one scan), `TEMPORAL_WINDOW`
+  (added 2026-12-30, parity DQT-06: a child's `event_column` within a
+  parent's `start_column`/`end_column` window — either bound optional, a
+  NULL upper bound an open interval, orphans excluded because
+  `FOREIGN_KEY` owns them) and `PARENT_COVERAGE` (added 2026-12-30,
+  parity DQT-06: every parent row has at least `min_children` matching
+  child rows; one correlated aggregate, no rows materialised).
+  Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
   reference table, with `tolerance` / `tolerance_percent`).
   Count-based rules also carry an optional two-tier `thresholds` ladder
@@ -175,7 +182,7 @@ without one.
   `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
   `test_sample_rows.py`, `test_not_null_sentinels.py`,
   `test_string_hygiene_rules.py`, `test_aggregate_range_monotonic.py`,
-  `test_column_order.py`,
+  `test_column_order.py`, `test_cross_table_rules.py`,
   `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named

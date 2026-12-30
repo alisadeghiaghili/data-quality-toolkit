@@ -47,11 +47,28 @@ Supported expressions
 |                     | Requires ``params.left_column``, ``params.op`` and        |
 |                     | ``params.right_column``; NULLs are not violations.        |
 +---------------------+-----------------------------------------------------------+
+| ``TEMPORAL_WINDOW`` | Child event within a parent window.                       |
+|                     | Requires ``params.parent_table``, ``event_column`` and    |
+|                     | ``join_keys``, plus at least one of                       |
+|                     | ``start_column``/``end_column``; a NULL upper bound       |
+|                     | is an open interval; orphans are excluded.                |
++---------------------+-----------------------------------------------------------+
+| ``PARENT_COVERAGE`` | Every parent row has enough children.                     |
+|                     | Requires ``params.child_table`` and ``join_keys``;        |
+|                     | ``min_children`` (default 1) is bound, never text.        |
++---------------------+-----------------------------------------------------------+
 
-The closed set is nineteen expressions. The table above lists the
+The closed set is twenty-one expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
-``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``
-and ``DATE_GAP`` are table-level (one target per table), and
+``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``,
+``DATE_GAP``, ``TEMPORAL_WINDOW`` and ``PARENT_COVERAGE`` are table-level
+(one target per table). The last two (added 2026-12-30, parity DQT-06)
+join the target against a second table discovered by name:
+``TEMPORAL_WINDOW`` asserts a child's ``event_column`` falls within the
+parent's ``[start_column, end_column]`` window -- either bound optional, a
+NULL upper bound an open interval, orphans excluded because
+``FOREIGN_KEY`` owns them -- and ``PARENT_COVERAGE`` asserts every parent
+row has at least ``min_children`` matching child rows.
 ``ROW_COUNT_MATCH`` / ``AGGREGATE_MATCH``
 reconcile a table against a reference table with an explicit tolerance:
 ``params.reference_table`` (required) and ``reference_schema`` (optional)
@@ -806,6 +823,8 @@ COUNT_BASED_EXPRESSIONS = frozenset(
         "WHITESPACE",
         "MONOTONIC",
         "COLUMN_ORDER",
+        "TEMPORAL_WINDOW",
+        "PARENT_COVERAGE",
         "UNIQUE_TOGETHER",
         "FOREIGN_KEY",
         "CONDITIONAL_NOT_NULL",
@@ -1578,6 +1597,12 @@ def _compile_table_check(
     if expression == "DATE_GAP":
         return _compile_date_gap(run_id, rule, rule_index, table, dialect)
 
+    if expression == "TEMPORAL_WINDOW":
+        return _compile_temporal_window(run_id, rule, rule_index, table, dialect, discovered)
+
+    if expression == "PARENT_COVERAGE":
+        return _compile_parent_coverage(run_id, rule, rule_index, table, dialect, discovered)
+
     return _compile_conditional_not_null(run_id, rule, rule_index, table, dialect, qualified_table)
 
 
@@ -1833,6 +1858,340 @@ def _compile_reconciliation(
 
     return _CompiledCheck(
         rule_index, table, column, from_clause, expressions, (), decode_reconciliation
+    )
+
+
+def _resolve_reference_table(
+    rule: RuleConfig,
+    key: str,
+    expression: str,
+    target: DiscoveredTable,
+    discovered: Sequence[DiscoveredTable],
+) -> DiscoveredTable:
+    """Resolve ``params.<key>`` to a discovered table, by name.
+
+    The name is matched against the run's discovered tables -- the same
+    metadata the rest of the engine validates against -- preferring the
+    target's own schema. An unknown name is a configuration mistake named
+    as one, never a name that reaches SQL: an injection string fails here,
+    before any statement is built.
+
+    Args:
+        rule: The rule to compile.
+        key: The params key naming the table (``parent_table`` or
+            ``child_table``).
+        expression: The expression keyword, for error messages.
+        target: The rule's target table; its schema is preferred.
+        discovered: The run's discovered tables.
+
+    Returns:
+        The resolved table.
+
+    Raises:
+        RuleEvaluationError: If the key is missing, not a string, or names
+            no discovered table.
+
+    Example:
+        parent = _resolve_reference_table(
+            rule, "parent_table", "TEMPORAL_WINDOW", table, discovered
+        )
+    """
+    raw = rule.params.get(key)
+    if not isinstance(raw, str) or not raw:
+        raise RuleEvaluationError(f"{expression} requires params.{key}: the table to join against.")
+    candidates = [t for t in discovered if t.table_name == raw]
+    if not candidates:
+        known = sorted(t.table_name for t in discovered)
+        raise RuleEvaluationError(
+            f"{expression} params.{key} {raw!r} is not a table of this database. "
+            f"Known tables: {known}."
+        )
+    preferred = [t for t in candidates if t.schema_name == target.schema_name]
+    return preferred[0] if preferred else candidates[0]
+
+
+def _checked_join_keys(
+    rule: RuleConfig,
+    expression: str,
+    left_table: DiscoveredTable,
+    right_table: DiscoveredTable,
+    dialect: Dialect,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Validate ``params.join_keys`` and build the ON terms.
+
+    The pairs are ``[left_column, right_column]``: every column is checked
+    against its own table's discovered columns, so an unknown name -- an
+    injection string included -- is a configuration mistake named as one.
+    Composite keys match whole: every pair rides the same ON clause, and
+    a per-column comparison would call a partial match a match.
+
+    Args:
+        rule: The rule to compile.
+        expression: The expression keyword, for error messages.
+        left_table: The table whose columns are the pairs' left side (the
+            child, for both expressions).
+        right_table: The table whose columns are the pairs' right side
+            (the parent, for both expressions).
+        dialect: Dialect supplying quoting.
+
+    Returns:
+        The ON terms (aliased ``c.`` = left, ``p.`` = right) and the
+        validated pairs.
+
+    Raises:
+        RuleEvaluationError: If the key is missing or empty, or a pair is
+            malformed or names an unknown column.
+
+    Example:
+        on_terms, pairs = _checked_join_keys(rule, "PARENT_COVERAGE", child, parent, dialect)
+    """
+    raw = rule.params.get("join_keys")
+    if not isinstance(raw, list | tuple) or not raw:
+        raise RuleEvaluationError(
+            f"{expression} requires params.join_keys: a non-empty list of "
+            "[left_column, right_column] pairs."
+        )
+    left_columns = {column.column_name for column in left_table.columns}
+    right_columns = {column.column_name for column in right_table.columns}
+    pairs: list[tuple[str, str]] = []
+    on_terms: list[str] = []
+    for index, pair in enumerate(raw):
+        if (
+            not isinstance(pair, list | tuple)
+            or len(pair) != 2
+            or not all(isinstance(item, str) and item for item in pair)
+        ):
+            raise RuleEvaluationError(
+                f"{expression} params.join_keys[{index}] must be a "
+                f"[left_column, right_column] pair, got {pair!r}."
+            )
+        left, right = pair
+        if left not in left_columns:
+            raise RuleEvaluationError(
+                f"{expression} join key column {left!r} is not a column of "
+                f"'{left_table.table_name}'. Known columns: {sorted(left_columns)}."
+            )
+        if right not in right_columns:
+            raise RuleEvaluationError(
+                f"{expression} join key column {right!r} is not a column of "
+                f"'{right_table.table_name}'. Known columns: {sorted(right_columns)}."
+            )
+        pairs.append((left, right))
+        on_terms.append(f"c.{dialect.quote_identifier(left)} = p.{dialect.quote_identifier(right)}")
+    return " AND ".join(on_terms), pairs
+
+
+def _compile_temporal_window(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    discovered: Sequence[DiscoveredTable],
+) -> _CompiledCheck:
+    """Compile a TEMPORAL_WINDOW check: a child event within a parent window.
+
+    One ``INNER JOIN`` of the target (the child) against the discovered
+    parent, one aggregate pass. Orphans are excluded by the join: a child
+    row naming no parent is ``FOREIGN_KEY``'s question, and counting it
+    here would make two rules answer one. A NULL upper bound is an OPEN
+    interval -- the living person whose ``death_date IS NULL`` must not
+    have every event violate the rule -- and a NULL event, or a NULL bound
+    on a given row, makes that row's comparison UNKNOWN, which is not a
+    violation. The bare aggregate answers even on an empty join (NEW-P).
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table (the child).
+        dialect: Resolved dialect.
+        discovered: The run's discovered tables, for the parent lookup.
+
+    Returns:
+        The compiled check; ``column_name`` is None (table-level target).
+
+    Raises:
+        RuleEvaluationError: If the params do not describe a runnable
+            window: missing or unknown parent, missing event column, both
+            bounds absent, an unknown bound column, or malformed join keys.
+
+    Example:
+        check = _compile_temporal_window("run-1", rule, 0, table, dialect, discovered)
+    """
+    parent = _resolve_reference_table(rule, "parent_table", "TEMPORAL_WINDOW", table, discovered)
+    event_columns = _require_columns(rule, "event_column", table)
+    if len(event_columns) != 1:
+        raise RuleEvaluationError(
+            "TEMPORAL_WINDOW takes exactly one column in params.event_column, "
+            f"got {len(event_columns)}."
+        )
+    event_column = event_columns[0]
+    start_column = rule.params.get("start_column")
+    end_column = rule.params.get("end_column")
+    if start_column is None and end_column is None:
+        raise RuleEvaluationError(
+            "TEMPORAL_WINDOW requires at least one of params.start_column or "
+            "params.end_column: a window with no bound is not a window."
+        )
+    parent_columns = {column.column_name for column in parent.columns}
+    for name, value in (("start_column", start_column), ("end_column", end_column)):
+        if value is not None and (not isinstance(value, str) or value not in parent_columns):
+            raise RuleEvaluationError(
+                f"TEMPORAL_WINDOW params.{name} {value!r} is not a column of "
+                f"'{parent.table_name}'. Known columns: {sorted(parent_columns)}."
+            )
+    on_terms, _ = _checked_join_keys(rule, "TEMPORAL_WINDOW", table, parent, dialect)
+
+    child_ref = dialect.qualified_identifier(table.schema_name, table.table_name)
+    parent_ref = dialect.qualified_identifier(parent.schema_name, parent.table_name)
+    quoted_event = dialect.quote_identifier(event_column)
+    failure_parts: list[str] = []
+    if start_column is not None:
+        failure_parts.append(f"NOT ({quoted_event} >= p.{dialect.quote_identifier(start_column)})")
+    if end_column is not None:
+        failure_parts.append(
+            f"(p.{dialect.quote_identifier(end_column)} IS NOT NULL "
+            f"AND NOT ({quoted_event} <= p.{dialect.quote_identifier(end_column)}))"
+        )
+    failure = " OR ".join(failure_parts)
+    from_clause = f"{child_ref} AS c INNER JOIN {parent_ref} AS p ON {on_terms}"
+    expressions = (
+        _COUNT_STAR_SQL,
+        f"SUM(CASE WHEN {failure} THEN 1 ELSE 0 END)",
+    )
+
+    def decode_temporal_window(values: Sequence[Any]) -> list[DQIssue]:
+        total, violations = int(values[0]), int(values[1] or 0)
+        if violations == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"{violations} joined row(s) of '{table.table_name}' are "
+                f"outside the window for '{event_column}' against "
+                f"'{parent.table_name}'."
+            ),
+            evidence={
+                "out_of_window_count": violations,
+                "total_rows": total,
+                "parent_table": parent.table_name,
+                "event_column": event_column,
+                "start_column": start_column,
+                "end_column": end_column,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=violations,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index, table, None, from_clause, expressions, (), decode_temporal_window
+    )
+
+
+def _compile_parent_coverage(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    discovered: Sequence[DiscoveredTable],
+) -> _CompiledCheck:
+    """Compile a PARENT_COVERAGE check: every parent row has its children.
+
+    One correlated aggregate per parent row -- ``COUNT(*)`` of the child
+    matches, compared against the bound ``min_children`` -- inside a
+    single ``SUM(CASE WHEN ...)`` over the target. No row is
+    materialised; the bare outer aggregate answers even on an empty parent
+    (NEW-P). A parent row whose join key is NULL matches nothing and is
+    therefore uncovered: the contract says *every* row has at least
+    ``min_children`` matching rows, and NULL matches no row -- the
+    completeness rule flags the same row for its own defect.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table (the parent).
+        dialect: Resolved dialect.
+        discovered: The run's discovered tables, for the child lookup.
+
+    Returns:
+        The compiled check; ``column_name`` is None (table-level target).
+
+    Raises:
+        RuleEvaluationError: If the params do not describe a runnable
+            check: missing or unknown child, malformed join keys, or a
+            ``min_children`` that is not an integer >= 0.
+
+    Example:
+        check = _compile_parent_coverage("run-1", rule, 0, table, dialect, discovered)
+    """
+    child = _resolve_reference_table(rule, "child_table", "PARENT_COVERAGE", table, discovered)
+    min_children = rule.params.get("min_children", 1)
+    if isinstance(min_children, bool) or not isinstance(min_children, int) or min_children < 0:
+        raise RuleEvaluationError(
+            "PARENT_COVERAGE params.min_children must be an integer >= 0 (or "
+            f"absent), got {min_children!r}."
+        )
+    on_terms, pairs = _checked_join_keys(rule, "PARENT_COVERAGE", child, table, dialect)
+
+    parent_ref = dialect.qualified_identifier(table.schema_name, table.table_name)
+    child_ref = dialect.qualified_identifier(child.schema_name, child.table_name)
+    condition = (
+        f"(SELECT COUNT(*) FROM {child_ref} AS c WHERE {on_terms}) "
+        f"< {dialect.parameter_placeholder}"
+    )
+    expressions = (
+        _COUNT_STAR_SQL,
+        f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)",
+    )
+
+    def decode_parent_coverage(values: Sequence[Any]) -> list[DQIssue]:
+        total, uncovered = int(values[0]), int(values[1] or 0)
+        if uncovered == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"{uncovered} row(s) in '{table.table_name}' have fewer than "
+                f"{min_children} matching rows in '{child.table_name}'."
+            ),
+            evidence={
+                "undercovered_count": uncovered,
+                "total_rows": total,
+                "child_table": child.table_name,
+                "join_keys": [list(pair) for pair in pairs],
+                "min_children": min_children,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=uncovered,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        None,
+        f"{parent_ref} AS p",
+        expressions,
+        (min_children,),
+        decode_parent_coverage,
     )
 
 
@@ -2724,6 +3083,8 @@ TABLE_LEVEL_EXPRESSIONS = frozenset(
         "SCHEMA_MATCH",
         "DATE_GAP",
         "COLUMN_ORDER",
+        "TEMPORAL_WINDOW",
+        "PARENT_COVERAGE",
     }
 )
 
