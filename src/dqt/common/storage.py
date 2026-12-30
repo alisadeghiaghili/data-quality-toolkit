@@ -70,7 +70,11 @@ _DEFAULT_DB_PATH: Path = Path("dqt_runs.db")
 #: 4: added ``run_excluded_tables``, so a run persists which tables the
 #: include/exclude filters dropped and why -- the UI shows a run's exclusions
 #: instead of them vanishing into the result.
-SCHEMA_VERSION = 4
+#:
+#: 5: added ``run_table_probes``, so the change gate can compare a probe
+#: column against the previous run's recorded value instead of re-deriving
+#: what "nothing changed" means.
+SCHEMA_VERSION = 5
 
 #: How long a queued writer waits for the write lock, in seconds. SQLite's
 #: default five is shorter than a realistic busy moment -- a fleet run has
@@ -414,6 +418,15 @@ class RunStore:
             CREATE INDEX IF NOT EXISTS idx_run_excluded_tables_run_id
                 ON run_excluded_tables(run_id);
             """,
+            """
+            CREATE TABLE IF NOT EXISTS run_table_probes (
+                run_id      TEXT NOT NULL REFERENCES runs(run_id),
+                schema_name TEXT NOT NULL DEFAULT '',
+                table_name  TEXT NOT NULL,
+                probe_value TEXT NOT NULL,
+                PRIMARY KEY (run_id, schema_name, table_name)
+            );
+            """,
         ]
         with self._transaction() as conn:
             for stmt in ddl:
@@ -709,6 +722,52 @@ class RunStore:
                 (run_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def save_table_probes(self, run_id: str, probes: dict[tuple[str, str], str]) -> None:
+        """Record one run's change-gate probes, one row per table.
+
+        Args:
+            run_id: The run the probes belong to.
+            probes: ``(schema, table)`` -> probe value, stringified by the
+                caller so the comparison is exact rather than type-coerced.
+                Two schemas may hold the same table name; the key carries
+                both so the gate cannot confuse them.
+
+        Example:
+            store.save_table_probes("run-1", {("", "customers"): "42"})
+        """
+        with self._transaction() as conn:
+            conn.executemany(
+                "INSERT INTO run_table_probes"
+                " (run_id, schema_name, table_name, probe_value)"
+                " VALUES (?, ?, ?, ?)",
+                [(run_id, schema, table, value) for (schema, table), value in probes.items()],
+            )
+
+    def load_table_probes(self, run_id: str) -> dict[tuple[str, str], str]:
+        """Return one run's recorded change-gate probes.
+
+        Args:
+            run_id: The run to read.
+
+        Returns:
+            ``(schema, table)`` -> probe value; empty when the run recorded
+            none, which the gate reads as "unknown, run fully" rather than
+            as "nothing changed".
+
+        Example:
+            probes = store.load_table_probes("run-1")
+        """
+        with self._transaction() as conn:
+            rows = conn.execute(
+                "SELECT schema_name, table_name, probe_value FROM run_table_probes"
+                " WHERE run_id = ? ORDER BY schema_name, table_name",
+                (run_id,),
+            ).fetchall()
+        return {
+            (str(row["schema_name"]), str(row["table_name"])): str(row["probe_value"])
+            for row in rows
+        }
 
     def load_metric_history(
         self,

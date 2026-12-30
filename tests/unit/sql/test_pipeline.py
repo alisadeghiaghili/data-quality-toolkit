@@ -153,6 +153,94 @@ class TestDQTPipelineRun:
         assert result.run_id in html
 
 
+class TestChangeGate:
+    """``only_if_changed``: the probe decides whether the run has work."""
+
+    @staticmethod
+    def _pipeline(small_db: str, tmp_path: Path) -> DQTPipeline:
+        return DQTPipeline(
+            ConnectionConfig(id="gate", dsn=small_db),
+            DQPipelineConfig(
+                connection_id="gate",
+                only_if_changed=True,
+                change_probe_column="id",
+            ),
+            store_path=tmp_path / "gate_runs.db",
+            report_dir=tmp_path / "reports",
+        )
+
+    def test_the_first_run_profiles_even_with_the_gate(self, small_db, tmp_path):
+        """Absence of a previous probe is unknown, never unchanged."""
+        result, _ = self._pipeline(small_db, tmp_path).run()
+
+        assert result.status == "success"
+        assert result.tables
+
+    def test_unchanged_data_skips_the_full_run(self, small_db, tmp_path):
+        pipeline = self._pipeline(small_db, tmp_path)
+        first, _ = pipeline.run()
+        assert first.tables
+
+        second, _ = pipeline.run()
+
+        assert second.status == "success"
+        assert second.tables == {}
+        assert second.schemas == []
+
+    def test_added_data_runs_fully_again(self, small_db, tmp_path):
+        pipeline = self._pipeline(small_db, tmp_path)
+        pipeline.run()
+
+        db_file = small_db[len("sqlite:///") :]
+        with sqlite3.connect(db_file) as conn:
+            conn.execute("INSERT INTO customers VALUES (99, 'new@example.com', 'New')")
+            conn.commit()
+
+        third, _ = pipeline.run()
+
+        assert third.tables
+
+    def test_probe_tables_without_a_column_probes_nothing(self, small_db, tmp_path):
+        """The guard answers the caller that bypasses run()."""
+        pipeline = DQTPipeline(
+            ConnectionConfig(id="gate", dsn=small_db),
+            DQPipelineConfig(connection_id="gate"),
+            store_path=tmp_path / "gate_runs.db",
+            report_dir=tmp_path / "reports",
+        )
+
+        assert pipeline._probe_tables([]) == {}
+
+    def test_a_previous_run_without_probes_runs_fully(self, small_db, tmp_path):
+        """The previous run predates the gate: unknown, never unchanged."""
+        plain = DQTPipeline(
+            ConnectionConfig(id="gate", dsn=small_db),
+            DQPipelineConfig(connection_id="gate"),
+            store_path=tmp_path / "gate_runs.db",
+            report_dir=tmp_path / "reports",
+        )
+        plain.run()
+
+        result, _ = self._pipeline(small_db, tmp_path).run()
+
+        assert result.tables
+
+    def test_a_skip_whose_persist_fails_reports_failed(self, small_db, tmp_path, monkeypatch):
+        """A skip is still a run: if persisting it fails, the run says so."""
+        pipeline = self._pipeline(small_db, tmp_path)
+        pipeline.run()
+
+        def boom(result):
+            raise RuntimeError("persist broke")
+
+        monkeypatch.setattr(pipeline, "_persist", boom)
+
+        second, _ = pipeline.run()
+
+        assert second.status == "failed"
+        assert second.stage_errors[0].stage == "persist"
+
+
 class TestTableGlobFiltering:
     """``include_tables`` / ``exclude_tables`` accept glob patterns, not only exact names.
 

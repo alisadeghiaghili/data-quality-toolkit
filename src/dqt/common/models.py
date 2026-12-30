@@ -995,6 +995,11 @@ class DQPipelineConfig(BaseModel):
         actions: Outbound notifications to fire for this run's result. Empty
             by default — a config written before this key existed behaves
             identically. See :class:`ActionConfig` for the trigger ladder.
+        only_if_changed: Skip the full run when the probe column has not
+            moved since the previous run — the change gate behind
+            ``--only-if-changed``.
+        change_probe_column: The monotonic column the gate probes (e.g.
+            ``id`` or ``created_at``); recorded on every run that has one.
 
     Example::
 
@@ -1029,6 +1034,8 @@ class DQPipelineConfig(BaseModel):
     metric_thresholds: dict[str, float] | None = None
     rule_files: list[str] = Field(default_factory=list)
     actions: list[ActionConfig] = Field(default_factory=list)
+    only_if_changed: bool = False
+    change_probe_column: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def check_no_overlap_in_include_exclude(self) -> DQPipelineConfig:
@@ -1089,6 +1096,34 @@ class DQPipelineConfig(BaseModel):
                 f"Out-of-range entries: {out_of_range}."
             )
         return v
+
+    @model_validator(mode="after")
+    def gate_needs_a_probe(self) -> DQPipelineConfig:
+        """Refuse a change gate with nothing to probe.
+
+        ``only_if_changed`` compares a column against the previous run's
+        value; without the column there is nothing to compare, and a gate
+        that compares nothing would skip every run or none of them. The
+        half-request fails loudly at config time instead.
+
+        Returns:
+            The validated config.
+
+        Raises:
+            ValueError: If ``only_if_changed`` is set without
+                ``change_probe_column``.
+
+        Example:
+            DQPipelineConfig(
+                connection_id="c", only_if_changed=True, change_probe_column="id"
+            )
+        """
+        if self.only_if_changed and not self.change_probe_column:
+            raise ValueError(
+                "only_if_changed requires change_probe_column: the gate "
+                "compares that column against the previous run's value."
+            )
+        return self
 
 
 #: The operators a row filter may use — a closed set for the same reason

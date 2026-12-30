@@ -451,6 +451,25 @@ class TestDQPipelineConfig:
         assert cfg.sampling is not None
         assert cfg.sampling.limit == 5000
 
+    def test_only_if_changed_without_a_probe_column_is_refused(self) -> None:
+        """A gate with nothing to probe would skip everything or nothing;
+        the config refuses the half-request instead of guessing."""
+        with pytest.raises(ValidationError, match="change_probe_column"):
+            DQPipelineConfig(connection_id="pg", only_if_changed=True)
+
+    def test_a_probe_column_without_the_gate_is_allowed(self) -> None:
+        """The column alone just records the probe for future gates."""
+        cfg = DQPipelineConfig(connection_id="pg", change_probe_column="id")
+        assert cfg.change_probe_column == "id"
+        assert cfg.only_if_changed is False
+
+    def test_gate_with_probe_column_passes(self) -> None:
+        cfg = DQPipelineConfig(
+            connection_id="pg", only_if_changed=True, change_probe_column="created_at"
+        )
+        assert cfg.only_if_changed is True
+        assert cfg.change_probe_column == "created_at"
+
 
 # ===========================================================================
 # RuleConfig (Pydantic)

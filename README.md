@@ -396,6 +396,7 @@ echo "exit=$?"
 |---|---|
 | [`docs/00-START-HERE.md`](docs/00-START-HERE.md) | Entry point: source-of-truth hierarchy and verified state of the code. |
 | [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) | The tour: connections, rules (every expression and knob), the dashboard, cleansing and quarantine, alerts, CI gating. |
+| [`docs/SCHEDULING.md`](docs/SCHEDULING.md) | Handing DQT to cron / Task Scheduler / systemd: the recipes, the change gate, and reading what comes back. |
 | [`docs/CONVENTIONS-DQT.md`](docs/CONVENTIONS-DQT.md) | Scope, vocabulary, safety model, supported dialects. |
 | [`docs/CONVENTIONS-DQT-data-model.md`](docs/CONVENTIONS-DQT-data-model.md) | Classes, aggregation contract, storage schema. |
 | [`docs/API-STABILITY.md`](docs/API-STABILITY.md) | What the public API promises, and how a name leaves it. |

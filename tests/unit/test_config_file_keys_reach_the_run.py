@@ -81,6 +81,8 @@ class TestNoKeyIsSilentlyDropped:
             "monitoring": {"max_score_drop": 0.1},
             "missingness": {"enabled": True},
             "actions": [{"name": "test-alert", "url": "https://example.com/hook"}],
+            "only_if_changed": True,
+            "change_probe_column": "id",
         }
 
         missing = set(DQPipelineConfig.model_fields) - set(payload)

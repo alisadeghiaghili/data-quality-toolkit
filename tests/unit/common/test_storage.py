@@ -718,6 +718,35 @@ class TestConcurrentWriters:
         assert loaded == {f"run-{i}" for i in range(count)}
 
 
+class TestTableProbes:
+    """The change gate's memory: one probe value per table per run."""
+
+    @staticmethod
+    def _run(run_id: str) -> PipelineResult:
+        return PipelineResult(
+            run_id=run_id,
+            connection_id="conn-a",
+            started_at=datetime(2026, 7, 1, 10, 0, 0, tzinfo=UTC),
+            ended_at=datetime(2026, 7, 1, 10, 5, 0, tzinfo=UTC),
+            status="success",
+        )
+
+    def test_probes_round_trip(self, store: RunStore) -> None:
+        store.save_run(self._run("run-1"))
+
+        store.save_table_probes("run-1", {("", "customers"): "42", ("", "orders"): "7"})
+
+        assert store.load_table_probes("run-1") == {
+            ("", "customers"): "42",
+            ("", "orders"): "7",
+        }
+
+    def test_a_run_without_probes_is_empty_not_an_error(self, store: RunStore) -> None:
+        store.save_run(self._run("run-1"))
+
+        assert store.load_table_probes("run-1") == {}
+
+
 class TestSaveRunIsStrictAboutConstraints:
     """NEW-Y: a save the schema refuses raises — it never silently drops rows.
 

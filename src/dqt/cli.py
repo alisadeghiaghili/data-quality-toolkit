@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -166,6 +167,20 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Write a machine-readable JSON export of the run here. Exit codes are unchanged.",
     )
+    profile.add_argument(
+        "--only-if-changed",
+        dest="only_if_changed",
+        action="store_true",
+        help="Skip the full run when the probe column has not moved since the "
+        "previous run -- pair with --change-probe-column.",
+    )
+    profile.add_argument(
+        "--change-probe-column",
+        dest="change_probe_column",
+        default=None,
+        metavar="COL",
+        help="Monotonic column the change gate probes (required with --only-if-changed).",
+    )
     fleet = sub.add_parser(
         "fleet",
         help="Run every member config concurrently, one store, worst exit code.",
@@ -205,6 +220,60 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=FAIL_ON_CHOICES,
         default="error",
         help="Findings threshold that fails a member (default: error).",
+    )
+    schedule = sub.add_parser(
+        "schedule",
+        help="Run the fleet on an interval until stopped -- the native loop.",
+    )
+    schedule.add_argument(
+        "--config",
+        dest="config",
+        required=True,
+        metavar="FILE",
+        help="Fleet file listing member config files under 'members:'.",
+    )
+    schedule.add_argument(
+        "--interval",
+        dest="interval",
+        type=int,
+        default=86400,
+        metavar="SECONDS",
+        help="Seconds between iterations (default: 86400, a day).",
+    )
+    schedule.add_argument(
+        "--once",
+        dest="once",
+        action="store_true",
+        help="Run one iteration and exit -- what cron calls.",
+    )
+    schedule.add_argument(
+        "--store",
+        dest="store",
+        default=None,
+        metavar="PATH",
+        help="Shared RunStore SQLite file (default: dqt_runs.db).",
+    )
+    schedule.add_argument(
+        "--report-dir",
+        dest="report_dir",
+        default=None,
+        metavar="DIR",
+        help="Directory for member HTML reports (default: current directory).",
+    )
+    schedule.add_argument(
+        "--workers",
+        dest="workers",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Maximum members running at once per iteration (default: 4).",
+    )
+    schedule.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=FAIL_ON_CHOICES,
+        default="error",
+        help="Findings threshold that fails an iteration (default: error).",
     )
     # --commit is deliberately absent. It used to open the connection
     # read-write, which mattered while run() had a cleansing stage; Q1 removed
@@ -463,6 +532,10 @@ def _build_pipeline_config(
     if include_schemas is not None:
         settings["include_schemas"] = include_schemas
     settings.setdefault("rule_files", [])
+    if getattr(args, "only_if_changed", False):
+        settings["only_if_changed"] = True
+    if getattr(args, "change_probe_column", None):
+        settings["change_probe_column"] = args.change_probe_column
 
     return DQPipelineConfig(**settings)
 
@@ -709,6 +782,38 @@ def run_fleet(
         return list(pool.map(_run, members))
 
 
+def _report_outcomes(outcomes: Sequence[FleetOutcome], fail_on: str) -> int:
+    """Print one line per fleet member and return the worst exit code.
+
+    Args:
+        outcomes: One outcome per member, in file order.
+        fail_on: Findings threshold deciding whether findings fail a member.
+
+    Returns:
+        The worst exit code across the members, on the DQT-06 contract.
+
+    Example:
+        code = _report_outcomes(outcomes, "error")
+    """
+    worst = ExitCode.SUCCESS
+    for outcome in outcomes:
+        if isinstance(outcome, FleetFailure):
+            code = (
+                ExitCode.CONFIGURATION_ERROR
+                if outcome.phase == "config"
+                else ExitCode.INTERNAL_ERROR
+            )
+            print(f"{outcome.connection_id}: FAILED -- {outcome.error}")
+        else:
+            code = decide_exit_code(outcome.result, fail_on=fail_on)
+            report = f" (report: {outcome.report_path})" if outcome.report_path else ""
+            print(
+                f"{outcome.connection_id}: {outcome.result.run_id} {outcome.result.status}{report}"
+            )
+        worst = max(worst, code)
+    return int(worst)
+
+
 def _cmd_fleet(args: argparse.Namespace) -> int:
     """Run every member config concurrently; exit with the worst outcome.
 
@@ -729,23 +834,48 @@ def _cmd_fleet(args: argparse.Namespace) -> int:
     outcomes = run_fleet(
         members, store_path=store_path, report_dir=report_dir, workers=args.workers
     )
+    return _report_outcomes(outcomes, args.fail_on)
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    """Run the fleet on an interval until stopped -- the native loop.
+
+    A supervised service manager (systemd, NSSM, Task Scheduler) restarts
+    this process when it dies; the loop itself never dies on a bad
+    iteration: one member failing is reported and the next iteration runs
+    anyway, because a schedule that quits on its first bad day is a
+    schedule nobody trusts. Ctrl-C stops it between iterations, gracefully.
+
+    Args:
+        args: Parsed arguments: ``config`` (the fleet file), ``interval``,
+            ``once``, ``store``, ``report_dir``, ``workers``, ``fail_on``.
+
+    Returns:
+        The worst exit code seen across iterations (0 on a clean stop), on
+        the DQT-06 contract.
+
+    Example:
+        code = _cmd_schedule(args)
+    """
+    members = load_fleet_members(args.config)
+    store_path = Path(args.store) if args.store else Path.cwd() / _DEFAULT_STORE_FILENAME
+    report_dir = Path(args.report_dir) if args.report_dir else None
     worst = ExitCode.SUCCESS
-    for outcome in outcomes:
-        if isinstance(outcome, FleetFailure):
-            code = (
-                ExitCode.CONFIGURATION_ERROR
-                if outcome.phase == "config"
-                else ExitCode.INTERNAL_ERROR
+    try:
+        while True:
+            outcomes = run_fleet(
+                members,
+                store_path=store_path,
+                report_dir=report_dir,
+                workers=args.workers,
             )
-            print(f"{outcome.connection_id}: FAILED -- {outcome.error}")
-        else:
-            code = decide_exit_code(outcome.result, fail_on=args.fail_on)
-            report = f" (report: {outcome.report_path})" if outcome.report_path else ""
-            print(
-                f"{outcome.connection_id}: {outcome.result.run_id} {outcome.result.status}{report}"
-            )
-        worst = max(worst, code)
-    return int(worst)
+            worst = max(worst, ExitCode(_report_outcomes(outcomes, args.fail_on)))
+            if args.once:
+                return worst
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("schedule: interrupted -- stopping between iterations")
+        return int(worst)
 
 
 def _cmd_profile(args: argparse.Namespace) -> int:
@@ -1210,6 +1340,7 @@ def main() -> None:
     handlers = {
         "profile": _cmd_profile,
         "fleet": _cmd_fleet,
+        "schedule": _cmd_schedule,
         "serve": _cmd_serve,
         "check": _cmd_check,
         "suggest-rules": _cmd_suggest_rules,
