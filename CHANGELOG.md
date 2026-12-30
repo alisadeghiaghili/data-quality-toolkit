@@ -29,6 +29,18 @@ Dates are the merge dates on `main`.
   manager: it never dies on a bad iteration, and `--once` is what cron
   calls. `docs/SCHEDULING.md` carries the cron / Task Scheduler / systemd
   recipes and the honest limits of the gate.
+- **Coded sentinels on `NOT NULL` (`params.sentinels`).** A NULL is the
+  obvious missing value; production tables also carry coded ones — `""`,
+  `"N/A"`, `"نامشخص"`, `-99`. A `NOT NULL` rule may name up to 64 uniform
+  scalar sentinels (all strings, or all finite numbers; booleans, `None`,
+  NaN, infinity, empty and mixed lists are refused loudly by name) and
+  count them as violations through ONE shared parameterized predicate —
+  the grouped count, the bounded `sample_rows` evidence and the
+  quarantine move are the same rows by construction. The values are bound
+  parameters, never SQL text: an injection-string sentinel counts its row
+  and breaks nothing. Without the key the compiled SQL is byte-identical
+  to before. Parity task DQT-02; held by
+  `tests/unit/sql/test_not_null_sentinels.py`.
 
 ## [1.17.0] — 2026-12-28
 

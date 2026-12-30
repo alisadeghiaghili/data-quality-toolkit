@@ -600,6 +600,32 @@ sample read fails the check like any other query — a diagnostic extra is
 not a silent second
 verdict.
 
+### Count coded-missing values as violations
+
+NULL is not the only missing value a real table carries. `""`, `"N/A"`,
+`"نامشخص"`, `-99` — codes that mean "unknown" without being NULL. A
+`NOT NULL` rule names them with `params.sentinels`:
+
+```yaml
+  - name: status_completeness
+    dimension: completeness
+    severity: error
+    scope: {table_pattern: customers, column_pattern: status}
+    expression: NOT NULL
+    params:
+      sentinels: ["", "N/A", "نامشخص"]
+      sample_rows: true
+```
+
+Up to 64 values, uniform — all strings, or all finite numbers. Booleans,
+`None`, NaN, infinity, empty and mixed lists are refused loudly by name:
+a long code list is a reference set, and belongs in a lookup table behind
+`REFERENCE`. The values are bound parameters, never SQL text — an
+injection-looking sentinel counts its row and breaks nothing. One shared
+predicate drives the count, the bounded sample and the quarantine move,
+so the counted, sampled and moved sets are the same rows. A `NOT NULL`
+rule without the key compiles to exactly the SQL it always did.
+
 ### Let DQT draft the first pass
 
 Writing rules for a schema you have never seen is the slowest part of

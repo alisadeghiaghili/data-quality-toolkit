@@ -123,6 +123,7 @@ from dqt.common.models import (
     ConnectionConfig,
 )
 from dqt.exceptions import CleansingError, ReadOnlyViolationError
+from dqt.sql._coded_missing import checked_sentinels, coded_missing_predicate
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql.dialects.base import Dialect
 from dqt.sql.knowledge import reference_set_from_params, unmatched_count_fragment
@@ -846,10 +847,12 @@ def _checked_column(
 def _quarantine_not_null(
     rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
 ) -> tuple[str, str, tuple[Any, ...]]:
-    """The predicate for a NOT NULL quarantine: the column IS NULL, no join.
+    """The predicate for a NOT NULL quarantine: the column IS NULL, or one of
+    the rule's coded sentinels (parity DQT-02), with no join.
 
     Split out of :func:`_quarantine_predicate` so each expression's shape
-    lives in one place (S3776).
+    lives in one place (S3776). The predicate is the rule engine's own
+    shared one, so the moved set is the counted set by construction.
 
     Args:
         rule: The rule sub-config.
@@ -858,13 +861,16 @@ def _quarantine_not_null(
         table_name: The source table's name, for error messages.
 
     Returns:
-        Empty FROM suffix, the ``IS NULL`` predicate, no binds.
+        Empty FROM suffix, the missing-value predicate, and the sentinel
+        binds (none without sentinels).
 
     Example:
         suffix, where, binds = _quarantine_not_null(rule, dialect, cols, "orders")
     """
     column = dialect.quote_identifier(_checked_column(rule, "column", known_columns, table_name))
-    return "", f"{column} IS NULL", ()
+    sentinels = checked_sentinels(rule["sentinels"]) if "sentinels" in rule else ()
+    predicate, binds = coded_missing_predicate(column, sentinels, dialect)
+    return "", predicate, binds
 
 
 def _quarantine_range_predicate(
