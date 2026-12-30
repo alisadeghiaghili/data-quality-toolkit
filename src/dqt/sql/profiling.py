@@ -141,6 +141,16 @@ class ColumnProfile:
         distinct_is_approximate: Whether *distinct_count* is an estimate.
             Set from what the engine actually did, not from what was asked
             for, so a request an engine cannot honour reads as exact.
+        zero_count: Count of ``0`` values (numeric columns; parity DQT-11),
+            or ``None`` for a type that does not suit it.
+        negative_count: Count of values below zero (numeric columns).
+        stddev_value: Standard deviation (numeric columns), or ``None``.
+            PostgreSQL and SQL Server give a **sample** deviation; SQLite
+            has no genuine one and reports ``None`` rather than passing a
+            population figure off as the same statistic.
+        empty_string_count: Count of ``''`` values (text columns).
+        min_length: Shortest value's character count (text columns).
+        max_length: Longest value's character count (text columns).
 
     Example:
         profile = ColumnProfile(
@@ -164,6 +174,15 @@ class ColumnProfile:
     distinct_count: int | None = None
     normalized_distinct_count: int | None = None
     distinct_is_approximate: bool = False
+    # Parity DQT-11: type-gated counters, computed in the same single
+    # aggregate SELECT. Each is None for a column its type does not suit
+    # (or an empty table, where the aggregate is NULL) -- absent, not zero.
+    zero_count: int | None = None
+    negative_count: int | None = None
+    stddev_value: float | None = None
+    empty_string_count: int | None = None
+    min_length: int | None = None
+    max_length: int | None = None
 
 
 @dataclass(slots=True)
@@ -195,6 +214,29 @@ class TableProfile:
     row_count: int
     columns: list[ColumnProfile]
     sampling: dict[str, object] | None = None
+
+
+def _read_count(row: Any, position: int | None) -> int | None:
+    """Read one optional integer aggregate from the shared row, NULL-safe.
+
+    An aggregate over no rows is NULL -- SQLite's ``SUM``/``MIN``/``MAX``
+    over an empty set answer ``NULL``, not zero -- and a statistic the
+    column's type does not suit has no position at all. Both read as
+    ``None`` rather than a misleading zero (parity DQT-11).
+
+    Args:
+        row: The single row the aggregate query returned.
+        position: The statistic's position, or None when not asked for.
+
+    Returns:
+        The integer value, or ``None``.
+
+    Example:
+        assert _read_count((5, None), 0) == 5
+    """
+    if position is None or row[position] is None:
+        return None
+    return int(row[position])
 
 
 @dataclass(slots=True)
@@ -232,6 +274,14 @@ class _ColumnPlan:
     distinct: int | None = None
     normalized_distinct: int | None = None
     distinct_is_approximate: bool = False
+    # Parity DQT-11: positions of the type-gated counters, each None when
+    # the column's type does not suit it (so it was never appended).
+    zero_count: int | None = None
+    negative_count: int | None = None
+    stddev: int | None = None
+    empty_string_count: int | None = None
+    min_length: int | None = None
+    max_length: int | None = None
 
     def read(self, row: Any, row_count: int) -> ColumnProfile:
         """Build this column's profile from the shared aggregate row.
@@ -262,6 +312,14 @@ class _ColumnPlan:
             distinct_count=distinct,
             normalized_distinct_count=folded,
             distinct_is_approximate=self.distinct_is_approximate,
+            zero_count=_read_count(row, self.zero_count),
+            negative_count=_read_count(row, self.negative_count),
+            stddev_value=(
+                None if self.stddev is None or row[self.stddev] is None else float(row[self.stddev])
+            ),
+            empty_string_count=_read_count(row, self.empty_string_count),
+            min_length=_read_count(row, self.min_length),
+            max_length=_read_count(row, self.max_length),
         )
 
 
@@ -428,6 +486,30 @@ class SqlProfiler:
         if self._dialect.supports_mean(column.data_type):
             plan.mean = len(expressions)
             expressions.append(self._dialect.mean_expression(quoted, column.data_type))
+            # Parity DQT-11: the numeric counters and the dialect's stddev
+            # ride this same single SELECT -- expressions, not queries, so
+            # the single-pass invariant holds. SQLite's stddev_sql is None
+            # (no genuine stddev), so no expression is appended there.
+            plan.zero_count = len(expressions)
+            expressions.append(f"SUM(CASE WHEN {quoted} = 0 THEN 1 ELSE 0 END)")
+            plan.negative_count = len(expressions)
+            expressions.append(f"SUM(CASE WHEN {quoted} < 0 THEN 1 ELSE 0 END)")
+            stddev = self._dialect.stddev_sql(quoted)
+            if stddev is not None:
+                plan.stddev = len(expressions)
+                expressions.append(stddev)
+
+        if self._dialect.is_text_type(column.data_type):
+            # Parity DQT-11: the text counters and the character-length
+            # bounds, in the same single SELECT. char_length_sql carries
+            # each engine's honest character count (DQT-03).
+            plan.empty_string_count = len(expressions)
+            expressions.append(f"SUM(CASE WHEN {quoted} = '' THEN 1 ELSE 0 END)")
+            length = self._dialect.char_length_sql(quoted)
+            plan.min_length = len(expressions)
+            expressions.append(f"MIN({length})")
+            plan.max_length = len(expressions)
+            expressions.append(f"MAX({length})")
 
         # Distinct counting asks a question of its own: some types cannot be
         # compared for equality at all (PostgreSQL's json, geometric types;

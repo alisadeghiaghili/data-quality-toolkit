@@ -848,6 +848,28 @@ class SqliteDialect:
         """
         return f"LENGTH({column_sql})"
 
+    def stddev_sql(self, quoted_column: str) -> str | None:
+        """Report that SQLite has no genuine standard deviation.
+
+        SQLite has no built-in ``STDDEV``. The single-pass population form
+        ``SQRT(AVG(x*x) - AVG(x)*AVG(x))`` would answer a *different*
+        question from the sample deviations PostgreSQL and SQL Server give,
+        so passing it off as the same statistic would be exactly the
+        wrong-number-wears-a-real-label failure this profiler refuses. The
+        honest answer is ``None``; the profile records the absence rather
+        than filling it with a differently-defined number.
+
+        Args:
+            quoted_column: An already-quoted column reference (unused).
+
+        Returns:
+            ``None``.
+
+        Example:
+            assert SqliteDialect().stddev_sql('"x"') is None
+        """
+        return None
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

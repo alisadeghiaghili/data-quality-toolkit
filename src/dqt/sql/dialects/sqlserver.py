@@ -1157,6 +1157,23 @@ class SqlServerDialect:
         """
         return f"LEN({column_sql} + N'x') - 1"
 
+    def stddev_sql(self, quoted_column: str) -> str:
+        """Return the sample standard deviation (``STDEV``).
+
+        T-SQL's ``STDEV`` is the sample standard deviation (the ``n - 1``
+        denominator), matching PostgreSQL's ``STDDEV_SAMP``.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+
+        Returns:
+            ``STDEV(<column>)``.
+
+        Example:
+            assert SqlServerDialect().stddev_sql('"x"') == 'STDEV("x")'
+        """
+        return f"STDEV({quoted_column})"
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

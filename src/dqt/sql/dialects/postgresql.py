@@ -780,6 +780,24 @@ class PostgresqlDialect:
         """
         return f"CHAR_LENGTH({column_sql})"
 
+    def stddev_sql(self, quoted_column: str) -> str:
+        """Return the sample standard deviation (``STDDEV_SAMP``).
+
+        PostgreSQL's sample standard deviation over the column's values --
+        the ``n - 1`` denominator, the usual choice for a sample of a
+        larger population.
+
+        Args:
+            quoted_column: An already-quoted column reference.
+
+        Returns:
+            ``STDDEV_SAMP(<column>)``.
+
+        Example:
+            assert PostgresqlDialect().stddev_sql('"x"') == 'STDDEV_SAMP("x")'
+        """
+        return f"STDDEV_SAMP({quoted_column})"
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Force a byte-exact comparison regardless of the column's collation.
 

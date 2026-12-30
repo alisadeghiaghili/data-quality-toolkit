@@ -835,6 +835,31 @@ class Dialect(Protocol):
         """
         ...
 
+    def stddev_sql(self, quoted_column: str) -> str | None:
+        """Return the standard-deviation aggregate for a numeric column, or None.
+
+        Added for parity DQT-11 (rich profiling). Only called where
+        :meth:`supports_mean` is already ``True``; this decides *how* to
+        measure a column's spread, not *whether*. The engines disagree on
+        which spread they offer, and each implementation says so plainly:
+        PostgreSQL and SQL Server give a **sample** standard deviation,
+        while SQLite has no built-in one and answers ``None`` rather than
+        pass off a differently-defined deviation as the same number. The
+        caller records the absence honestly
+        (:attr:`dqt.sql.profiling.ColumnProfile.stddev_value`).
+
+        Args:
+            quoted_column: An already-quoted column reference.
+
+        Returns:
+            A complete standard-deviation aggregate expression, or ``None``
+            when this engine offers no genuine one.
+
+        Example:
+            assert PostgresqlDialect().stddev_sql('"x"') == 'STDDEV_SAMP("x")'
+        """
+        ...
+
     def exact_text_expression(self, quoted_column: str) -> str:
         """Return an expression whose distinct count is case- and space-sensitive.
 
