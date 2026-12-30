@@ -56,7 +56,20 @@ def _presented_token(request: Request) -> str | None:
 
 
 class UITokenAuthMiddleware(BaseHTTPMiddleware):
-    """Demand ``DQT_UI_TOKEN`` on every route but the liveness probe."""
+    """Demand ``DQT_UI_TOKEN`` on every route but the liveness probe.
+
+    Example::
+
+        from dqt.ui.app import app  # the dashboard installs this gate at import
+        from fastapi.testclient import TestClient
+
+        client = TestClient(app)
+        # DQT_UI_TOKEN unset (the default): client.get("/runs") -> 200.
+        # DQT_UI_TOKEN set: the same call -> 401 without a credential, 200
+        # with ``Authorization: Bearer <token>`` (or ``?token=<token>``);
+        # /health stays open either way.  Every branch: the named tests in
+        # tests/unit/ui/test_ui_auth.py.
+    """
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Check the request's token before the route runs.
