@@ -254,6 +254,19 @@ TRANSLATIONS: dict[str, dict[Language, str]] = {
     "row_count_changes": {"en": "Row count changes", "fa": "تغییر تعداد ردیف‌ها"},
     "column_changes": {"en": "Column changes", "fa": "تغییرات ستون‌ها"},
     "no_changes": {"en": "No changes.", "fa": "تغییری رخ نداده است."},
+    # Run-to-run diff and veridist bridge (parity DQT-12 / DQT-15). The
+    # distribution-fit labels name the columns of the veridist report block;
+    # "converged" renders its cell through the pass/fail verdicts above.
+    "distribution_fit": {
+        "en": "Distribution fit (sibling package)",
+        "fa": "برازش توزیع (بستهٔ هم‌خانواده)",
+    },
+    "distribution_family": {"en": "Family", "fa": "خانواده"},
+    "event_count": {"en": "Events", "fa": "رویدادها"},
+    "censored_count": {"en": "Censored", "fa": "سانسور‌شده"},
+    "converged": {"en": "Converged", "fa": "همگرا"},
+    "fitted_parameters": {"en": "Fitted parameters", "fa": "پارامترهای برازش‌یافته"},
+    "null_rows": {"en": "NULL rows", "fa": "ردیف‌های نال"},
 }
 
 
