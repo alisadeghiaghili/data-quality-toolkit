@@ -295,6 +295,7 @@ details[open] > summary {{ margin-bottom: 8px; }}
 .dqt-track {{ fill: var(--track); }}
 .dqt-fill, .dqt-bar {{ fill: var(--brand); }}
 .dqt-trend-line {{ stroke: var(--brand); stroke-width: 2; fill: none; }}
+.dqt-trend-band {{ fill: var(--brand); opacity: 0.12; }}
 .dqt-spark-line {{ stroke: var(--brand); stroke-width: 2; fill: none; }}
 .dqt-scorecard, .dqt-score-bar {{ vertical-align: middle; }}
 .dqt-unmeasured {{ display: none; }}

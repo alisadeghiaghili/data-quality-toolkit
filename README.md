@@ -139,7 +139,12 @@ computed with SQL, against the live database, without extracting the data.
   is, and a metric seen for the first time has no drift rather than zero drift.
   Two stored runs can also be diffed end to end — `compare_runs`, surfaced as
   `dqt diff-runs` — schema changes, row-count and column-stat deltas, and
-  issues appeared versus resolved, as a bilingual EN/FA HTML page.
+  issues appeared versus resolved, as a bilingual EN/FA HTML page. A
+  statistical **anomaly engine** (parity DQT-14) judges each metric against
+  the distribution of its last `window_size` stored runs — z-score, MAD, EWMA,
+  relative-rate, or same-weekday seasonal bands, stdlib-only — and stays
+  silent below `min_history_runs` rather than inventing a verdict; the trends
+  chart draws each series' own spread as a band.
 - **Reporting** — a self-contained HTML report, **bilingual EN/FA**
   (`--language fa` renders it right-to-left), with score bars, severity
   badges, per-rule verdicts and sample failing rows, a machine-readable JSON

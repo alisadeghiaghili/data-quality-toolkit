@@ -35,6 +35,35 @@ def test_trends_page_shows_an_empty_state_when_there_are_no_trends() -> None:
     assert "empty" in html
 
 
+def test_a_multi_point_series_gets_a_descriptive_band() -> None:
+    """The trends band is the series' own spread (mean +/- stdev), drawn."""
+    html = trends_page(
+        metric_trends=[
+            (
+                "orders.email",
+                [
+                    {"run_id": "r1", "when": "2026-09-01", "score": 0.5},
+                    {"run_id": "r2", "when": "2026-09-02", "score": 0.9},
+                    {"run_id": "r3", "when": "2026-09-03", "score": 0.7},
+                ],
+            ),
+        ]
+    )
+    # Assert on the drawn rect, not the bare class: the stylesheet is inlined
+    # in every page, so the class name is always present.
+    assert '<rect class="dqt-trend-band"' in html
+
+
+def test_a_single_point_series_has_no_band() -> None:
+    """One observation has no spread to describe, so no band is drawn."""
+    html = trends_page(
+        metric_trends=[
+            ("orders.email", [{"run_id": "r1", "when": "2026-09-01", "score": 0.5}]),
+        ]
+    )
+    assert '<rect class="dqt-trend-band"' not in html
+
+
 def test_trends_route_draws_the_latest_run_column_trends(monkeypatch, tmp_path) -> None:
     """``/ui/trends`` discovers the newest successful run's column metrics and
     renders their trends, end to end through a store seeded with two runs."""

@@ -79,6 +79,7 @@ class TestNoKeyIsSilentlyDropped:
             "classification": {"enabled": True},
             "timeliness": {"max_age_days": 7},
             "monitoring": {"max_score_drop": 0.1},
+            "anomaly": {"strategy": "z_score", "min_history_runs": 3},
             "missingness": {"enabled": True},
             "actions": [{"name": "test-alert", "url": "https://example.com/hook"}],
             "only_if_changed": True,

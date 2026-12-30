@@ -251,6 +251,37 @@ Dates are the merge dates on `main`.
   `tests/unit/common/test_storage_migration.py` and
   `tests/unit/test_alerts.py` (the contract test runs a live localhost
   server through a 300-second cooldown with an injected clock).
+- **A statistical anomaly engine over stored metric history.** Parity task
+  DQT-14, the `G5 = 9` half against Deequ's `MetricsRepository` and
+  Elementary's training-window detection, on 100% stdlib `statistics` (no
+  scipy). The new `dqt.sql.anomaly` module holds pure judges -- no store, no
+  clock, no I/O -- so every number is hand-testable: `z_score` (mean ± k ×
+  sample stdev), `mad` (median ± k × 1.4826 × MAD, the robust sibling: one
+  corrupted historical observation widens a z band and can let a genuine fall
+  slip under it, while the median barely moves and the MAD stays near zero, so
+  MAD still flags it), `ewma` (exponentially weighted moving average center),
+  `relative_rate` (change relative to the previous run, `eps`-guarded against
+  a zero previous value), and `weekday_seasonal` (a band over the runs of the
+  current run's weekday -- a weekend dip is normal, the same dip on a Tuesday
+  is not). The zero-spread guard replaces the band with `tolerance` when the
+  history is flat: any move past it flags, a zero move passes, and a
+  `ZeroDivisionError` is structurally impossible. Direction control:
+  `fall_only` (default, for scores in `[0, 1]` so cleaner data never alerts),
+  `rise_only`, `both` (essential for row-count volume, where a 10x duplicate
+  load is a rise). `AnomalyConfig` + `DQPipelineConfig.anomaly` (None by
+  default, frozen with a dated comment); `monitoring.anomaly_issues` is the
+  store-wired layer -- column-scoped dimension metrics become warning issues
+  in their dimension, `row_count` anomalies are detected but ride on the
+  metric's metadata (the closed six-dimension set has no honest name for a
+  volume spike, and `DQIssue.dimension` is DB-enforced). **The honesty rule is
+  load-bearing:** fewer than `min_history_runs` observations is insufficient
+  history -- zero issues, and the count recorded as
+  `anomaly_insufficient_history_count`, never a verdict invented from two data
+  points; `weekday_seasonal` applies the same rule per weekday. The trends
+  chart now draws each series' own mean ± stdev as a descriptive band (the
+  HTML screens are not a frozen surface). Held by
+  `tests/unit/sql/test_anomaly_detection.py` (39 tests, every number
+  hand-computed and re-derived in a scratch calculation) plus viz/trends tests.
 
 ## [1.17.0] — 2026-12-28
 

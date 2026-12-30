@@ -264,27 +264,45 @@ def bar_chart(series: Sequence[tuple[str, float]], *, title: str) -> Chart:
     return Chart(svg=svg, text=text)
 
 
-def trend_line(points: Sequence[tuple[str, float]], *, title: str) -> Chart:
+def trend_line(
+    points: Sequence[tuple[str, float]],
+    *,
+    title: str,
+    band: tuple[float, float] | None = None,
+) -> Chart:
     """Draw scores over time, oldest on the left.
 
     Args:
         points: ``(when, score)`` pairs in chronological order. Each score is
             a value in ``[0, 1]``.
         title: Heading for the chart. Escaped.
+        band: An optional ``(lower, upper)`` spread in ``[0, 1]`` drawn as a
+            shaded region behind the line -- the series' own descriptive band
+            (the trends screen passes its mean +/- one standard deviation), so
+            a reader sees where the metric usually sits and whether the latest
+            point falls outside it. It is a *description* of the plotted
+            history, not an anomaly verdict: verdicts are the configured
+            engine's issues, reported elsewhere. ``None`` (the default) draws
+            no band, exactly as before.
 
     Returns:
         The :class:`Chart`. Fewer than two points cannot make a line, so the
         text says so rather than drawing a single dot as a trend.
 
     Raises:
-        ValueError: If any score is outside ``[0, 1]``.
+        ValueError: If any score is outside ``[0, 1]``, or a band bound is.
 
     Example:
         chart = trend_line([("2026-09-01", 0.9), ("2026-09-02", 1.0)], title="Score")
+        banded = trend_line(points, title="Score", band=(0.8, 1.0))
     """
     safe_title = html.escape(title)
     for _, score in points:
         _validate_score(score)
+    if band is not None:
+        lower, upper = band
+        _validate_score(lower)
+        _validate_score(upper)
 
     if len(points) < 2:
         return Chart(
@@ -307,10 +325,23 @@ def trend_line(points: Sequence[tuple[str, float]], *, title: str) -> Chart:
         coordinates.append(f"{x:g},{y:g}")
         described.append(f"{html.escape(when)} {_percent(score)}")
 
+    band_svg = ""
+    if band is not None:
+        lower, upper = band
+        # The band spans the full plot width at the band's y range: upper is a
+        # high score (small y), lower a low score (large y).
+        y_top = round(TREND_PADDING + (1.0 - upper) * plot, 2)
+        y_bottom = round(TREND_PADDING + (1.0 - lower) * plot, 2)
+        band_svg = (
+            f'<rect class="dqt-trend-band" x="{TREND_PADDING}" y="{y_top}" '
+            f'width="{span}" height="{round(y_bottom - y_top, 2)}"></rect>'
+        )
+
     text = f"{safe_title}: " + ", ".join(described)
     svg = (
         f'<svg class="dqt-trend" width="{TREND_WIDTH}" height="{TREND_HEIGHT}" '
         f'role="img" aria-label="{text}">'
+        f"{band_svg}"
         f'<polyline class="dqt-trend-line" fill="none" points="{" ".join(coordinates)}"></polyline>'
         "</svg>"
     )

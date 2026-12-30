@@ -135,6 +135,22 @@ class TestGeometryIsProportional:
         assert high_y == pytest.approx(TREND_PADDING)
         assert low_y == pytest.approx(TREND_HEIGHT - TREND_PADDING)
 
+    def test_a_band_draws_a_shaded_region_behind_the_line(self) -> None:
+        """The band is a rect spanning the plot width at the band's y range."""
+        chart = trend_line([("a", 0.9), ("b", 0.8)], title="Score", band=(0.7, 0.95))
+        assert 'class="dqt-trend-band"' in chart.svg
+        # The rect comes before the polyline, so the line draws on top.
+        assert chart.svg.index("dqt-trend-band") < chart.svg.index("dqt-trend-line")
+
+    def test_no_band_by_default_draws_no_rect(self) -> None:
+        """The band is opt-in; the default chart is exactly what it always was."""
+        chart = trend_line([("a", 0.9), ("b", 0.8)], title="Score")
+        assert "dqt-trend-band" not in chart.svg
+
+    def test_an_out_of_range_band_bound_is_refused(self) -> None:
+        with pytest.raises(ValueError):
+            trend_line([("a", 0.9), ("b", 0.8)], title="Score", band=(0.7, 1.5))
+
 
 class TestAScoreOutsideItsRangeIsRefused:
     """A bar wider than its track is a drawing of an impossible number."""
