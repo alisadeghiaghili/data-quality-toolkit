@@ -124,6 +124,7 @@ from dqt.common.models import (
 )
 from dqt.exceptions import CleansingError, ReadOnlyViolationError
 from dqt.sql._coded_missing import checked_sentinels, coded_missing_predicate
+from dqt.sql._column_order import checked_operator, column_order_condition
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql._string_hygiene import (
     checked_length_bounds,
@@ -741,6 +742,8 @@ QUARANTINE_PLAN_COLUMN = "dqt_plan_id"
 #: built by the rule engine's own hygiene predicates — the moved set is
 #: the counted set by construction, same as REFERENCE. The table-level
 #: expressions stay out: their verdicts are about a table, not rows.
+#: Parity DQT-05's COLUMN_ORDER joins the same group, through the
+#: engine's shared operator/predicate module.
 _QUARANTINE_EXPRESSIONS = (
     "NOT NULL",
     "RANGE",
@@ -750,6 +753,7 @@ _QUARANTINE_EXPRESSIONS = (
     "REGEX",
     "STRING_LENGTH",
     "WHITESPACE",
+    "COLUMN_ORDER",
 )
 
 
@@ -1023,6 +1027,43 @@ def _quarantine_conditional_not_null(
     )
 
 
+def _quarantine_column_order(
+    rule: dict[str, Any], dialect: Dialect, known_columns: set[str], table_name: str
+) -> tuple[str, str, tuple[Any, ...]]:
+    """The predicate for a COLUMN_ORDER quarantine: the engine's own condition.
+
+    Built by the rule engine's shared predicate and operator map, so the
+    moved set is the counted set *by construction* -- the REFERENCE lesson,
+    followed by STRING_LENGTH/WHITESPACE and here too.
+
+    Args:
+        rule: The rule sub-config (``left_column``, ``op``, ``right_column``).
+        dialect: Dialect supplying quoting.
+        known_columns: The source table's column names.
+        table_name: The source table's name, for error messages.
+
+    Returns:
+        Empty FROM suffix, the violation predicate, no binds.
+
+    Raises:
+        ValueError: If a column is unknown, the two sides are the same
+            column, or the operator is outside the closed map.
+
+    Example:
+        suffix, where, binds = _quarantine_column_order(rule, dialect, cols, "bookings")
+    """
+    left = _checked_column(rule, "left_column", known_columns, table_name)
+    right = _checked_column(rule, "right_column", known_columns, table_name)
+    if left == right:
+        raise ValueError(
+            f"quarantine COLUMN_ORDER left_column and right_column must differ (both are '{left}')."
+        )
+    sql_op = checked_operator(rule.get("op"))
+    quoted_left = dialect.quote_identifier(left)
+    quoted_right = dialect.quote_identifier(right)
+    return "", column_order_condition(quoted_left, quoted_right, sql_op), ()
+
+
 def _quarantine_unique(
     rule: dict[str, Any],
     source: DiscoveredTable,
@@ -1142,9 +1183,9 @@ def _quarantine_predicate(
 
     1.7a's three expressions violate through a single portable WHERE clause
     and carry no FROM suffix, as do parity DQT-03's STRING_LENGTH and
-    WHITESPACE — through the rule engine's own hygiene predicates, so the
-    moved set is the counted set by construction. 1.7b's three carry an
-    extraction shape of their own:
+    WHITESPACE and DQT-05's COLUMN_ORDER — through the rule engine's own
+    shared predicates, so the moved set is the counted set by construction.
+    1.7b's three carry an extraction shape of their own:
 
     * **UNIQUE** — every member of a duplicate group moves, not just the
       count's "extra" rows: keeping "the first" member would be an
@@ -1215,6 +1256,8 @@ def _quarantine_predicate(
         return _quarantine_string_length(rule, dialect, known_columns, table_name)
     if expression == "WHITESPACE":
         return _quarantine_whitespace(rule, dialect, known_columns, table_name)
+    if expression == "COLUMN_ORDER":
+        return _quarantine_column_order(rule, dialect, known_columns, table_name)
     return _quarantine_regex(rule, dialect, known_columns, table_name)
 
 

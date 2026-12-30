@@ -80,6 +80,22 @@ Dates are the merge dates on `main`.
   unchanged. Parity task DQT-04; held by
   `tests/unit/sql/test_aggregate_range_monotonic.py` and the extended
   `tests/unit/test_classification.py`.
+- **COLUMN_ORDER: intra-row column comparisons.** The closed set grows
+  from eighteen to nineteen: a table-scoped count rule asserting
+  `left_column <op> right_column` (e.g. `start_date <= end_date`,
+  `discount <= price`) over one grouped scan. The operator is a closed
+  map (`<`, `<=`, `>`, `>=`, `==`, `!=` — the SQL operator is the map's
+  value, never the raw text); both columns are checked against the
+  discovered table and must differ, so an injection string is a named
+  configuration error. Rows with NULL on either side are not violations
+  (a missing end date is a completeness problem, not an ordering one).
+  The predicate is shared with the quarantine move through
+  `dqt.sql._column_order`, so the counted and moved sets are the same
+  rows by construction. The expression is filterable (the derived table
+  carries the population), sampleable, and threshold-laddered — its
+  aggregate projects `COUNT(*)`, so percent bounds have a real
+  denominator, unlike `CONDITIONAL_NOT_NULL`'s. Parity task DQT-05;
+  held by `tests/unit/sql/test_column_order.py`.
 
 ## [1.17.0] — 2026-12-28
 

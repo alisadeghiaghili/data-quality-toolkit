@@ -227,11 +227,11 @@ absent. Tests: `tests/unit/sql/test_classification_runs.py`
 `RuleRunResult` (per rule, summary): `run_id`, `rule_name`, `targets_checked`,
 `targets_failed`, `targets_error`.
 
-The `expression` field accepts exactly eighteen values, normalised to upper
+The `expression` field accepts exactly nineteen values, normalised to upper
 case and dispatched in `sql/rules.py`: nine column-level — `NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH` and `WHITESPACE`
 (added 2026-12-30, parity DQT-03), `AGGREGATE_RANGE` and `MONOTONIC`
-(added 2026-12-30, parity DQT-04) — seven table-level
+(added 2026-12-30, parity DQT-04) — eight table-level
 (`TABLE_LEVEL_EXPRESSIONS`) — `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
 `CONDITIONAL_NOT_NULL`, the three added 2026-12-13 (parity Phase 1.3a):
 `FRESHNESS` (newest timestamp vs `max_age` + `unit`, minute/hour/day; naive
@@ -243,7 +243,9 @@ span between a date column's MIN and MAX; `params.column`,
 `exclude_weekends`, `exclude_dates`; the one check whose verdict comes from
 a bounded rows fetch — the day *set*, not a count — and the one table-level
 count expression whose percent thresholds have a denominator, the business
-days in the span) — and two cross-table reconciliation expressions (added
+days in the span) — and `COLUMN_ORDER` (added 2026-12-30, parity DQT-05:
+one row's two columns compared under a closed operator map; NULLs on
+either side are not violations) — and two cross-table reconciliation expressions (added
 2026-12-13, parity Phase 1.2) — `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` —
 which compare a table against `params.reference_table` with an explicit
 `tolerance` / `tolerance_percent` and, for the latter, `column` and

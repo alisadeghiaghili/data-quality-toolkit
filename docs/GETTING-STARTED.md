@@ -289,7 +289,7 @@ rules:
 Point a config file at it and pass that to `--config`. There are working
 examples in `examples/rules/`.
 
-Eighteen expressions are available; this section walks through the ones a
+Nineteen expressions are available; this section walks through the ones a
 first rule file needs. Seven apply to a **column** — `NOT NULL`, `UNIQUE`,
 `RANGE`, `REGEX` and `REFERENCE` (values must appear in a reference list or
 table), plus `STRING_LENGTH` and `WHITESPACE` (added 2026-12-30, parity
@@ -535,10 +535,10 @@ evaluates — total rows, or the non-NULL checked count for `REFERENCE`. A
 `--fail-on error` CI gate ignores the warn tier and fails only on the fail
 tier: that split is the whole point.
 
-The ladder applies to the twelve count-based expressions (`NOT NULL`,
+The ladder applies to the thirteen count-based expressions (`NOT NULL`,
 `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`, `WHITESPACE`,
-`MONOTONIC`, `UNIQUE_TOGETHER`, `FOREIGN_KEY`, `CONDITIONAL_NOT_NULL`,
-`DATE_GAP`) —
+`MONOTONIC`, `COLUMN_ORDER`, `UNIQUE_TOGETHER`, `FOREIGN_KEY`,
+`CONDITIONAL_NOT_NULL`, `DATE_GAP`) —
 percent bounds are refused for the three table-level expressions whose
 aggregates compute no row count (`DATE_GAP` excepted: its denominator is
 the business days in the span). The rest have their own knob
@@ -580,9 +580,11 @@ every count zero, and zero violations pass. Percent thresholds are of the
 **filtered** population — "warn at 1%" for a rule that only sees active
 rows means 1% of active rows.
 
-The filterable set is six of the column-level count-based expressions
-(`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `STRING_LENGTH`, `WHITESPACE`);
-`MONOTONIC` is refused, because filtering changes the sequence it judges.
+The filterable set is the six column-level count-based expressions
+(`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `STRING_LENGTH`, `WHITESPACE`)
+plus the table-scoped `COLUMN_ORDER` (filtering changes the population,
+not the comparison); `MONOTONIC` is refused, because filtering changes
+the sequence it judges.
 The table-level expressions and `REFERENCE` are refused by name — their
 shapes need per-fragment filter integration — rather than silently
 ignoring the key.
@@ -616,11 +618,11 @@ promised. **Matching**: the sample predicate mirrors the aggregate's — a
 filtered rule samples from its subset, and RANGE's samples exclude NULLs
 because its count does.
 
-Eight expressions are covered: the five whose violating rows are a single
+Nine expressions are covered: the six whose violating rows are a single
 portable WHERE clause (`NOT NULL`, `RANGE`, `CONDITIONAL_NOT_NULL`,
-`STRING_LENGTH`, `WHITESPACE`), and the three that needed an extraction
-shape of their own (`UNIQUE`, `REFERENCE`, `REGEX`, added 2026-12-14,
-parity 1.6c). UNIQUE's sample is a
+`STRING_LENGTH`, `WHITESPACE`, `COLUMN_ORDER`), and the three that needed
+an extraction shape of their own (`UNIQUE`, `REFERENCE`, `REGEX`, added
+2026-12-14, parity 1.6c). UNIQUE's sample is a
 window over the duplicate groups keeping rank > 1 — exactly the count's
 "extra" rows, one arbitrary member of each group staying behind.
 REFERENCE samples through the violation condition the fragment was built
@@ -1033,12 +1035,12 @@ Three things to know:
   `revert()` puts every row back — NULLs included — and empties the
   destination. The log is the source of truth, so a revert works even if the
   destination was altered since.
-- **Eight expressions are covered**: `NOT NULL`, `RANGE` and
+- **Nine expressions are covered**: `NOT NULL`, `RANGE` and
   `CONDITIONAL_NOT_NULL` (1.7a — violating rows are a single portable
   WHERE clause), plus `UNIQUE`, `REFERENCE` and `REGEX` (1.7b, same day),
-  plus `STRING_LENGTH` and `WHITESPACE` (parity DQT-03 — through the rule
-  engine's own hygiene predicates, so the moved set is the counted set by
-  construction, as with `REFERENCE`).
+  plus `STRING_LENGTH`, `WHITESPACE` and `COLUMN_ORDER` (parity DQT-03/05
+  — through the rule engine's own shared predicates, so the moved set is
+  the counted set by construction, as with `REFERENCE`).
   UNIQUE moves **every member of a duplicate group** — keeping "the first"
   would be an arbitrary, non-reproducible choice about which row survives
   a destructive operation. REFERENCE moves through the rule fragment's own

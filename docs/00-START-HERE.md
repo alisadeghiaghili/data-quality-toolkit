@@ -122,7 +122,7 @@ without one.
   `sql/profiling.py`, `sql/diagnostics.py`. Profiling is single-pass per table.
   Held by `tests/unit/sql/test_profiling.py`, `test_diagnostics.py`,
   `test_schema_discovery.py`, `test_profiling_cost.py`.
-- **Rules engine** — eighteen expressions over a closed set; an unknown one
+- **Rules engine** — nineteen expressions over a closed set; an unknown one
   is rejected rather than executed (`sql/rules.py`). Column-level:
   `NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`, `STRING_LENGTH`
   (character length within `params.min`/`params.max`; NULLs are never
@@ -139,10 +139,13 @@ without one.
   (newest timestamp vs `max_age` + `unit`; an empty table is a finding, not
   a crash), `ROW_COUNT` (absolute `min`/`max` range; neither bound is
   refused), `SCHEMA_MATCH` (compares the two tables' discovered column
-  metadata — no query runs), and `DATE_GAP` (added 2026-12-15, parity 1.3b:
+  metadata — no query runs), `DATE_GAP` (added 2026-12-15, parity 1.3b:
   business days missing from a date column's coverage between its MIN and
   MAX — `exclude_weekends` / `exclude_dates` remove days from the count; an
-  empty table is a finding, like FRESHNESS). Cross-table reconciliation:
+  empty table is a finding, like FRESHNESS) and `COLUMN_ORDER` (added
+  2026-12-30, parity DQT-05: one row's `left_column <op> right_column`
+  over a closed operator map; NULLs on either side are not violations;
+  filterable, sampleable, quarantinable, one scan). Cross-table reconciliation:
   `ROW_COUNT_MATCH`, `AGGREGATE_MATCH` (SUM/AVG/MIN/MAX/COUNT against a
   reference table, with `tolerance` / `tolerance_percent`).
   Count-based rules also carry an optional two-tier `thresholds` ladder
@@ -172,6 +175,7 @@ without one.
   `tests/unit/common/test_rule_thresholds_models.py`, `test_rule_filter.py`,
   `test_sample_rows.py`, `test_not_null_sentinels.py`,
   `test_string_hygiene_rules.py`, `test_aggregate_range_monotonic.py`,
+  `test_column_order.py`,
   `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named

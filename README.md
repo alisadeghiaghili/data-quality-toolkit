@@ -97,11 +97,12 @@ computed with SQL, against the live database, without extracting the data.
   column reports no mean rather than a misleading zero.
 - **Diagnostics** — turn statistics into structured, evidence-carrying issues.
   All six dimensions.
-- **Rules** — declarative checks from YAML or JSON: eighteen expressions over
-  a closed set (nine column-scoped, nine table-scoped — composite keys,
+- **Rules** — declarative checks from YAML or JSON: nineteen expressions over
+  a closed set (nine column-scoped, ten table-scoped — composite keys,
   undeclared foreign keys, conditional requirements, cross-table
   reconciliation, freshness, volume ranges, schema shape, date coverage,
-  string length, whitespace hygiene, aggregate bounds, monotonicity), with optional
+  string length, whitespace hygiene, aggregate bounds, monotonicity,
+  intra-row column order), with optional
   threshold ladders (warn before fail, plus an optional critical tier),
   row filters, sample failing rows, and per-rule
   enable/disable.
@@ -233,9 +234,9 @@ without a stable row locator. The refusal names the fix: give the table a key.
 ## Rules
 
 Rules are declarative, defined in YAML or JSON, and compile to set-based SQL —
-never a row-by-row loop. **Eighteen expressions**, over a closed set: nine
+never a row-by-row loop. **Nineteen expressions**, over a closed set: nine
 column-scoped (`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `REFERENCE`,
-`STRING_LENGTH`, `WHITESPACE`, `AGGREGATE_RANGE`, `MONOTONIC`) and nine
+`STRING_LENGTH`, `WHITESPACE`, `AGGREGATE_RANGE`, `MONOTONIC`) and ten
 **table-scoped**, compiled once per table. The table-scoped family:
 `UNIQUE_TOGETHER` (a composite key the schema does not declare),
 `FOREIGN_KEY` (referential integrity for relationships the database does
@@ -246,7 +247,9 @@ table, with an explicit tolerance), and the monitoring trio `FRESHNESS` (is
 data still arriving?), `ROW_COUNT` (did the load land a plausible number?)
 and `SCHEMA_MATCH` (did the migration keep the shape?), plus `DATE_GAP`
 (are business days missing between the first and last date a column holds?
-— the coverage walk, added 2026-12-15). Unknown expressions are rejected
+— the coverage walk, added 2026-12-15), and `COLUMN_ORDER` (do two columns
+of one row satisfy `start_date <= end_date`? NULLs are not violations,
+added 2026-12-30). Unknown expressions are rejected
 rather than executed — the closed set is what keeps a rule file from
 becoming an arbitrary-SQL escape hatch.
 
