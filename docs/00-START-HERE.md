@@ -178,6 +178,15 @@ without one.
   loudly by name — through one shared parameterized predicate across the
   count, the sample and the quarantine move, so the counted, sampled and
   moved sets are the same rows; without the key the SQL is byte-identical.
+  `group_by` (added 2026-12-30, parity DQT-08) turns a count-based rule
+  into a *segmented* check: the violation count is evaluated per group in
+  one `GROUP BY` pass, and the finding reports the total number of failing
+  groups plus the worst ten in `evidence["failing_groups"]` — never one
+  query per group, so the cost is constant in group cardinality. At most
+  four columns; the count-based expressions only (`FRESHNESS` excluded on
+  purpose — its verdict is a client-side date comparison that a bounded
+  grouped total cannot carry); refused by name elsewhere, and `sample_rows`
+  is refused with it.
   Held by `test_rules.py`,
   `test_table_rules.py`, `test_knowledge.py`, `test_sql_injection.py`,
   `test_reconciliation_rules.py`, `test_volume_freshness_schema_rules.py`,
@@ -187,7 +196,7 @@ without one.
   `test_string_hygiene_rules.py`, `test_aggregate_range_monotonic.py`,
   `test_column_order.py`, `test_cross_table_rules.py`,
   `test_schema_spec_rule.py`, `test_odcs_contracts.py`,
-  `tests/unit/sql/dialects/test_char_length_sql.py`.
+  `test_group_by_rules.py`, `tests/unit/sql/dialects/test_char_length_sql.py`.
 - **`regex` on every dialect** (DQT-04) — SQLite gets a registered Python `re`
   callback, PostgreSQL its native `~`, and SQL Server is refused with a named
   error rather than reporting a false result. Held by `test_rules.py`.

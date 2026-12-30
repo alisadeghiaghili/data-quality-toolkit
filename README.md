@@ -104,8 +104,8 @@ computed with SQL, against the live database, without extracting the data.
   string length, whitespace hygiene, aggregate bounds, monotonicity,
   intra-row column order, temporal windows, parent coverage, schema spec), with optional
   threshold ladders (warn before fail, plus an optional critical tier),
-  row filters, sample failing rows, and per-rule
-  enable/disable.
+  row filters, per-group segmentation (`group_by`), sample failing rows,
+  and per-rule enable/disable.
 - **Alerts** — outbound webhook actions on a completed run, with a trigger
   ladder (`all` / `on_failure` / `on_critical_failure` / `warning`), a
   bounded payload, and the URL masked as a credential would be.
