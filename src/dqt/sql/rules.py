@@ -43,8 +43,12 @@ Supported expressions
 | ``MONOTONIC``       | Order versus ``params.order_by`` (consistency).           |
 |                     | Requires ``params.direction``.                            |
 +---------------------+-----------------------------------------------------------+
+| ``COLUMN_ORDER``    | One row's two columns compared: ``left <op> right``.      |
+|                     | Requires ``params.left_column``, ``params.op`` and        |
+|                     | ``params.right_column``; NULLs are not violations.        |
++---------------------+-----------------------------------------------------------+
 
-The closed set is eighteen expressions. The table above lists the
+The closed set is nineteen expressions. The table above lists the
 column-level family; ``UNIQUE_TOGETHER``, ``FOREIGN_KEY``,
 ``CONDITIONAL_NOT_NULL``, ``FRESHNESS``, ``ROW_COUNT``, ``SCHEMA_MATCH``
 and ``DATE_GAP`` are table-level (one target per table), and
@@ -121,6 +125,7 @@ from dqt.common.models import (
 )
 from dqt.exceptions import RuleEvaluationError
 from dqt.sql._coded_missing import checked_sentinels, coded_missing_predicate
+from dqt.sql._column_order import checked_operator, column_order_condition
 from dqt.sql._connect import get_connection, get_dialect_for
 from dqt.sql._string_hygiene import (
     checked_length_bounds,
@@ -800,6 +805,7 @@ COUNT_BASED_EXPRESSIONS = frozenset(
         "STRING_LENGTH",
         "WHITESPACE",
         "MONOTONIC",
+        "COLUMN_ORDER",
         "UNIQUE_TOGETHER",
         "FOREIGN_KEY",
         "CONDITIONAL_NOT_NULL",
@@ -820,7 +826,15 @@ _TABLE_LEVEL_COUNT_EXPRESSIONS = frozenset(
 #: per-fragment filter integration, and REFERENCE compares through qualified
 #: references a derived table does not carry; both are refused by name.
 _FILTERABLE_EXPRESSIONS = frozenset(
-    {_NOT_NULL_EXPRESSION, "UNIQUE", "RANGE", "REGEX", "STRING_LENGTH", "WHITESPACE"}
+    {
+        _NOT_NULL_EXPRESSION,
+        "UNIQUE",
+        "RANGE",
+        "REGEX",
+        "STRING_LENGTH",
+        "WHITESPACE",
+        "COLUMN_ORDER",
+    }
 )
 
 #: How many rows a failing check's sample carries. An arbitrary bounded
@@ -837,9 +851,10 @@ SAMPLE_ROW_LIMIT = 5
 #: "extra" rows), REFERENCE (the fragment's own violation condition —
 #: built next to the aggregate, so sample and count cannot drift), and
 #: REGEX (the dialect's own match predicate). Parity DQT-03 added
-#: STRING_LENGTH and WHITESPACE to the portable-predicate group. The
-#: table-level expressions still cannot: their verdicts are about a table,
-#: not about rows.
+#: STRING_LENGTH and WHITESPACE, and DQT-05 COLUMN_ORDER (table-scoped,
+#: but its predicate is the portable one), to the portable-predicate
+#: group. The remaining table-level expressions still cannot: their
+#: verdicts are about a table, not about rows.
 _SAMPLEABLE_EXPRESSIONS = frozenset(
     {
         _NOT_NULL_EXPRESSION,
@@ -850,6 +865,7 @@ _SAMPLEABLE_EXPRESSIONS = frozenset(
         "REGEX",
         "STRING_LENGTH",
         "WHITESPACE",
+        "COLUMN_ORDER",
     }
 )
 
@@ -1374,6 +1390,117 @@ def _compile_conditional_not_null(
         decode_conditional,
         sample_statement=sample_statement,
         sample_binds=sample_binds,
+    )
+
+
+def _compile_column_order_check(
+    run_id: str,
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    dialect: Dialect,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+) -> _CompiledCheck:
+    """Compile a COLUMN_ORDER check: one row's two columns, compared.
+
+    Table-scoped (one target per table; the columns are named in params),
+    but intercepted in :func:`_compile_check` before the table-level
+    dispatch, because it is filterable and the derived table plus the
+    filter's binds have to ride with it. The predicate is the shared one
+    from :mod:`dqt.sql._column_order`, so the count, the sample and the
+    quarantine move name the same rows by construction; NULLs on either
+    side are not violations.
+
+    Args:
+        run_id: Pipeline run identifier.
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        dialect: Resolved dialect.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The filter's binds, ahead of the condition's (there
+            are none: the operator is a map value, the columns are
+            identifiers checked against the table).
+
+    Returns:
+        The compiled check, with its sample.
+
+    Raises:
+        RuleEvaluationError: If a column is missing or unknown, the two
+            sides are the same column, or the operator is outside the
+            closed map.
+
+    Example:
+        check = _compile_column_order_check(
+            "run-1", rule, 0, table, dialect, et, ()
+        )
+    """
+    left_columns = _require_columns(rule, "left_column", table)
+    right_columns = _require_columns(rule, "right_column", table)
+    if len(left_columns) != 1 or len(right_columns) != 1:
+        raise RuleEvaluationError(
+            "COLUMN_ORDER takes exactly one column in params.left_column and "
+            f"params.right_column (got {len(left_columns)} and {len(right_columns)})."
+        )
+    left, right = left_columns[0], right_columns[0]
+    if left == right:
+        raise RuleEvaluationError(
+            "COLUMN_ORDER params.left_column and params.right_column must differ "
+            f"(both are '{left}')."
+        )
+    raw_op = rule.params.get("op")
+    sql_op = checked_operator(raw_op)
+
+    quoted_left = dialect.quote_identifier(left)
+    quoted_right = dialect.quote_identifier(right)
+    condition = column_order_condition(quoted_left, quoted_right, sql_op)
+    expressions = (_COUNT_STAR_SQL, f"SUM(CASE WHEN {condition} THEN 1 ELSE 0 END)")
+    sample_statement, sample_binds = _maybe_sample(
+        rule, dialect, effective_table, condition, filter_binds
+    )
+
+    def decode_column_order(values: Sequence[Any]) -> list[DQIssue]:
+        total, breaches = int(values[0]), int(values[1] or 0)
+        if breaches == 0:
+            return []
+        issue = _issue(
+            run_id,
+            rule,
+            table,
+            None,
+            message=(
+                f"{breaches} row(s) in '{table.table_name}' violate "
+                f"{left} {raw_op} {right} (rows with NULL on either side are "
+                "not violations)."
+            ),
+            evidence={
+                "breach_count": breaches,
+                "left_column": left,
+                "right_column": right,
+                "op": raw_op,
+                "total_rows": total,
+            },
+        )
+        return _apply_thresholds(
+            [issue],
+            count=breaches,
+            total_rows=total,
+            thresholds=rule.thresholds,
+            base_severity=rule.severity,
+        )
+
+    return _CompiledCheck(
+        rule_index,
+        table,
+        None,
+        effective_table,
+        expressions,
+        (),
+        decode_column_order,
+        sample_statement=sample_statement,
+        sample_binds=sample_binds,
+        filter_binds=filter_binds,
     )
 
 
@@ -2596,6 +2723,7 @@ TABLE_LEVEL_EXPRESSIONS = frozenset(
         "ROW_COUNT",
         "SCHEMA_MATCH",
         "DATE_GAP",
+        "COLUMN_ORDER",
     }
 )
 
@@ -2819,7 +2947,8 @@ def _filter_derived_table(
             "expression's shape does not carry one (the table-level shapes "
             "need per-fragment integration; REFERENCE compares through "
             "qualified references a derived table does not carry). Supported "
-            "with a filter in v1: NOT NULL, UNIQUE, RANGE, REGEX."
+            "with a filter: NOT NULL, UNIQUE, RANGE, REGEX, STRING_LENGTH, "
+            "WHITESPACE, COLUMN_ORDER."
         )
     predicate, filter_binds = _filter_predicate(rule.filter, table, dialect)
     alias = dialect.quote_identifier("dqt_filtered")
@@ -2858,7 +2987,8 @@ def _validate_sample_request(rule: RuleConfig, expression: str) -> None:
             f"{expression} does not support params.sample_rows: its verdict "
             "is about a table, not about rows, so there is no failing-row "
             "set to sample. Supported: NOT NULL, RANGE, "
-            "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX."
+            "CONDITIONAL_NOT_NULL, UNIQUE, REFERENCE, REGEX, STRING_LENGTH, "
+            "WHITESPACE, COLUMN_ORDER."
         )
 
 
@@ -3875,6 +4005,17 @@ def _compile_check(
 
     # params.sample_rows is checked before the dispatch, by name.
     _validate_sample_request(rule, expression)
+
+    # COLUMN_ORDER is table-scoped (one target per table, columns named in
+    # params) but filterable: its predicate quotes columns bare and runs
+    # unchanged inside the filtered derived table, exactly like the
+    # column-level branches -- so it is intercepted here, with the derived
+    # table and the filter's binds in hand, instead of routed to
+    # _compile_table_check, which carries neither.
+    if expression == "COLUMN_ORDER":
+        return _compile_column_order_check(
+            run_id, rule, rule_index, table, dialect, effective_table, filter_binds
+        )
 
     # Dispatched before the column is quoted, because a table-level check has
     # no column and quoting None is not a question with an answer.
