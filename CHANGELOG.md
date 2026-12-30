@@ -223,6 +223,34 @@ Dates are the merge dates on `main`.
   not a gate (exit 3 only when a run is not stored). Held by
   `tests/unit/sql/test_dependency_discovery.py` and
   `tests/unit/sql/test_run_comparison.py`.
+- **Durable run-store migrations, and alert suppression/grouping.** Parity
+  task DQT-13, two halves that only work together. *Migrations*:
+  `RunStore.init_schema` no longer refuses the store's own past — a v3-or-
+  newer store migrates forward through the ordered, purely additive chain
+  (`_MIGRATION_DDL`: v3→v4 `run_excluded_tables`, v4→v5
+  `run_table_probes`, v5→v6 `alert_state`), one transaction, every historical
+  row intact (runs, metrics, issues, rule results, the cleansing plan/log
+  `revert` reads). A store *newer* than the running DQT, one below the v3
+  baseline, or one that is not a readable database is refused loudly as the
+  new `StorageError` — naming the file, the version found, and the fix — and
+  refusals write nothing. The version history is git-verified: the chain is
+  additive, no column was ever altered, so the frozen migration DDL cannot
+  drift from what each version actually ran. *Suppression*:
+  `ActionConfig.cooldown_seconds` (default 0, bounded 0…604800) and
+  `group_by_dimension` (default False), both frozen with a dated comment so
+  pre-DQT-13 configs parse unchanged. The window is durable `alert_state`
+  state — a scheduled job is a fresh process each run — keyed by
+  `(action, connection[, dimension])`; `group_by_dimension` fires one alert
+  per DQ dimension the run's issues carry, each with its own cooldown and a
+  payload scoped to it. A failed delivery is never recorded (retried, not
+  suppressed by an alert that never arrived); any failure to read the state
+  reads as "never sent", because a missed notification is worse than a
+  duplicate. `dqt profile` wires the store through; `dqt check` persists no
+  runs and so never suppresses — a CI gate has no yesterday. Suppressed
+  deliveries are reported on stderr explicitly. Held by
+  `tests/unit/common/test_storage_migration.py` and
+  `tests/unit/test_alerts.py` (the contract test runs a live localhost
+  server through a 300-second cooldown with an injected clock).
 
 ## [1.17.0] — 2026-12-28
 

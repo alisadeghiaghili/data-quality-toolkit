@@ -114,7 +114,10 @@ computed with SQL, against the live database, without extracting the data.
   and per-rule enable/disable.
 - **Alerts** — outbound webhook actions on a completed run, with a trigger
   ladder (`all` / `on_failure` / `on_critical_failure` / `warning`), a
-  bounded payload, and the URL masked as a credential would be.
+  bounded payload, and the URL masked as a credential would be. A scheduled
+  job's repeated identical failures are suppressed inside a durable
+  `cooldown_seconds` window (optionally grouped per DQ dimension with
+  `group_by_dimension`); failed deliveries are retried, never suppressed.
 - **Candidate rules** — `dqt suggest-rules` reads what a profile measured
   (or, with `--from-store`, what the most recent run stored) and proposes
   the rules that would keep it measured: a file for a human to review,
