@@ -1421,6 +1421,14 @@ class RuleConfig(BaseModel):
             thresholds are of that subset. v1: the four column-level
             count-based expressions (NOT NULL, UNIQUE, RANGE, REGEX); the
             engine refuses it elsewhere, by name.
+        group_by: Optional segmentation columns (added 2026-12-30, parity
+            DQT-08). A non-empty tuple turns the rule into a *segmented*
+            check: the expression's violation count is evaluated per group in
+            one ``GROUP BY`` pass, and the finding reports the total number of
+            failing groups plus the worst ``MAX_GROUP_EVIDENCE`` groups in its
+            evidence — never one query per group. At most four columns; only
+            the count-based expressions accept it, and the engine refuses it
+            elsewhere, by name.
         enabled: ``False`` skips the rule before any compile (added
             2026-12-14). The run summary still names it, with zero targets —
             a disabled rule is a decision the rule file recorded, and the
@@ -1455,6 +1463,10 @@ class RuleConfig(BaseModel):
     thresholds: RuleThresholds | None = None
     enabled: bool = True
     filter: RuleFilter | None = None
+    group_by: tuple[str, ...] = Field(
+        default=(),
+        description="Segmentation columns for a segmented (group_by) check.",
+    )
 
     @field_validator("name")
     @classmethod
@@ -1558,6 +1570,40 @@ class RuleConfig(BaseModel):
                     f"RuleConfig.params[{key!r}] must be an int or float, "
                     f"got {type(bound).__name__}."
                 )
+        return v
+
+    @field_validator("group_by")
+    @classmethod
+    def group_by_must_be_a_bounded_column_tuple(cls, v: tuple[str, ...]) -> tuple[str, ...]:
+        """Refuse an unbounded or empty ``group_by`` (parity DQT-08).
+
+        Segmentation is a lens on the rows, not a free-for-all: at most four
+        columns (a five-column ``GROUP BY`` is a different query per rule, and
+        a mistake more often than a design), and every column a non-empty
+        string (an empty column name cannot be quoted into a ``GROUP BY``).
+        Whether each column exists on the target table is checked at compile
+        time, where the table is known.
+
+        Args:
+            v: The group_by tuple as written in the config.
+
+        Returns:
+            The tuple unchanged.
+
+        Raises:
+            ValueError: If more than four columns, or an empty/blank column.
+
+        Example:
+            RuleConfig(name="r", ..., group_by=("branch_id", "country"))
+        """
+        if len(v) > 4:
+            raise ValueError(
+                f"group_by takes at most 4 columns (got {len(v)}): a wider "
+                "GROUP BY is a different query per rule, not a segmentation."
+            )
+        for column in v:
+            if not column.strip():
+                raise ValueError(f"group_by columns must be non-empty strings (got {column!r}).")
         return v
 
 

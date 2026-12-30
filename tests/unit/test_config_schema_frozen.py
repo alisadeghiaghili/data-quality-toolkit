@@ -112,6 +112,13 @@ FROZEN_CONFIG_SCHEMA: dict[str, set[str]] = {
         # 1.5b). Optional: a rule file written before it parses unchanged and
         # sees every row, which is what makes it a minor rather than a break.
         "filter",
+        # Added 2026-12-30 for segmented checks (parity DQT-08). Optional and
+        # empty by default -- a rule file written before it parses unchanged
+        # and runs unsegmented, which is what makes it a minor rather than a
+        # break. The model bounds it (non-empty strings, at most four
+        # columns); the engine bounds it further (count-based expressions
+        # only, columns checked against the target table).
+        "group_by",
     },
     "RuleScope": {"schema_pattern", "table_pattern", "column_pattern"},
     # Added 2026-12-14 with the threshold ladder; the third rung

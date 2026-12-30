@@ -660,6 +660,39 @@ predicate drives the count, the bounded sample and the quarantine move,
 so the counted, sampled and moved sets are the same rows. A `NOT NULL`
 rule without the key compiles to exactly the SQL it always did.
 
+### Check each group separately
+
+A single count can hide a problem confined to one group — or spread across
+all of them. `group_by` segments a count-based rule: the violation count is
+evaluated per group, in one `GROUP BY` pass.
+
+```yaml
+  - name: email_completeness_by_branch
+    dimension: completeness
+    severity: error
+    scope: {table_pattern: employees, column_pattern: email}
+    expression: NOT NULL
+    group_by: [branch_id]
+```
+
+The finding reports the total number of failing groups and names the worst
+ten in `evidence["failing_groups"]` — each with its group values, its row
+count and its violation count. The group set is never materialised on the
+client: a summary statement answers the totals in one row and a bounded
+fetch names the worst pages, so the cost is constant in group cardinality —
+never one query per group.
+
+Three bounds. **At most four columns** — a wider `GROUP BY` is a different
+query per rule, not a segmentation. **Count-based expressions only** —
+`NOT NULL`, `UNIQUE`, `RANGE`, `REGEX`, `CONDITIONAL_NOT_NULL`,
+`COLUMN_ORDER`, `ROW_COUNT`, `STRING_LENGTH`, `WHITESPACE`; anything else
+is refused by name. `FRESHNESS` is excluded on purpose: its verdict compares
+each group's newest timestamp against *now* in Python, so an exact grouped
+total would need every group's newest value on the client — the unbounded
+group set this feature forbids. **No `sample_rows` with it** — the evidence
+is the failing groups themselves; a row sample within a group is not yet
+defined, and the combination is refused rather than silently ignored.
+
 ### Let DQT draft the first pass
 
 Writing rules for a schema you have never seen is the slowest part of

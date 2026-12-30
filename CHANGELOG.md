@@ -131,6 +131,27 @@ Dates are the merge dates on `main`.
   equal. Parity task DQT-07; held by
   `tests/unit/sql/test_schema_spec_rule.py` (a CountingConnection proves
   zero queries) and `tests/unit/test_odcs_contracts.py`.
+- **Segmented checks: `RuleConfig.group_by`.** A count-based rule can now
+  be evaluated **per group** — per `branch_id`, or per `(country, status)`
+  — in one set-based `GROUP BY` pass. The finding reports the total number
+  of failing groups and names the worst `MAX_GROUP_EVIDENCE` (10) groups in
+  `evidence["failing_groups"]`, each with its group values, row count and
+  violation count. The cost is constant in group cardinality — a one-row
+  summary statement and a bounded top-10 fetch through the dialect's
+  `limited_select_sql`, both built from the one grouped subquery; the group
+  set is never materialised on the client, and a `CountingConnection` test
+  proves the query count does not grow with the group set. Group columns
+  are bounded (at most four, non-empty strings — frozen with a dated
+  comment) and checked against the discovered table, so an injection string
+  is a named error and the table survives the attempt. Groupable: NOT
+  NULL, UNIQUE, RANGE, REGEX, CONDITIONAL_NOT_NULL, COLUMN_ORDER,
+  ROW_COUNT, STRING_LENGTH, WHITESPACE. `FRESHNESS` is excluded on purpose
+  — its verdict compares each group's newest timestamp against now in
+  Python, so an exact grouped total would need every group's newest value
+  on the client (the unbounded set this forbids) or engine-specific date
+  arithmetic; it is refused by name, as are `sample_rows` (carried with
+  `group_by`) and every non-count expression. Parity task DQT-08; held by
+  `tests/unit/sql/test_group_by_rules.py`.
 
 ## [1.17.0] — 2026-12-28
 

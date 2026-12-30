@@ -307,6 +307,67 @@ def _rows_only_decode(values: Sequence[Any]) -> list[DQIssue]:
 
 
 @dataclass(frozen=True, slots=True)
+class _SegmentedPlan:
+    """The two bounded statements a segmented (``group_by``) check runs.
+
+    A segmented check (parity DQT-08) evaluates one count-based rule per
+    group. Rather than one query per group — which would make the cost grow
+    with group cardinality — it runs two statements, both built from the one
+    grouped subquery and both constant in cardinality: a summary that answers
+    the totals in a single row, and a bounded fetch of the worst
+    ``MAX_GROUP_EVIDENCE`` failing groups. The group set is never materialised
+    on the client.
+
+    Attributes:
+        summary_statement: The one-row totals — total_groups, failing_groups,
+            total_violations, total_rows.
+        top_groups_statement: The bounded worst-groups fetch, through the
+            dialect's own ``limited_select_sql``.
+        binds: The bind values, shared by both statements: each embeds the
+            grouped subquery, so the violation predicate's binds and the row
+            filter's binds ride both.
+        group_columns: The segmentation column names, raw, for the evidence
+            keys.
+
+    Example:
+        plan = _SegmentedPlan("SELECT ...", "SELECT ... LIMIT 10", (), ("branch_id",))
+    """
+
+    summary_statement: str
+    top_groups_statement: str
+    binds: tuple[Any, ...]
+    group_columns: tuple[str, ...]
+
+
+def _segmented_decode_guard(values: Sequence[Any]) -> list[DQIssue]:
+    """The decode a segmented check carries — and never runs.
+
+    A segmented check is run by :func:`_run_segmented_check`, which
+    :func:`apply_rules` calls directly; it never enters the shared-aggregate
+    path that calls ``decode``. The guard exists so that if a segmented check
+    ever did reach that path, it would raise rather than silently report
+    nothing — the NEW-Q rule applied to the engine's own wiring.
+
+    Args:
+        values: Never read.
+
+    Returns:
+        Never returns.
+
+    Raises:
+        RuleEvaluationError: Always.
+
+    Example:
+        with pytest.raises(RuleEvaluationError):
+            _segmented_decode_guard(())
+    """
+    raise RuleEvaluationError(
+        "internal: a segmented check is run by _run_segmented_check, not by "
+        "the aggregate decode path."
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class _CompiledCheck:
     """One rule against one column, ready to be run with others.
 
@@ -340,6 +401,11 @@ class _CompiledCheck:
             the aggregate fields above are degenerate: the check
             contributes no expressions and its decode returns nothing —
             ``_decode_group`` runs the fetch instead and keeps its verdict.
+        segmented: The two-statement plan a ``group_by`` check runs (parity
+            DQT-08), or None for an ordinary check. A segmented check
+            contributes no expressions and its decode is a guard that raises
+            if reached: :func:`apply_rules` pulls it out of the shared-scan
+            grouping and runs it with :func:`_run_segmented_check`.
 
     Example:
         check = _compile_check(run_id, rule, 0, table, "email", dialect, discovered)
@@ -356,6 +422,7 @@ class _CompiledCheck:
     sample_binds: tuple[Any, ...] = ()
     filter_binds: tuple[Any, ...] = ()
     rows_fetch: _RowsFetch | None = None
+    segmented: _SegmentedPlan | None = None
 
 
 def _fragment_not_null(
@@ -891,6 +958,53 @@ _SAMPLEABLE_EXPRESSIONS = frozenset(
         "STRING_LENGTH",
         "WHITESPACE",
         "COLUMN_ORDER",
+    }
+)
+
+#: How many of the worst failing groups a segmented check's evidence names
+#: (parity DQT-08). The group *set* is never materialised: a summary statement
+#: answers the totals in one row and a bounded fetch names the worst pages, so
+#: the evidence is storage and a reviewer's reading time, not a function of how
+#: many groups the table has.
+MAX_GROUP_EVIDENCE = 10
+
+#: The expressions a ``group_by`` may segment (parity DQT-08): the count-based
+#: ones whose per-group violation is computable in SQL — a per-row predicate
+#: summed per group (NOT NULL, RANGE, REGEX, CONDITIONAL_NOT_NULL, COLUMN_ORDER,
+#: STRING_LENGTH, WHITESPACE), a per-group distinct-count difference (UNIQUE),
+#: or a per-group count judged against bounds (ROW_COUNT). FRESHNESS is
+#: deliberately absent: its verdict compares each group's newest timestamp
+#: against *now* in Python (the engines disagree on date arithmetic), so an
+#: exact grouped total would need every group's newest value on the client —
+#: the unbounded group set this feature forbids — or engine-specific date
+#: arithmetic in SQL, a dialect-layer change rather than a rule knob.
+_GROUPABLE_EXPRESSIONS = frozenset(
+    {
+        _NOT_NULL_EXPRESSION,
+        "UNIQUE",
+        "RANGE",
+        "REGEX",
+        "CONDITIONAL_NOT_NULL",
+        "COLUMN_ORDER",
+        "ROW_COUNT",
+        "STRING_LENGTH",
+        "WHITESPACE",
+    }
+)
+
+#: The groupable expressions whose per-group violations are a sum of a shared
+#: per-row predicate. UNIQUE (a distinct-count difference) and ROW_COUNT (a
+#: count judged against bounds) are groupable but not of this shape, so they
+#: are handled apart in :func:`_segmented_violations`.
+_GROUPABLE_PREDICATE_EXPRESSIONS = frozenset(
+    {
+        _NOT_NULL_EXPRESSION,
+        "RANGE",
+        "REGEX",
+        "CONDITIONAL_NOT_NULL",
+        "COLUMN_ORDER",
+        "STRING_LENGTH",
+        "WHITESPACE",
     }
 )
 
@@ -4528,6 +4642,23 @@ def _compile_check(
     # params.sample_rows is checked before the dispatch, by name.
     _validate_sample_request(rule, expression)
 
+    # A segmented check (parity DQT-08) evaluates one count-based rule per
+    # group in one GROUP BY pass. Intercepted before the per-expression
+    # dispatch — column-level or table-level — because the segmented path
+    # serves every groupable expression with the same two-statement shape,
+    # and the derived table plus the filter's binds are already in hand.
+    if rule.group_by:
+        return _compile_segmented_check(
+            rule,
+            rule_index,
+            table,
+            column_name,
+            dialect,
+            effective_table,
+            filter_binds,
+            connection_config,
+        )
+
     # COLUMN_ORDER is table-scoped (one target per table, columns named in
     # params) but filterable: its predicate quotes columns bare and runs
     # unchanged inside the filtered derived table, exactly like the
@@ -4671,6 +4802,397 @@ def _compile_check(
     # No expressions, so an unknown rule costs nothing and still reports
     # itself. Passing quietly would be the one unacceptable outcome.
     return _CompiledCheck(rule_index, table, column_name, qualified_table, (), (), decode_unknown)
+
+
+def _group_by_refusal(expression: str) -> str:
+    """The named refusal for ``group_by`` on an expression that cannot segment.
+
+    Args:
+        expression: The normalised expression keyword.
+
+    Returns:
+        The refusal message, naming the expression and the supported set.
+
+    Example:
+        message = _group_by_refusal("SCHEMA_MATCH")
+    """
+    return (
+        f"{expression} does not take group_by: a segmented check evaluates a "
+        "per-group violation count in one GROUP BY pass, and this expression's "
+        "verdict is not that shape. Supported with group_by: NOT NULL, UNIQUE, "
+        "RANGE, REGEX, CONDITIONAL_NOT_NULL, COLUMN_ORDER, ROW_COUNT, "
+        "STRING_LENGTH, WHITESPACE. FRESHNESS is excluded on purpose — its "
+        "verdict compares each group's newest timestamp against now in Python "
+        "(the engines disagree on date arithmetic), so an exact grouped total "
+        "would need every group's newest value on the client — the unbounded "
+        "group set this feature forbids — or engine-specific date arithmetic "
+        "in SQL."
+    )
+
+
+def _checked_group_columns(rule: RuleConfig, table: DiscoveredTable) -> tuple[str, ...]:
+    """Return the rule's ``group_by`` columns, checked against the table.
+
+    The non-empty-string and four-column bounds are the model's (see
+    :class:`~dqt.common.models.RuleConfig`); this adds the one check only the
+    compile phase can make — every column exists on the target table. An
+    identifier cannot be bound, so a name the table does not have is refused
+    here rather than quoted into a ``GROUP BY`` and left to fail mid-scan.
+
+    Args:
+        rule: The rule being compiled.
+        table: The target table.
+
+    Returns:
+        The group columns, in the order given.
+
+    Raises:
+        RuleEvaluationError: If a column is not one of the table's.
+
+    Example:
+        columns = _checked_group_columns(rule, table)
+    """
+    columns = tuple(rule.group_by)
+    known = {column.column_name for column in table.columns}
+    unknown = [name for name in columns if name not in known]
+    if unknown:
+        raise RuleEvaluationError(
+            f"{rule.expression} group_by names column(s) {unknown} that "
+            f"'{table.table_name}' does not have. Known columns: {sorted(known)}."
+        )
+    return columns
+
+
+def _segmented_predicate(
+    expression: str,
+    rule: RuleConfig,
+    table: DiscoveredTable,
+    column_name: str | None,
+    dialect: Dialect,
+    connection_config: ConnectionConfig | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """The per-row violation predicate for a groupable predicate expression.
+
+    The same predicate the ungrouped check's ``SUM(CASE ...)`` aggregate wraps,
+    asked of the same shared builders, so a segmented count and an ungrouped
+    count name the same rows. Column-level expressions always carry a column
+    (the target loop yields one per column), so the cast records an invariant
+    the caller enforces.
+
+    Args:
+        expression: The normalised expression keyword.
+        rule: The rule being compiled.
+        table: The target table.
+        column_name: The target column, for the column-level expressions.
+        dialect: Resolved dialect.
+        connection_config: The DSN for capability-probing dialects (REGEX).
+
+    Returns:
+        The predicate body and its bind values.
+
+    Raises:
+        RuleEvaluationError: If the expression's parameters are invalid.
+
+    Example:
+        predicate, binds = _segmented_predicate("NOT NULL", rule, table, "email", dialect, cfg)
+    """
+    if expression == _NOT_NULL_EXPRESSION:
+        sentinels = (
+            checked_sentinels(rule.params["sentinels"]) if "sentinels" in rule.params else ()
+        )
+        quoted = dialect.quote_identifier(cast(str, column_name))
+        return coded_missing_predicate(quoted, sentinels, dialect)
+    if expression == "RANGE":
+        quoted = dialect.quote_identifier(cast(str, column_name))
+        return _range_condition(quoted, dialect, rule.params.get("min"), rule.params.get("max"))
+    if expression == "REGEX":
+        pattern = rule.params.get("pattern")
+        if not pattern:
+            raise RuleEvaluationError("regex rule requires params.pattern.")
+        quoted = dialect.quote_identifier(cast(str, column_name))
+        predicate = dialect.regex_not_matching_predicate(quoted, str(pattern), connection_config)
+        return predicate, (str(pattern),)
+    if expression == "CONDITIONAL_NOT_NULL":
+        when_column = _require_columns(rule, "when_column", table)
+        then_column = _require_columns(rule, "then_column", table)
+        if "when_equals" not in rule.params:
+            raise RuleEvaluationError("CONDITIONAL_NOT_NULL requires params.when_equals.")
+        expected = rule.params["when_equals"]
+        predicate = (
+            f"{dialect.quote_identifier(when_column[0])} = {dialect.parameter_placeholder} "
+            f"AND {dialect.quote_identifier(then_column[0])} IS NULL"
+        )
+        return predicate, (expected,)
+    if expression == "COLUMN_ORDER":
+        left = _require_columns(rule, "left_column", table)
+        right = _require_columns(rule, "right_column", table)
+        if len(left) != 1 or len(right) != 1:
+            raise RuleEvaluationError(
+                "COLUMN_ORDER takes exactly one column in params.left_column and "
+                f"params.right_column (got {len(left)} and {len(right)})."
+            )
+        if left[0] == right[0]:
+            raise RuleEvaluationError(
+                "COLUMN_ORDER params.left_column and params.right_column must differ "
+                f"(both are '{left[0]}')."
+            )
+        sql_op = checked_operator(rule.params.get("op"))
+        predicate = column_order_condition(
+            dialect.quote_identifier(left[0]), dialect.quote_identifier(right[0]), sql_op
+        )
+        return predicate, ()
+    if expression == "STRING_LENGTH":
+        min_val, max_val = checked_length_bounds(rule.params)
+        quoted = dialect.quote_identifier(cast(str, column_name))
+        return string_length_condition(quoted, dialect, min_val, max_val)
+    if expression == "WHITESPACE":
+        quoted = dialect.quote_identifier(cast(str, column_name))
+        return whitespace_condition(quoted, dialect, rule.params.get("mode"))
+    raise RuleEvaluationError(f"{expression} does not take group_by.")
+
+
+def _segmented_violations(
+    expression: str,
+    rule: RuleConfig,
+    table: DiscoveredTable,
+    column_name: str | None,
+    dialect: Dialect,
+    connection_config: ConnectionConfig | None,
+) -> tuple[str, tuple[Any, ...]]:
+    """The per-group violations expression and its binds, for one expression.
+
+    Evaluated inside the grouped subquery's SELECT list, beside
+    ``COUNT(*) AS group_rows``. The predicate family sums the shared
+    per-row predicate per group; UNIQUE is the per-group distinct-count
+    difference; ROW_COUNT is each group's count judged against its bounds,
+    measured as the deviation (rows below the minimum or above the maximum).
+
+    Args:
+        expression: The normalised expression keyword.
+        rule: The rule being compiled.
+        table: The target table.
+        column_name: The target column, for the column-level expressions.
+        dialect: Resolved dialect.
+        connection_config: The DSN for capability-probing dialects (REGEX).
+
+    Returns:
+        The violations SQL expression and its bind values.
+
+    Raises:
+        RuleEvaluationError: If the expression is not groupable or its
+            parameters are invalid.
+
+    Example:
+        expr, binds = _segmented_violations("NOT NULL", rule, table, "email", dialect, cfg)
+    """
+    if expression in _GROUPABLE_PREDICATE_EXPRESSIONS:
+        predicate, binds = _segmented_predicate(
+            expression, rule, table, column_name, dialect, connection_config
+        )
+        return f"SUM(CASE WHEN {predicate} THEN 1 ELSE 0 END)", binds
+    if expression == "UNIQUE":
+        quoted = dialect.quote_identifier(cast(str, column_name))
+        return f"COUNT({quoted}) - COUNT(DISTINCT {quoted})", ()
+    if expression == "ROW_COUNT":
+        minimum = rule.params.get("min")
+        maximum = rule.params.get("max")
+        _validate_row_count_range(minimum, maximum)
+        placeholder = dialect.parameter_placeholder
+        if minimum is not None and maximum is not None:
+            return (
+                f"CASE WHEN COUNT(*) < {placeholder} THEN {placeholder} - COUNT(*) "
+                f"WHEN COUNT(*) > {placeholder} THEN COUNT(*) - {placeholder} ELSE 0 END",
+                (minimum, minimum, maximum, maximum),
+            )
+        if minimum is not None:
+            return (
+                f"CASE WHEN COUNT(*) < {placeholder} THEN {placeholder} - COUNT(*) ELSE 0 END",
+                (minimum, minimum),
+            )
+        return (
+            f"CASE WHEN COUNT(*) > {placeholder} THEN COUNT(*) - {placeholder} ELSE 0 END",
+            (maximum, maximum),
+        )
+    raise RuleEvaluationError(_group_by_refusal(expression))
+
+
+def _compile_segmented_check(
+    rule: RuleConfig,
+    rule_index: int,
+    table: DiscoveredTable,
+    column_name: str | None,
+    dialect: Dialect,
+    effective_table: str,
+    filter_binds: tuple[Any, ...],
+    connection_config: ConnectionConfig | None,
+) -> _CompiledCheck:
+    """Compile a segmented (``group_by``) check into its two bounded statements.
+
+    Split out of :func:`_compile_check` (S3776) so the segmented discipline —
+    refuse an expression that cannot segment, refuse ``sample_rows`` with it,
+    check the group columns against the table, build the one grouped subquery
+    and its two consumers — lives in one place. The check contributes no
+    aggregates: :func:`apply_rules` pulls it out of the shared-scan grouping
+    and runs it with :func:`_run_segmented_check`.
+
+    Args:
+        rule: The rule to compile.
+        rule_index: Its position in the rule list.
+        table: The target table.
+        column_name: The target column, or None for a table-level expression.
+        dialect: Resolved dialect.
+        effective_table: The FROM (possibly the filtered derived table).
+        filter_binds: The row filter's binds, behind the predicate's.
+        connection_config: The DSN for capability-probing dialects (REGEX).
+
+    Returns:
+        The compiled check, carrying its :class:`_SegmentedPlan`.
+
+    Raises:
+        RuleEvaluationError: If the expression cannot segment, ``sample_rows``
+            was asked, a group column is unknown, or the parameters are
+            invalid.
+
+    Example:
+        check = _compile_segmented_check(rule, 0, table, "email", dialect, et, (), cfg)
+    """
+    expression = rule.expression.strip().upper()
+    if expression not in _GROUPABLE_EXPRESSIONS:
+        raise RuleEvaluationError(_group_by_refusal(expression))
+    if rule.params.get("sample_rows"):
+        raise RuleEvaluationError(
+            "params.sample_rows is not supported with group_by in v1: a "
+            "segmented check's evidence is the failing groups themselves (the "
+            f"worst {MAX_GROUP_EVIDENCE}), and a row sample within a group is "
+            "not yet defined. Remove sample_rows or group_by."
+        )
+    group_columns = _checked_group_columns(rule, table)
+    quoted_groups = tuple(dialect.quote_identifier(col) for col in group_columns)
+    violations_expr, violation_binds = _segmented_violations(
+        expression, rule, table, column_name, dialect, connection_config
+    )
+    alias = dialect.quote_identifier("dqt_grouped")
+    grouped = (
+        f"SELECT {', '.join(quoted_groups)}, COUNT(*) AS group_rows, "
+        f"{violations_expr} AS violations FROM {effective_table} "
+        f"GROUP BY {', '.join(quoted_groups)}"
+    )
+    # The statement text places the grouped subquery's SELECT list (the
+    # predicate's binds) ahead of its FROM clause (the filter's binds), so the
+    # binds ride in that order — the same discipline the shared aggregates use.
+    binds = (*violation_binds, *filter_binds)
+    summary_statement = (
+        "SELECT COUNT(*) AS total_groups, "
+        "COALESCE(SUM(CASE WHEN violations > 0 THEN 1 ELSE 0 END), 0) AS failing_groups, "
+        "COALESCE(SUM(violations), 0) AS total_violations, "
+        "COALESCE(SUM(group_rows), 0) AS total_rows "
+        f"FROM ({grouped}) AS {alias}"
+    )
+    top_groups_statement = dialect.limited_select_sql(
+        f"({grouped}) AS {alias}",
+        [*quoted_groups, "group_rows", "violations"],
+        where_clause="violations > 0",
+        limit=MAX_GROUP_EVIDENCE,
+        order_by=[f"{dialect.quote_identifier('violations')} DESC"],
+    )
+    plan = _SegmentedPlan(
+        summary_statement=summary_statement,
+        top_groups_statement=top_groups_statement,
+        binds=binds,
+        group_columns=group_columns,
+    )
+    return _CompiledCheck(
+        rule_index,
+        table,
+        column_name,
+        effective_table,
+        (),
+        (),
+        _segmented_decode_guard,
+        segmented=plan,
+    )
+
+
+def _run_segmented_check(
+    run_id: str,
+    rules: Sequence[RuleConfig],
+    cursor: Any,
+    check: _CompiledCheck,
+) -> list[DQIssue]:
+    """Run one segmented check: the summary, then the bounded worst groups.
+
+    Two statements, constant in group cardinality: the summary answers the
+    totals in one row, and the bounded fetch names the worst
+    ``MAX_GROUP_EVIDENCE`` failing groups. A clean segmentation (zero failing
+    groups) returns nothing and never runs the fetch.
+
+    Args:
+        run_id: The current run.
+        rules: Every rule in the run, indexed by ``rule_index``.
+        cursor: Open DBAPI cursor.
+        check: The segmented check to run.
+
+    Returns:
+        The issues the check produced — empty when every group is clean.
+
+    Example:
+        issues = _run_segmented_check("run-1", rules, cursor, check)
+    """
+    plan = cast(_SegmentedPlan, check.segmented)
+    rule = rules[check.rule_index]
+    cursor.execute(plan.summary_statement, plan.binds)
+    summary = cursor.fetchone()
+    total_groups = int(summary[0])
+    failing_group_count = int(summary[1])
+    total_violations = int(summary[2])
+    total_rows = int(summary[3])
+    if failing_group_count <= 0:
+        return []
+
+    cursor.execute(plan.top_groups_statement, plan.binds)
+    failing_groups: list[dict[str, Any]] = []
+    width = len(plan.group_columns)
+    for row in cursor.fetchall():
+        group = {
+            col: _json_safe_evidence_value(value)
+            for col, value in zip(plan.group_columns, row[:width], strict=True)
+        }
+        failing_groups.append(
+            {
+                "group": group,
+                "rows": int(row[width]),
+                "violations": int(row[width + 1]),
+            }
+        )
+    message = (
+        f"{failing_group_count} of {total_groups} group(s) of "
+        f"'{check.table.table_name}' by {', '.join(plan.group_columns)} fail "
+        f"'{rule.expression}': {total_violations} violation(s) across "
+        f"{total_rows} row(s)."
+    )
+    issue = _issue(
+        run_id,
+        rule,
+        check.table,
+        check.column_name,
+        message=message,
+        evidence={
+            "group_by": list(plan.group_columns),
+            "total_groups": total_groups,
+            "failing_group_count": failing_group_count,
+            "total_violations": total_violations,
+            "total_rows": total_rows,
+            "failing_groups": failing_groups,
+            "failing_groups_truncated": failing_group_count > len(failing_groups),
+        },
+    )
+    return _apply_thresholds(
+        [issue],
+        count=total_violations,
+        total_rows=total_rows,
+        thresholds=rule.thresholds,
+        base_severity=rule.severity,
+    )
 
 
 def _decode_group(
@@ -4975,8 +5497,14 @@ def apply_rules(
     # from_clause: identical filter text with different values is identical
     # SQL with different populations, and the shared FROM carries one
     # placeholder — which can hold one value.
+    # A segmented check (group_by) is not part of a shared scan: it runs its
+    # own two bounded statements, so it is pulled out before grouping and the
+    # shared aggregate query never sees it.
+    segmented_checks = [check for check in compiled if check.segmented is not None]
     groups: dict[tuple[str, tuple[Any, ...]], list[_CompiledCheck]] = {}
     for check in compiled:
+        if check.segmented is not None:
+            continue
         groups.setdefault((check.from_clause, check.filter_binds), []).append(check)
 
     db_conn = get_connection(connection_config)
@@ -4988,6 +5516,19 @@ def apply_rules(
             ):
                 issues_by_rule[check.rule_index].extend(produced)
                 targets_error[check.rule_index] += int(errored)
+        for check in segmented_checks:
+            try:
+                produced = _run_segmented_check(run_id, rules, cursor, check)
+                errored = False
+            except Exception as error:  # noqa: BLE001
+                produced = [
+                    _evaluation_error_issue(
+                        run_id, rules[check.rule_index], check.table, check.column_name, error
+                    )
+                ]
+                errored = True
+            issues_by_rule[check.rule_index].extend(produced)
+            targets_error[check.rule_index] += int(errored)
     finally:
         db_conn.close()
 
